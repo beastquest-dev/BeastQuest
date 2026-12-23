@@ -7,7 +7,7 @@ A free AdventureQuest Worlds (AQW) bot client for Apple silicon Macs. It runs `.
 
 BeastQuest is a modified version of [Grimlite Ri](https://github.com/Froztt13/Grimlite-Ri) by Froztt13 and contributors, changed since December 2026. It is free software under the [GNU GPL, version 3 or later](LICENSE).
 
-**[Download the latest version](https://github.com/beastquest-dev/BeastQuest/releases/latest)** · [See every tool](https://github.com/beastquest-dev/BeastQuest/releases/tag/v1.0.0)
+**[Download the latest version](https://github.com/beastquest-dev/BeastQuest/releases/latest)** · [See every tool](https://github.com/beastquest-dev/BeastQuest/releases/tag/v1.0.0) · [Join the Discord](https://discord.gg/N6TGezgRjZ)
 
 ![Farm, with a list of goals to choose from](https://raw.githubusercontent.com/beastquest-dev/BeastQuest/v1.0.0/docs/images/farm-home.png)
 
@@ -67,8 +67,11 @@ Pictures show sample data, not a real account.
 
 ## Report a problem
 
-In BeastQuest, open **Settings > Report a problem** (also in **About**), read the report it makes, and press **Copy report and open GitHub**.
-Then paste it into the new issue and say what went wrong. You need a GitHub account; the app sends nothing itself.
+1. Join the **[BeastQuest Discord](https://discord.gg/N6TGezgRjZ)** and open **#bug-reports**.
+2. In BeastQuest, open **Settings > Report a problem** and press **Copy report and open GitHub**. That copies the report; you can close the GitHub page.
+3. Read the report, take out any names, and paste it into the channel. Say what you did and what went wrong. If it's too long for one message, send it in parts.
+
+Prefer GitHub? Paste it into the issue that opens instead. The app sends nothing by itself.
 
 ## Credits
 
