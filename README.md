@@ -17,6 +17,12 @@ BeastQuest is a modified version of [Grimlite Ri](https://github.com/Froztt13/Gr
 2. Open it and drag **BeastQuest** onto **Applications**.
 3. Open BeastQuest. macOS blocks it, because it is not signed with an Apple developer certificate. Go to **System Settings > Privacy & Security** and click **Open Anyway**.
 
+Prefer Homebrew? This replaces steps 1 and 2; you still need **Open Anyway** in step 3:
+
+```bash
+brew install --cask beastquest-dev/tap/beastquest
+```
+
 Checksums, updates and building from source are in [docs/INSTALL.md](docs/INSTALL.md).
 
 ## Minimum Mac
