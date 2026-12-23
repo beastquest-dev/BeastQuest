@@ -1,11 +1,15 @@
 # BeastQuest
 
-An AdventureQuest Worlds client for Apple silicon Macs. It runs the game on [Ruffle](https://ruffle.rs), so no Adobe Flash Player is needed, and adds scripts, account tabs and performance controls. macOS only.
+A free AdventureQuest Worlds (AQW) bot client for Apple silicon Macs. It runs `.gbot` bots and C# scripts made for Skua, and can let an AI agent such as Claude Code or Codex play when you switch that on. The game runs on [Ruffle](https://ruffle.rs), so no Adobe Flash Player is needed. macOS only.
 
 > [!WARNING]
 > **Artix Entertainment bans botting.** Running scripts or automation with BeastQuest can get your account suspended or permanently banned. You use it at your own risk. BeastQuest is not made or endorsed by Artix Entertainment.
 
 BeastQuest is a modified version of [Grimlite Ri](https://github.com/Froztt13/Grimlite-Ri) by Froztt13 and contributors, changed since December 2026. It is free software under the [GNU GPL, version 3 or later](LICENSE).
+
+**[Download the latest version](https://github.com/beastquest-dev/BeastQuest/releases/latest)** · [See every tool](https://github.com/beastquest-dev/BeastQuest/releases/tag/v1.0.0)
+
+![Farm, with a list of goals to choose from](https://raw.githubusercontent.com/beastquest-dev/BeastQuest/v1.0.0/docs/images/farm-home.png)
 
 ## Install
 
@@ -44,6 +48,22 @@ Measured on the maintainers' Mac:
 - C# (Skua) scripts. The app carries the helper that runs them, so there is nothing else to install. They run with no network access, inside macOS's sandbox.
 
 [docs/SECURITY.md](docs/SECURITY.md) says what the app can and cannot reach on your Mac.
+
+![Beast Sense during a run, with totals and hourly rates](https://raw.githubusercontent.com/beastquest-dev/BeastQuest/v1.0.0/docs/images/beast-sense-running.png)
+
+## Let an AI agent play
+
+BeastQuest has a built-in MCP server, so Claude Code, Codex and other agents can read the game and act in it. It is off until you turn it on.
+
+1. Log in to the game yourself. An agent can't log in for you.
+2. Open **Settings > AI Control** and switch it on.
+3. Copy the line for your agent from that page and run it in Terminal.
+
+Then ask for something like "fight the slimes here until I'm level 15". Buying, selling and bank moves need a second switch that resets each launch. The commands are in [docs/CONTROL-PROTOCOL.md](docs/CONTROL-PROTOCOL.md).
+
+![AI Control settings, switched off](https://raw.githubusercontent.com/beastquest-dev/BeastQuest/v1.0.0/docs/images/ai-control.png)
+
+Pictures show sample data, not a real account.
 
 ## Report a problem
 
