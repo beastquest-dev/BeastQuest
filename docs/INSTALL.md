@@ -1,6 +1,6 @@
 # Installing BeastQuest
 
-For Apple silicon Macs. Read the warning in the [README](../README.md) first: Artix bans botting.
+For Apple silicon Macs. Artix's rules don't allow botting, so there is some risk to your account. Use it at your own discretion.
 
 ## From the DMG
 
