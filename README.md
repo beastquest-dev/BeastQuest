@@ -1,4 +1,4 @@
-# BeastQuest
+# BeastQuest: AQW bot client for Mac
 
 A free AdventureQuest Worlds (AQW) bot client for Apple silicon Macs. It runs `.gbot` bots and C# scripts made for Skua, and can let an AI agent such as Claude Code or Codex play when you switch that on. The game runs on [Ruffle](https://ruffle.rs), so no Adobe Flash Player is needed. macOS only.
 
@@ -64,6 +64,20 @@ Then ask for something like "fight the slimes here until I'm level 15". Buying, 
 ![AI Control settings, switched off](https://raw.githubusercontent.com/beastquest-dev/BeastQuest/v1.0.0/docs/images/ai-control.png)
 
 Pictures show sample data, not a real account.
+
+## Common questions
+
+**Can I play AdventureQuest Worlds on a Mac?** Yes. BeastQuest runs AQW as a Mac app on Apple silicon (M1 or newer). You don't need Windows, a virtual machine or Adobe Flash Player.
+
+**Can I run .gbot files on a Mac?** Yes. Open the file in BeastQuest and run it.
+
+**Can I run Skua scripts on a Mac?** Yes, BeastQuest runs C# scripts made for Skua. Not every script finishes yet. If one stops, tell us which one in the [Discord](https://discord.gg/N6TGezgRjZ).
+
+**Does it work on an Intel Mac, Windows or Linux?** No. It is built for Apple silicon Macs only.
+
+**Can Claude Code, Codex or another AI agent control it?** Yes, through its MCP server, once you switch AI Control on. It is off by default.
+
+**Can I get banned?** Yes. Artix Entertainment bans botting, and no bot client is safe from that.
 
 ## Report a problem
 
