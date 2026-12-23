@@ -1,0 +1,20 @@
+[package]
+name = "beastquest-cli"
+description = "Command line and MCP front end for the BeastQuest control server"
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "beastquest-cli"
+path = "src/main.rs"
+
+[dependencies]
+grimlite_bot = { path = "../bot" }
+serde_json = { workspace = true }
+clap = { workspace = true }
+libc = "0.2"

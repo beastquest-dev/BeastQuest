@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!--
+    A scripted stand-in for the BeastQuest host, used only by the tests. It speaks PROTOCOL.md over loopback
+    TCP and keeps a small JSON game world. It never talks to a game server.
+  -->
+  <PropertyGroup>
+    <OutputType>Library</OutputType>
+    <IsPackable>false</IsPackable>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+  </PropertyGroup>
+</Project>

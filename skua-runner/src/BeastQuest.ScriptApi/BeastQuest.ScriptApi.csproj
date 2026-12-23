@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!--
+    The types community C# scripts compile against: our own code (GPL-3.0-or-later), written from docs/skua-api
+    and docs/skua-behavior. The namespaces keep the names those scripts import; nothing here comes from Skua.
+  -->
+  <PropertyGroup>
+    <RootNamespace>Skua.Core</RootNamespace>
+    <PackageLicenseExpression>GPL-3.0-or-later</PackageLicenseExpression>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <!-- No commit id in the file: the same source gives the same bytes, so the saved script checks,
+         which are keyed to them, stay valid across commits that do not touch the helper. -->
+    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="CommunityToolkit.Mvvm" Version="8.4.0" />
+    <PackageReference Include="Newtonsoft.Json" Version="13.0.4" />
+  </ItemGroup>
+</Project>

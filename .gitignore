@@ -1,0 +1,13 @@
+/target/
+**/*.rs.bk
+.DS_Store
+*.swp
+*.swo
+.idea/
+.vscode/
+*.log
+/references
+# Snapshot test leftovers (egui_kittest): only the plain .png pictures are kept.
+docs/screenshots/design/**/*.diff.png
+docs/screenshots/design/**/*.old.png
+docs/screenshots/design/**/*.new.png

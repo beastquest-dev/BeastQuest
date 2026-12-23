@@ -1,0 +1,101 @@
+{
+  "format": "beastquest-enhance-facts",
+  "version": 1,
+  "_comment": "Game facts for auto-enhance, written by hand for BeastQuest (RF design section 7.2). No code or data file from another project is copied here: each number is a fact about the game, and each group names where it is stated in public. Anything marked unconfirmed has not been checked against the live game; correct it here, in this one file, and the app follows.",
+
+  "forge_pattern": 10,
+  "_forge_pattern_source": "EnhPatternID 10 is Forge: Skua's item model documents the field (Skua.Core.Models ItemBase EnhPatternID), and the community enhancement helper (auqw Scripts CoreAdvanced.cs, CapeSpecial and HelmSpecial) uses the same value.",
+
+  "level_switch": 50,
+  "_level_switch_source": "Normal enhancement shops change at player level 50 (auqw Scripts CoreAdvanced.cs, normal shop choice: level 50 and up uses the second shop).",
+
+  "_types_source": "Normal types and their EnhPatternID: 2, 3, 5 to 9 from auqw Scripts CoreAdvanced.cs (EnhancementType); 1 Adventurer and 4 Armsman from Skua's item model documentation (ItemBase EnhPatternID), which CoreAdvanced lacks, so neither has a known shop. Shops below and from level 50 and the Awe shop per type from CoreAdvanced.cs (normal and Awe shop choice). Wizard and SpellBreaker share Awe shop 636.",
+  "types": [
+    {"name": "adventurer", "label": "Adventurer", "pattern": 1, "shop": null, "shop_from_switch": null, "awe_shop": null},
+    {"name": "fighter", "label": "Fighter", "pattern": 2, "shop": 141, "shop_from_switch": 768, "awe_shop": 635},
+    {"name": "thief", "label": "Thief", "pattern": 3, "shop": 142, "shop_from_switch": 767, "awe_shop": 637},
+    {"name": "armsman", "label": "Armsman", "pattern": 4, "shop": null, "shop_from_switch": null, "awe_shop": null},
+    {"name": "hybrid", "label": "Hybrid", "pattern": 5, "shop": 143, "shop_from_switch": 766, "awe_shop": 633},
+    {"name": "wizard", "label": "Wizard", "pattern": 6, "shop": 144, "shop_from_switch": 765, "awe_shop": 636},
+    {"name": "healer", "label": "Healer", "pattern": 7, "shop": 145, "shop_from_switch": 762, "awe_shop": 638},
+    {"name": "spellbreaker", "label": "SpellBreaker", "pattern": 8, "shop": 146, "shop_from_switch": 764, "awe_shop": 636},
+    {"name": "lucky", "label": "Lucky", "pattern": 9, "shop": 147, "shop_from_switch": 763, "awe_shop": 639}
+  ],
+
+  "_specials_source": "Weapon specials are read from ProcID: 2 to 6 are Awe, 7 to 15 Forge (Skua's item model documentation, ItemBase ProcID; auqw Scripts CoreAdvanced.cs, WeaponSpecial). Cape and helm specials are EnhPatternID values (CoreAdvanced.cs CapeSpecial and HelmSpecial; Depths 23 only in Skua's ItemBase documentation). Unlock quests from CoreAdvanced.cs (its unlock checks).",
+  "_awe_reading_unconfirmed": "An Awe weapon is read as the normal type's EnhPatternID plus the Awe ProcID, as CoreAdvanced.cs checks it. Unconfirmed against the live game (RF design O-2 step 3 reads it).",
+  "specials": [
+    {"name": "spiral_carve", "label": "Spiral Carve", "slot": "weapon", "kind": "awe", "proc": 2, "unlock": "awe"},
+    {"name": "awe_blast", "label": "Awe Blast", "slot": "weapon", "kind": "awe", "proc": 3, "unlock": "awe"},
+    {"name": "health_vamp", "label": "Health Vamp", "slot": "weapon", "kind": "awe", "proc": 4, "unlock": "awe"},
+    {"name": "mana_vamp", "label": "Mana Vamp", "slot": "weapon", "kind": "awe", "proc": 5, "unlock": "awe"},
+    {"name": "powerword_die", "label": "Powerword DIE", "slot": "weapon", "kind": "awe", "proc": 6, "unlock": "awe"},
+
+    {"name": "lacerate", "label": "Lacerate", "slot": "weapon", "kind": "forge", "proc": 7, "unlock": "lacerate"},
+    {"name": "smite", "label": "Smite", "slot": "weapon", "kind": "forge", "proc": 8, "unlock": "smite"},
+    {"name": "valiance", "label": "Valiance", "slot": "weapon", "kind": "forge", "proc": 9, "unlock": "valiance"},
+    {"name": "arcanas_concerto", "label": "Arcana's Concerto", "slot": "weapon", "kind": "forge", "proc": 10, "unlock": "arcanas_concerto"},
+    {"name": "acheron", "label": "Acheron", "slot": "weapon", "kind": "forge", "proc": 11, "unlock": "acheron"},
+    {"name": "elysium", "label": "Elysium", "slot": "weapon", "kind": "forge", "proc": 12, "unlock": "elysium"},
+    {"name": "praxis", "label": "Praxis", "slot": "weapon", "kind": "forge", "proc": 13, "unlock": "praxis"},
+    {"name": "dauntless", "label": "Dauntless", "slot": "weapon", "kind": "forge", "proc": 14, "unlock": "dauntless"},
+    {"name": "ravenous", "label": "Ravenous", "slot": "weapon", "kind": "forge", "proc": 15, "unlock": "ravenous"},
+
+    {"name": "absolution", "label": "Absolution", "slot": "cape", "kind": "forge", "pattern": 11, "unlock": "absolution"},
+    {"name": "avarice", "label": "Avarice", "slot": "cape", "kind": "forge", "pattern": 12, "unlock": "avarice"},
+    {"name": "vainglory", "label": "Vainglory", "slot": "cape", "kind": "forge", "pattern": 24, "unlock": "vainglory"},
+    {"name": "penitence", "label": "Penitence", "slot": "cape", "kind": "forge", "pattern": 29, "unlock": "penitence"},
+    {"name": "lament", "label": "Lament", "slot": "cape", "kind": "forge", "pattern": 30, "unlock": "lament"},
+
+    {"name": "depths", "label": "Depths", "slot": "helm", "kind": "forge", "pattern": 23, "unlock": null, "buyable": false,
+     "_unconfirmed": "Only its pattern id is stated (Skua ItemBase documentation). Its shop, its unlock and its kind are not in the cited sources, so it is read on a piece (and kept from a downgrade) but never bought."},
+    {"name": "vim", "label": "Vim", "slot": "helm", "kind": "forge", "pattern": 25, "unlock": "vim"},
+    {"name": "examen", "label": "Examen", "slot": "helm", "kind": "forge", "pattern": 26, "unlock": "examen"},
+    {"name": "pneuma", "label": "Pneuma", "slot": "helm", "kind": "forge", "pattern": 27, "unlock": "pneuma"},
+    {"name": "anima", "label": "Anima", "slot": "helm", "kind": "forge", "pattern": 28, "unlock": "anima"},
+    {"name": "hearty", "label": "Hearty", "slot": "helm", "kind": "forge", "pattern": 32, "unlock": "hearty"}
+  ],
+
+  "_forge_source": "Forge shops 2142 (weapon), 2143 (cape) and 2164 (helm), all opened in map forge, and the plain Forge unlock quests 8738, 8758 and 8828: auqw Scripts CoreAdvanced.cs (Forge shop choice and unlock checks).",
+  "forge": {
+    "map": "forge",
+    "weapon": {"shop": 2142, "unlock": "forge_weapon"},
+    "cape": {"shop": 2143, "unlock": "forge_cape"},
+    "helm": {"shop": 2164, "unlock": "forge_helm"}
+  },
+
+  "_unlocks_source": "Quest ids from auqw Scripts CoreAdvanced.cs (its unlock checks; Hearty also needs Grimskull Trolling rank 7 there).",
+  "_unlocks_unconfirmed": "Each quest's progress slot and value are not known yet (null). RF design 7.2 has the owner record them once from the game's own quest window; until then each unlock is ticked by hand. A quest counts as done when its slot's value is at least the value, as Skua checks a one-time quest; unconfirmed against the live game.",
+  "unlocks": [
+    {"name": "awe", "label": "Awe enhancements", "quest": 2937, "slot": null, "value": null},
+    {"name": "forge_weapon", "label": "Forge weapon enhancement", "quest": 8738, "slot": null, "value": null},
+    {"name": "lacerate", "label": "Lacerate", "quest": 8739, "slot": null, "value": null},
+    {"name": "smite", "label": "Smite", "quest": 8740, "slot": null, "value": null},
+    {"name": "valiance", "label": "Valiance", "quest": 8741, "slot": null, "value": null},
+    {"name": "arcanas_concerto", "label": "Arcana's Concerto", "quest": 8742, "slot": null, "value": null},
+    {"name": "acheron", "label": "Acheron", "quest": 8820, "slot": null, "value": null},
+    {"name": "elysium", "label": "Elysium", "quest": 8821, "slot": null, "value": null},
+    {"name": "praxis", "label": "Praxis", "quest": 9171, "slot": null, "value": null},
+    {"name": "dauntless", "label": "Dauntless", "quest": 9172, "slot": null, "value": null},
+    {"name": "ravenous", "label": "Ravenous", "quest": 9560, "slot": null, "value": null},
+    {"name": "forge_cape", "label": "Forge cape enhancement", "quest": 8758, "slot": null, "value": null},
+    {"name": "absolution", "label": "Absolution", "quest": 8743, "slot": null, "value": null},
+    {"name": "vainglory", "label": "Vainglory", "quest": 8744, "slot": null, "value": null},
+    {"name": "avarice", "label": "Avarice", "quest": 8745, "slot": null, "value": null},
+    {"name": "penitence", "label": "Penitence", "quest": 8822, "slot": null, "value": null},
+    {"name": "lament", "label": "Lament", "quest": 8823, "slot": null, "value": null},
+    {"name": "forge_helm", "label": "Forge helm enhancement", "quest": 8828, "slot": null, "value": null},
+    {"name": "vim", "label": "Vim", "quest": 8824, "slot": null, "value": null},
+    {"name": "examen", "label": "Examen", "quest": 8825, "slot": null, "value": null},
+    {"name": "anima", "label": "Anima", "quest": 8826, "slot": null, "value": null},
+    {"name": "pneuma", "label": "Pneuma", "quest": 8827, "slot": null, "value": null},
+    {"name": "hearty", "label": "Hearty", "quest": 9466, "slot": null, "value": null, "also": "Grimskull Trolling reputation rank 7"}
+  ],
+
+  "_listings_unconfirmed": "How a shop listing is matched to a pick: its sType must be the category below, and its name (letters and digits only, any case) must hold the slot word for a normal pick, the special's label for a special, and for plain Forge the Forge word and no special label of that slot. This follows how auqw Scripts CoreAdvanced.cs picks listings by name. Unconfirmed against the live game: RF design O-2 step 4 records the real listing names; correct the words here.",
+  "listings": {
+    "category": "Enhancement",
+    "slot_words": {"class": "armor", "weapon": "weapon", "cape": "cape", "helm": "helm"},
+    "forge_word": "forge"
+  }
+}

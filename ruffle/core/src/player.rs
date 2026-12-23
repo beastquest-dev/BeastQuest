@@ -1,0 +1,4790 @@
+use crate::DEFAULT_PLAYER_VERSION;
+use crate::avm_rng::AvmRng;
+use crate::avm1::Attribute;
+use crate::avm1::Avm1;
+use crate::avm1::Object;
+use crate::avm1::Value;
+use crate::avm1::{Activation, ActivationIdentifier};
+use crate::avm2::object::EventObject as Avm2EventObject;
+use crate::avm2::{
+    Activation as Avm2Activation, Avm2, CallStack, OptimizerSettings, SharedObjectObject,
+};
+use crate::backend::navigator::ErrorResponse;
+use crate::backend::navigator::FetchReason;
+use crate::backend::navigator::OwnedFuture;
+use crate::backend::navigator::SuccessResponse;
+use crate::backend::ui::FontDefinition;
+use crate::backend::{
+    audio::{AudioBackend, AudioManager},
+    locale::LocaleBackend,
+    log::LogBackend,
+    navigator::{NavigatorBackend, Request},
+    storage::StorageBackend,
+    ui::{MouseCursor, UiBackend},
+};
+use crate::compatibility_rules::CompatibilityRules;
+use crate::compatibility_rules::UrlRewriteStage;
+use crate::config::{Letterbox, NetworkingAccessMode};
+use crate::context::{ActionQueue, ActionType, RenderContext, UpdateContext};
+use crate::context_menu::{
+    BuiltInItemFlags, ContextMenuCallback, ContextMenuItem, ContextMenuState,
+};
+use crate::display_object::Avm2MousePick;
+use crate::display_object::{
+    DisplayObject, EditText, GotoInfo, InteractiveObject, Stage, StageAlign, StageDisplayState,
+    StageScaleMode, StopOrPlay, TDisplayObject, TDisplayObjectContainer, TInteractiveObject,
+    WindowMode,
+};
+use crate::events::GamepadButton;
+use crate::events::PlayerNotification;
+use crate::events::{
+    ButtonKeyCode, ClipEvent, ClipEventResult, KeyCode, MouseButton, PlayerEvent, TouchPhase,
+};
+use crate::external::{ExternalInterface, ExternalInterfaceProvider, NullFsCommandProvider};
+use crate::external::{FsCommandProvider, Value as ExternalValue};
+use crate::focus_tracker::NavigationDirection;
+use crate::font::DefaultFont;
+use crate::frame_lifecycle::{FramePhase, run_all_phases_avm2};
+use crate::input::InputEvent;
+use crate::input::InputManager;
+use crate::library::Library;
+use crate::limits::ExecutionLimit;
+use crate::loader::{LoadBehavior, LoadManager};
+use crate::local_connection::LocalConnections;
+use crate::net_connection::NetConnections;
+use crate::orphan_manager::OrphanManager;
+use crate::socket::Sockets;
+use crate::streams::StreamManager;
+use crate::string::{AvmString, AvmStringInterner, StringContext};
+use crate::stub::StubCollection;
+use crate::system_properties::SystemProperties;
+use crate::tag_utils::{SwfMovie, SwfMovieData};
+use crate::timer::Timers;
+use crate::vminterface::Instantiator;
+use async_channel::Sender;
+use enumset::EnumSet;
+use fnv::FnvHashSet;
+use gc_arena::lock::GcRefLock;
+use gc_arena::{Collect, DynamicRootSet, Mutation, Rootable};
+use ruffle_common::duration::FloatDuration;
+use ruffle_macros::istr;
+use ruffle_render::backend::{RenderBackend, ViewportDimensions, null::NullRenderer};
+use ruffle_render::commands::CommandList;
+use ruffle_render::matrix::Matrix;
+use ruffle_render::quality::StageQuality;
+use ruffle_render::transform::TransformStack;
+use ruffle_video::backend::VideoBackend;
+use std::cell::RefCell;
+use std::collections::{HashMap, VecDeque};
+use std::fmt;
+use std::ops::{Deref, DerefMut};
+use std::rc::{Rc, Weak as RcWeak};
+use std::str::FromStr;
+use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
+use swf::{Color, Point, Rectangle, Twips};
+use tracing::instrument;
+use web_time::Instant;
+
+#[cfg(feature = "default_font")]
+pub const FALLBACK_DEVICE_FONT: &[u8] = include_bytes!("../assets/notosans.subset.ttf.gz");
+
+#[derive(Collect)]
+#[collect(no_drop)]
+struct GcRoot<'gc> {
+    avm2_callstack: GcRefLock<'gc, CallStack<'gc>>,
+    data: GcRefLock<'gc, GcRootData<'gc>>,
+}
+
+#[derive(Clone)]
+pub struct StaticCallstack {
+    arena: RcWeak<RefCell<GcArena>>,
+}
+
+impl StaticCallstack {
+    pub fn avm2(&self, f: impl for<'gc> FnOnce(&CallStack<'gc>)) {
+        if let Some(arena) = self.arena.upgrade()
+            && let Ok(arena) = arena.try_borrow()
+        {
+            arena.mutate(|_, root| {
+                let callstack = root.avm2_callstack.borrow();
+                if !callstack.is_empty() {
+                    f(&callstack);
+                }
+            })
+        }
+    }
+}
+
+#[derive(Collect)]
+#[collect(no_drop)]
+pub struct MouseData<'gc> {
+    /// A set of custom cursors registered via `flash.ui.Mouse.registerCursor()`.
+    pub custom_cursors: FnvHashSet<AvmString<'gc>>,
+
+    /// When setting `flash.ui.Mouse.cursor`, if the value exists
+    /// in `custom_cursors`, then it will be stored here for the
+    /// getter to return, but `forced_cursor` will still be `None`.
+    pub current_custom_cursor: Option<AvmString<'gc>>,
+
+    /// The object that the mouse is currently hovering over.
+    pub hovered: Option<InteractiveObject<'gc>>,
+
+    /// If the mouse is down, the object that the mouse is currently pressing.
+    pub pressed: Option<InteractiveObject<'gc>>,
+    pub right_pressed: Option<InteractiveObject<'gc>>,
+    pub middle_pressed: Option<InteractiveObject<'gc>>,
+
+    /// The cursor forced through `flash.ui.Mouse.cursor`. `None` corresponds to
+    /// `MouseCursor.AUTO`: the cursor is chosen automatically from the object
+    /// under the pointer. Any other value overrides that automatic choice.
+    #[collect(require_static)]
+    pub forced_cursor: Option<MouseCursor>,
+
+    /// Whether `Player::update_drag` is currently inside its drop-target
+    /// mouse pick.
+    ///
+    /// That pick resolves AVM1 `hitArea` properties, which can run a user
+    /// getter that calls `stopDrag()` and thereby re-enter `update_drag`
+    /// while the drag is still active; this flag makes the nested call a
+    /// no-op instead of recursing until stack overflow.
+    pub updating_drop_target: bool,
+
+    /// AQW build: `hovered` and its ancestors, as they were when it became hovered.
+    pub aqw_hovered_chain: Vec<DisplayObject<'gc>>,
+
+    /// AQW build: the previous `aqw_hovered_chain`, for the `RollOut` being dispatched (see
+    /// `TInteractiveObject::event_dispatch_to_avm2`).
+    pub aqw_rollout_chain: Vec<DisplayObject<'gc>>,
+}
+
+impl<'gc> MouseData<'gc> {
+    pub fn pressed(&self, button: MouseButton) -> Option<InteractiveObject<'gc>> {
+        match button {
+            MouseButton::Unknown => None,
+            MouseButton::Left => self.pressed,
+            MouseButton::Right => self.right_pressed,
+            MouseButton::Middle => self.middle_pressed,
+        }
+    }
+
+    pub fn set_pressed(&mut self, button: MouseButton, value: Option<InteractiveObject<'gc>>) {
+        match button {
+            MouseButton::Unknown => {}
+            MouseButton::Left => self.pressed = value,
+            MouseButton::Right => self.right_pressed = value,
+            MouseButton::Middle => self.middle_pressed = value,
+        }
+    }
+}
+
+#[derive(Collect)]
+#[collect(no_drop)]
+struct GcRootData<'gc> {
+    root_swf: SwfMovie<'gc>,
+
+    library: Library<'gc>,
+
+    /// AQW build: frame interpolation's recorded picture (see `replay`).
+    replay: crate::display_object::replay::Saved<'gc>,
+
+    /// The root of the display object hierarchy.
+    ///
+    /// It's children are the `level`s of AVM1, it may also be directly
+    /// accessed in AVM2.
+    stage: Stage<'gc>,
+
+    mouse_data: MouseData<'gc>,
+
+    /// The object being dragged via a `startDrag` action.
+    drag_object: Option<DragObject<'gc>>,
+
+    /// Interpreter state for AVM1 code.
+    avm1: Avm1<'gc>,
+
+    /// Interpreter state for AVM2 code.
+    avm2: Avm2<'gc>,
+
+    action_queue: ActionQueue<'gc>,
+    interner: AvmStringInterner<'gc>,
+
+    /// Object which manages asynchronous processes that need to interact with
+    /// data in the GC arena.
+    load_manager: LoadManager<'gc>,
+
+    avm1_shared_objects: HashMap<String, Object<'gc>>,
+
+    avm2_shared_objects: HashMap<String, SharedObjectObject<'gc>>,
+
+    /// Text fields with unbound variable bindings.
+    unbound_text_fields: Vec<EditText<'gc>>,
+
+    /// Timed callbacks created with `setInterval`/`setTimeout`.
+    timers: Timers<'gc>,
+
+    current_context_menu: Option<ContextMenuState<'gc>>,
+
+    /// External interface for (for example) JavaScript <-> ActionScript interaction
+    external_interface: ExternalInterface<'gc>,
+
+    /// Manager of active sound instances.
+    audio_manager: AudioManager<'gc>,
+
+    /// List of actively playing streams to decode.
+    stream_manager: StreamManager<'gc>,
+
+    sockets: Sockets<'gc>,
+
+    /// List of active NetConnection objects.
+    net_connections: NetConnections<'gc>,
+
+    local_connections: LocalConnections<'gc>,
+
+    orphan_manager: OrphanManager<'gc>,
+
+    /// Dynamic root for allowing handles to GC objects to exist outside of the GC.
+    dynamic_root: DynamicRootSet<'gc>,
+
+    post_frame_callbacks: Vec<PostFrameCallback<'gc>>,
+}
+
+#[derive(Collect)]
+#[collect(no_drop)]
+pub struct PostFrameCallback<'gc> {
+    #[collect(require_static)]
+    #[expect(clippy::type_complexity)]
+    pub callback: Box<dyn for<'b> FnOnce(&mut UpdateContext<'b>, DisplayObject<'b>) + 'static>,
+    pub data: DisplayObject<'gc>,
+}
+
+impl<'gc> GcRootData<'gc> {
+    /// Splits out parameters for creating an `UpdateContext`
+    /// (because we can borrow fields of `self` independently)
+    #[expect(clippy::type_complexity)]
+    fn update_context_params(
+        &mut self,
+    ) -> (
+        Stage<'gc>,
+        &mut SwfMovie<'gc>,
+        &mut Library<'gc>,
+        &mut ActionQueue<'gc>,
+        &mut AvmStringInterner<'gc>,
+        &mut Avm1<'gc>,
+        &mut Avm2<'gc>,
+        &mut Option<DragObject<'gc>>,
+        &mut LoadManager<'gc>,
+        &mut HashMap<String, Object<'gc>>,
+        &mut HashMap<String, SharedObjectObject<'gc>>,
+        &mut Vec<EditText<'gc>>,
+        &mut Timers<'gc>,
+        &mut Option<ContextMenuState<'gc>>,
+        &mut ExternalInterface<'gc>,
+        &mut AudioManager<'gc>,
+        &mut StreamManager<'gc>,
+        &mut Sockets<'gc>,
+        &mut NetConnections<'gc>,
+        &mut LocalConnections<'gc>,
+        &mut OrphanManager<'gc>,
+        &mut Vec<PostFrameCallback<'gc>>,
+        &mut MouseData<'gc>,
+        DynamicRootSet<'gc>,
+    ) {
+        (
+            self.stage,
+            &mut self.root_swf,
+            &mut self.library,
+            &mut self.action_queue,
+            &mut self.interner,
+            &mut self.avm1,
+            &mut self.avm2,
+            &mut self.drag_object,
+            &mut self.load_manager,
+            &mut self.avm1_shared_objects,
+            &mut self.avm2_shared_objects,
+            &mut self.unbound_text_fields,
+            &mut self.timers,
+            &mut self.current_context_menu,
+            &mut self.external_interface,
+            &mut self.audio_manager,
+            &mut self.stream_manager,
+            &mut self.sockets,
+            &mut self.net_connections,
+            &mut self.local_connections,
+            &mut self.orphan_manager,
+            &mut self.post_frame_callbacks,
+            &mut self.mouse_data,
+            self.dynamic_root,
+        )
+    }
+}
+
+type GcArena = gc_arena::Arena<Rootable![GcRoot<'_>]>;
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum RunState {
+    Playing,
+    Suspended,
+    Stepping,
+}
+
+pub struct Player {
+    /// The version of the player we're emulating.
+    ///
+    /// This serves a few purposes, primarily for compatibility:
+    ///
+    /// * ActionScript can query the player version, ostensibly for graceful
+    ///   degradation on older platforms. Certain SWF files broke with the
+    ///   release of Flash Player 10 because the version string contains two
+    ///   digits. This allows the user to play those old files.
+    /// * Player-specific behavior that was not properly versioned in Flash
+    ///   Player can be enabled by setting a particular player version.
+    player_version: u8,
+
+    /// The runtime we're emulating (Flash Player or Adobe AIR).
+    /// In Adobe AIR mode, additional classes are available
+    player_runtime: PlayerRuntime,
+
+    /// Whether we're emulating the release or the debug build.
+    player_mode: PlayerMode,
+
+    tick_mode: TickMode,
+
+    run_state: RunState,
+    needs_render: bool,
+
+    renderer: Box<dyn RenderBackend>,
+    audio: Box<dyn AudioBackend>,
+    navigator: Box<dyn NavigatorBackend>,
+    storage: Box<dyn StorageBackend>,
+    log: Box<dyn LogBackend>,
+    ui: Box<dyn UiBackend>,
+    video: Box<dyn VideoBackend>,
+    locale: Box<dyn LocaleBackend>,
+
+    transform_stack: TransformStack,
+
+    rng: AvmRng,
+
+    gc_arena: Rc<RefCell<GcArena>>,
+
+    frame_rate: f64,
+    forced_frame_rate: bool,
+    actions_since_timeout_check: u32,
+
+    frame_phase: FramePhase,
+
+    stub_tracker: StubCollection,
+
+    /// A time budget for executing frames.
+    /// Gained by passage of time between host frames, spent by executing SWF frames.
+    /// This is how we support custom SWF framerates
+    /// and compensate for small lags by "catching up" (up to MAX_FRAMES_PER_TICK).
+    frame_accumulator: FloatDuration,
+    recent_run_frame_timings: VecDeque<f64>,
+    /// AQW build: recent `render` durations in ms, so catch-up only runs extra frames when
+    /// they still fit in the frame budget alongside drawing.
+    recent_render_timings: VecDeque<f64>,
+    /// Turu: whether the frontend skips rendering on catch-up ticks (Android's `Screen::behind`),
+    /// so [`Self::max_frames_per_tick`] budgets without subtracting render time and scales its
+    /// catch-up cap with frame rate.
+    skip_late_renders: bool,
+    /// Total SWF frames run, so the frontend can tell which ticks actually ran a frame.
+    frames_run: u64,
+
+    /// Faked time passage for fooling hand-written busy-loop FPS limiters.
+    time_offset: u32,
+
+    input: InputManager,
+
+    mouse_in_stage: bool,
+    mouse_position: Point<Twips>,
+
+    /// The current mouse cursor icon.
+    mouse_cursor: MouseCursor,
+    mouse_cursor_needs_check: bool,
+
+    system: SystemProperties,
+
+    page_url: Option<String>,
+
+    /// The current instance ID. Used to generate default `instanceN` names.
+    instance_counter: i32,
+
+    /// Time remaining until the next timer will fire.
+    time_til_next_timer: Option<f64>,
+
+    /// The instant at which the SWF was launched.
+    start_time: Instant,
+
+    /// The maximum amount of time that can be called before a `Error::ExecutionTimeout`
+    /// is raised. This defaults to 15 seconds but can be changed.
+    max_execution_duration: Duration,
+
+    /// Self-reference to ourselves.
+    ///
+    /// This is a weak reference that is upgraded and handed out in various
+    /// contexts to other parts of the player. It can be used to ensure the
+    /// player lives across `await` calls in async code.
+    self_reference: Weak<Mutex<Self>>,
+
+    /// The current frame of the main timeline, if available.
+    /// The first frame is frame 1.
+    current_frame: Option<u16>,
+
+    /// How Ruffle should load movies.
+    load_behavior: LoadBehavior,
+
+    /// The root SWF URL provided to ActionScript. If None,
+    /// the actual loaded url will be used
+    spoofed_url: Option<String>,
+
+    /// The value of "allowNetworking" param
+    allow_networking: NetworkingAccessMode,
+
+    /// Any compatibility rules to apply for this movie.
+    compatibility_rules: CompatibilityRules,
+
+    /// Sends notifications back from the core player to the frontend.
+    notification_sender: Option<Sender<PlayerNotification>>,
+
+    /// Debug UI windows
+    #[cfg(feature = "egui")]
+    debug_ui: Rc<RefCell<crate::debug_ui::DebugUi>>,
+}
+
+impl Player {
+    // This method will panic if called inside an `enter_arena_mut` call.
+    fn enter_arena<F, T>(&self, f: F) -> T
+    where
+        F: for<'gc> FnOnce(&'gc Mutation<'gc>, &'gc GcRootData<'gc>, &'gc Self) -> T,
+    {
+        let borrow = self.gc_arena.try_borrow().ok();
+        let result = borrow.and_then(|arena| {
+            arena.mutate(|mc, root| {
+                let root = root.data.try_borrow().ok()?;
+
+                // SAFETY: The 'gc lifetime is generative, and can be soundly conflated with
+                // the lifetime of shorter borrows, as `&'gc T`s aren't `Collect` and cannot
+                // outlive the closure.
+                Some(unsafe {
+                    let root = &*(root.deref() as *const _);
+                    let this = &*(self as *const _);
+                    f(mc, root, this)
+                })
+            })
+        });
+        result.expect("arena already mutably borrowed")
+    }
+
+    // This method will panic if called inside another `enter_arena_mut` call.
+    fn enter_arena_mut<F, T>(&mut self, f: F) -> T
+    where
+        F: for<'gc> FnOnce(&'gc Mutation<'gc>, &'gc mut GcRootData<'gc>, &'gc mut Self) -> T,
+    {
+        // To allow passing a `&mut Self` to the user-provided function, we avoid borrowing directly from self.
+        let arena = Rc::clone(&self.gc_arena);
+
+        // Do not borrow the arena mutably, to keep it accessible while inside a panic handler.
+        let borrow = arena.try_borrow().ok();
+
+        let result = borrow.and_then(|arena| {
+            arena.mutate(|mc, root| {
+                let mut root = root.data.try_borrow_mut(mc).ok()?;
+
+                // SAFETY: The 'gc lifetime is generative, and can be soundly conflated with
+                // the lifetime of shorter borrows, as `&'gc T`s aren't `Collect` and cannot
+                // outlive the closure.
+                Some(unsafe {
+                    let root = &mut *(root.deref_mut() as *mut _);
+                    let this = &mut *(self as *mut _);
+                    f(mc, root, this)
+                })
+            })
+        });
+        result.expect("arena already borrowed")
+    }
+
+    /// Fetch the root movie.
+    ///
+    /// This should not be called if a root movie fetch has already been kicked
+    /// off.
+    ///
+    /// `parameters` are *extra* parameters to set on the LoaderInfo -
+    /// parameters from `movie_url` query parameters will be automatically added.
+    pub fn fetch_root_movie(
+        &mut self,
+        movie_url: String,
+        parameters: Vec<(String, String)>,
+        on_metadata: Box<dyn FnOnce(&swf::HeaderExt)>,
+    ) {
+        self.mutate_with_update_context(|context| {
+            let future = crate::loader::load_root_movie(
+                context,
+                Request::get(movie_url),
+                parameters,
+                on_metadata,
+            );
+            context.navigator.spawn_future(future);
+        });
+    }
+
+    /// Turu: tells the player that the frontend skips rendering on catch-up ticks (Android's
+    /// `Screen::behind`), so [`Self::max_frames_per_tick`] can catch up without reserving render
+    /// time in the tick's frame budget.
+    pub fn set_skip_late_renders(&mut self, skip: bool) {
+        self.skip_late_renders = skip;
+    }
+
+    /// Get rough estimate of the max # of times we can update the frame.
+    ///
+    /// In some cases, we might want to update several times in a row.
+    /// For example, if the game runs at 60FPS, but the host runs at 30FPS
+    /// Or if for some reason the we miss a couple of frames.
+    /// However, if the code is simply slow, this is the opposite of what we want;
+    /// If run_frame() consistently takes say 100ms, we don't want `tick` to try to "catch up",
+    /// as this will only make it worse.
+    ///
+    /// This rough heuristic manages this job; for example if average run_frame()
+    /// takes more than 1/3 of frame_time, we shouldn't run it more than twice in a row.
+    /// This logic is far from perfect, as it doesn't take into account
+    /// that things like rendering also take time. But for now it's good enough.
+    #[must_use]
+    pub fn max_frames_per_tick(&self) -> u32 {
+        // AQW build: catch up by at most `catchup_frames()` extra frames (default 1), and only
+        // when running them plus one render still fits in a frame. Stock Ruffle catches up by
+        // up to 4 frames and ignores render time, so heavy scenes visibly skip several frames
+        // at once while the in-game counter still says 24 FPS.
+        let catchup = catchup_frames();
+        let average =
+            |timings: &VecDeque<f64>| timings.iter().sum::<f64>() / timings.len().max(1) as f64;
+        // Turu: when the frontend skips rendering on catch-up ticks (Android's `Screen::behind`),
+        // a catch-up tick pays no render time, so budget against the full frame time and scale the
+        // frame cap with frame rate (~66 ms window: 2 at 24/30 FPS, 4 at 60 FPS, 8 at 120 FPS).
+        if self.skip_late_renders {
+            let average_run_frame_ms = (!self.recent_run_frame_timings.is_empty())
+                .then(|| average(&self.recent_run_frame_timings));
+            return skip_render_max_frames(self.frame_time(1000.0), average_run_frame_ms, catchup);
+        }
+        let max_frames = 1 + catchup;
+        if self.recent_run_frame_timings.is_empty() {
+            return max_frames;
+        }
+        let average_run_frame_time = average(&self.recent_run_frame_timings).max(0.1);
+        let budget = self.frame_time(1000.0) - average(&self.recent_render_timings);
+        ((budget / average_run_frame_time) as u32).clamp(1, max_frames)
+    }
+
+    fn add_frame_timing(&mut self, elapsed: f64) {
+        self.recent_run_frame_timings.push_back(elapsed);
+        if self.recent_run_frame_timings.len() >= 10 {
+            self.recent_run_frame_timings.pop_front();
+        }
+    }
+
+    fn frame_time(&self, time_unit: f64) -> f64 {
+        let frame_rate = self.frame_rate;
+        if frame_rate == 0.0 || frame_rate.is_nan() {
+            0.0
+        } else {
+            time_unit / frame_rate
+        }
+    }
+
+    /// Returns the duration of a single frame.
+    fn frame_duration(&self) -> FloatDuration {
+        FloatDuration::from_millis(self.frame_time(1000.0))
+    }
+
+    pub fn tick(&mut self, dt: FloatDuration) {
+        LOOP_TICKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if !self.is_playing() {
+            return;
+        }
+
+        self.frame_accumulator += dt;
+        let frame_duration = self.frame_duration();
+
+        // Display refresh timestamps jitter by fractions of a millisecond, which would leave the
+        // remainder at the frame boundary and alternate zero and two frames per refresh. Run a frame
+        // due within half a tick (at most half a frame) now, so frames advance steadily.
+        let early_frame_tolerance = match self.tick_mode {
+            TickMode::Scheduling => FloatDuration::ZERO,
+            TickMode::ConstantRate => {
+                FloatDuration::from_millis((dt.min(frame_duration).as_millis() / 2.0).max(0.0))
+            }
+        };
+
+        let max_frames_per_tick = self.max_frames_per_tick();
+        let mut frame = 0;
+
+        while frame < max_frames_per_tick
+            && self.frame_accumulator + early_frame_tolerance >= frame_duration
+        {
+            // AQW build (`RUFFLE_TEST_STOP_AT_FRAME=n`, testing): the movie runs its first n
+            // frames and no more, so two runs of a moving scene can be compared at the same
+            // frame (time goes on; pictures are still drawn). And no frame runs before the
+            // one before it was drawn: on a busy machine two frames can run between two
+            // pictures, and what frame interpolation draws next depends on which frames it
+            // saw.
+            if let Some(stop) = stop_at_frame() {
+                if self.frames_run >= stop {
+                    self.frame_accumulator -= frame_duration;
+                    frame += 1;
+                    continue;
+                }
+                if self.needs_render && self.frames_run > 0 {
+                    break;
+                }
+            }
+            let timer = Instant::now();
+            self.run_frame();
+            let elapsed = timer.elapsed().as_millis() as f64;
+
+            self.add_frame_timing(elapsed);
+
+            self.frame_accumulator -= frame_duration;
+            frame += 1;
+            self.frames_run += 1;
+            self.add_gc_pressure();
+            // The script probably tried implementing an FPS limiter with a busy loop.
+            // We fooled the busy loop by pretending that more time has passed that actually did.
+            // Then we need to actually pass this time, by decreasing frame_accumulator
+            // to delay the future frame.
+            if self.time_offset > 0 {
+                self.frame_accumulator -= FloatDuration::from_millis(self.time_offset as f64);
+            }
+
+            // If we are stepping a single frame, immediately suspend ourselves.
+            if self.run_state == RunState::Stepping {
+                self.set_run_state(RunState::Suspended);
+                break;
+            }
+        }
+
+        // Now that we're done running code,
+        // we can stop pretending that more time passed than actually did.
+        // Note: update_timers(dt) doesn't need to see this either.
+        // Timers will run at correct times and see correct time.
+        // Also note that in Flash, a blocking busy loop would delay setTimeout
+        // and cancel some setInterval callbacks, but here busy loops don't block
+        // so timer callbacks won't get cancelled/delayed.
+        self.time_offset = 0;
+
+        // Sanity: If we had too many frames to tick, just reset the accumulator
+        // to prevent running at turbo speed.
+        if self.frame_accumulator >= frame_duration {
+            self.frame_accumulator = FloatDuration::ZERO;
+        }
+
+        // Adjust playback speed for next frame to stay in sync with timeline audio tracks ("stream" sounds).
+        let cur_frame_offset = self.frame_accumulator.as_millis();
+        let audio_skew = self.mutate_with_update_context(|context| {
+            context
+                .audio_manager
+                .audio_skew_time(context.audio, cur_frame_offset)
+        });
+        self.frame_accumulator += FloatDuration::from_secs(audio_skew);
+
+        self.update_sockets();
+        self.update_net_connections();
+        self.update_workers();
+        self.update_timers(dt);
+        // AQW build: no hit-test here. The frame that ran above did one, pointer and button
+        // events do their own, and nothing is drawn before the next frame; ticks come far
+        // more often than frames (every wake of the event loop, so every bot call), and a
+        // hit-test of a crowded room takes about a millisecond.
+        self.update_inner(false, |context| {
+            StreamManager::tick(context, dt);
+        });
+        self.audio.tick();
+    }
+
+    pub fn time_til_next_timer(&self) -> Option<f64> {
+        self.time_til_next_timer
+    }
+
+    /// Returns the approximate duration of time until the next frame is due to run.
+    /// This is only an approximation to be used for sleep durations.
+    /// Its main use is scheduling the next tick when the tick mode is `TickMode::Scheduling`.
+    pub fn time_til_next_frame(&self) -> Duration {
+        let mut time_til_next = self.time_til_next_movie_frame_float();
+
+        if let Some(time_til_next_timer) = self.time_til_next_timer {
+            time_til_next = time_til_next.min(FloatDuration::from_millis(time_til_next_timer));
+        }
+
+        time_til_next.max(FloatDuration::ZERO).to_std()
+    }
+
+    /// Turu: the time until the movie's next frame is due, without
+    /// [`Self::time_til_next_frame`]'s clamp to the next AVM timer. A frontend that asks how
+    /// much game time is already waiting to run (Android's `Screen::behind`) reads this: an AS3
+    /// `Timer` due soon isn't a frame that's late.
+    pub fn time_til_next_movie_frame(&self) -> Duration {
+        self.time_til_next_movie_frame_float()
+            .max(FloatDuration::ZERO)
+            .to_std()
+    }
+
+    fn time_til_next_movie_frame_float(&self) -> FloatDuration {
+        let frame_duration = self.frame_duration();
+        if self.frame_accumulator.as_millis() <= 0.0 {
+            frame_duration
+        } else if self.frame_accumulator >= frame_duration {
+            FloatDuration::ZERO
+        } else {
+            frame_duration - self.frame_accumulator
+        }
+    }
+
+    pub fn is_playing(&self) -> bool {
+        match self.run_state {
+            RunState::Playing | RunState::Stepping => true,
+            RunState::Suspended => false,
+        }
+    }
+
+    pub fn mouse_in_stage(&self) -> bool {
+        self.mouse_in_stage
+    }
+
+    pub fn set_mouse_in_stage(&mut self, is_in: bool) {
+        self.mouse_in_stage = is_in;
+    }
+
+    pub fn mouse_cursor(&self) -> MouseCursor {
+        self.mouse_cursor
+    }
+
+    /// Returns the master volume of the player. 1.0 is 100% volume.
+    ///
+    /// The volume is linear and not adapted for logarithmic hearing.
+    pub fn volume(&self) -> f32 {
+        self.audio.volume()
+    }
+
+    /// Sets the master volume of the player. 1.0 is 100% volume.
+    ///
+    /// The volume should be linear and not adapted for logarithmic hearing.
+    pub fn set_volume(&mut self, volume: f32) {
+        self.audio.set_volume(volume)
+    }
+
+    pub fn prepare_context_menu(&mut self) -> Vec<ContextMenuItem> {
+        self.mutate_with_update_context(|context| {
+            if !context.stage.show_menu() {
+                return vec![];
+            }
+
+            let display_obj = Player::get_context_menu_display_object(context);
+
+            let menu = if let Some(obj) = display_obj.and_then(|obj| obj.object1()) {
+                let mut activation =
+                    Activation::from_stub(context, ActivationIdentifier::root("[ContextMenu]"));
+                let menu_object = if let Ok(Value::Object(menu)) =
+                    obj.get(istr!("menu"), &mut activation)
+                {
+                    if let Ok(Value::Object(on_select)) =
+                        menu.get(istr!("onSelect"), &mut activation)
+                    {
+                        Self::run_context_menu_custom_callback(menu, on_select, activation.context);
+                    }
+                    Some(menu)
+                } else {
+                    None
+                };
+
+                crate::avm1::make_context_menu_state(menu_object, display_obj, &mut activation)
+            } else if let Some(hit_obj) = display_obj.and_then(|obj| obj.object2()) {
+                let mut activation = Avm2Activation::from_nothing(context);
+
+                let menu_object = display_obj
+                    .expect("Root is confirmed to exist here")
+                    .as_interactive()
+                    .map(|iobj| iobj.context_menu())
+                    .and_then(|v| v.as_object());
+
+                if let Some(menu_object) = menu_object {
+                    // TODO: contextMenuOwner and mouseTarget might not be the same
+                    let context_menu_event_cls = activation.avm2().classes().contextmenuevent;
+                    let menu_select_string = istr!("menuSelect");
+                    let menu_evt = Avm2EventObject::from_class_and_args(
+                        &mut activation,
+                        context_menu_event_cls,
+                        &[
+                            menu_select_string.into(),
+                            false.into(),
+                            false.into(),
+                            hit_obj.into(),
+                            hit_obj.into(),
+                        ],
+                    );
+
+                    Avm2::dispatch_event(activation.context, menu_evt, menu_object);
+                }
+
+                crate::avm2::make_context_menu_state(menu_object, display_obj, &mut activation)
+            } else {
+                // no AVM1 or AVM2 object - so just prepare the builtin items
+                let mut menu = ContextMenuState::new();
+                let builtin_items = BuiltInItemFlags::for_stage(context.stage);
+                menu.build_builtin_items(builtin_items, context);
+                menu
+            };
+
+            let ret = menu.info().clone();
+            *context.current_context_menu = Some(menu);
+            ret
+        })
+    }
+
+    pub fn clear_custom_menu_items(&mut self) {
+        self.enter_arena_mut(|_, gc_root, _| {
+            gc_root.current_context_menu = None;
+        });
+    }
+
+    pub fn run_context_menu_callback(&mut self, index: usize) {
+        self.mutate_with_update_context(|context| {
+            let menu = &context.current_context_menu;
+            if let Some(menu) = menu {
+                match menu.callback(index) {
+                    ContextMenuCallback::Avm1 { item, callback } => {
+                        Self::run_context_menu_custom_callback(*item, *callback, context)
+                    }
+                    ContextMenuCallback::Play => Self::toggle_play_root_movie(context),
+                    ContextMenuCallback::Forward => Self::forward_root_movie(context),
+                    ContextMenuCallback::Back => Self::back_root_movie(context),
+                    ContextMenuCallback::Rewind => Self::rewind_root_movie(context),
+                    ContextMenuCallback::Avm2 { item } => {
+                        if let Some(display_obj) = menu.get_display_object() {
+                            let menu_item = *item;
+                            let mut activation = Avm2Activation::from_nothing(context);
+
+                            let menu_obj = display_obj
+                                .as_interactive()
+                                .map(|iobj| iobj.context_menu())
+                                .and_then(|v| v.as_object());
+
+                            if menu_obj.is_some() {
+                                // TODO: contextMenuOwner and mouseTarget might not be the same (see above comment)
+                                let context_menu_event_cls =
+                                    activation.avm2().classes().contextmenuevent;
+                                let menu_item_select_string = istr!("menuItemSelect");
+                                let menu_evt = Avm2EventObject::from_class_and_args(
+                                    &mut activation,
+                                    context_menu_event_cls,
+                                    &[
+                                        menu_item_select_string.into(),
+                                        false.into(),
+                                        false.into(),
+                                        display_obj.object2_or_null(),
+                                        display_obj.object2_or_null(),
+                                    ],
+                                );
+
+                                Avm2::dispatch_event(context, menu_evt, menu_item);
+                            }
+                        }
+                    }
+                    ContextMenuCallback::QualityLow => {
+                        context.stage.set_quality(context, StageQuality::Low)
+                    }
+                    ContextMenuCallback::QualityMedium => {
+                        context.stage.set_quality(context, StageQuality::Medium)
+                    }
+                    ContextMenuCallback::QualityHigh => {
+                        context.stage.set_quality(context, StageQuality::High)
+                    }
+                    ContextMenuCallback::TextControl { code, text } => {
+                        text.text_control_input(*code, context)
+                    }
+                    _ => {}
+                }
+                Self::run_actions(context);
+            }
+        });
+    }
+
+    fn run_context_menu_custom_callback<'gc>(
+        item: Object<'gc>,
+        callback: Object<'gc>,
+        context: &mut UpdateContext<'gc>,
+    ) {
+        if let Some(menu_state) = context.current_context_menu
+            && let Some(display_object) = menu_state.get_display_object()
+        {
+            let mut activation = Activation::from_nothing(
+                context,
+                ActivationIdentifier::root("[Context Menu Callback]"),
+                display_object,
+            );
+
+            let params = [display_object.object1_or_undef(), Value::Object(item)];
+
+            let _ = callback.call(
+                "[Context Menu Callback]",
+                &mut activation,
+                Value::Undefined,
+                &params,
+            );
+        }
+    }
+
+    ///Returns the first display object that the mouse is hovering over that has a custom context menu. Returns root if none is found.
+    fn get_context_menu_display_object<'gc>(
+        context: &mut UpdateContext<'gc>,
+    ) -> Option<DisplayObject<'gc>> {
+        let mut picked_obj =
+            run_mouse_pick(context, false).map(|picked_obj| picked_obj.as_displayobject());
+
+        while let Some(display_obj) = picked_obj {
+            if let Some(obj) = display_obj.object1() {
+                let mut activation =
+                    Activation::from_stub(context, ActivationIdentifier::root("[ContextMenu]"));
+
+                if let Ok(Value::Object(_)) = obj.get(istr!("menu"), &mut activation) {
+                    return Some(display_obj);
+                }
+            }
+
+            picked_obj = display_obj.parent();
+        }
+
+        context.stage.root_clip()
+    }
+
+    pub fn is_fullscreen(&mut self) -> bool {
+        self.mutate_with_update_context(|context| {
+            context.stage.display_state() != StageDisplayState::Normal
+        })
+    }
+
+    pub fn set_fullscreen(&mut self, is_fullscreen: bool) {
+        self.mutate_with_update_context(|context| {
+            let display_state = if is_fullscreen {
+                StageDisplayState::FullScreen
+            } else {
+                StageDisplayState::Normal
+            };
+            context.stage.set_display_state(context, display_state);
+        });
+    }
+
+    fn toggle_play_root_movie(context: &mut UpdateContext<'_>) {
+        if let Some(mc) = context
+            .stage
+            .root_clip()
+            .and_then(|root| root.as_movie_clip())
+        {
+            if mc.playing() {
+                mc.stop(context);
+            } else {
+                mc.play();
+            }
+        }
+    }
+    fn rewind_root_movie(context: &mut UpdateContext<'_>) {
+        if let Some(mc) = context
+            .stage
+            .root_clip()
+            .and_then(|root| root.as_movie_clip())
+        {
+            let goto_info = GotoInfo {
+                frame: 1,
+                stop_or_play: StopOrPlay::Stop,
+            };
+
+            mc.goto_frame(context, goto_info);
+        }
+    }
+    fn forward_root_movie(context: &mut UpdateContext<'_>) {
+        if let Some(mc) = context
+            .stage
+            .root_clip()
+            .and_then(|root| root.as_movie_clip())
+        {
+            mc.next_frame(context);
+        }
+    }
+    fn back_root_movie(context: &mut UpdateContext<'_>) {
+        if let Some(mc) = context
+            .stage
+            .root_clip()
+            .and_then(|root| root.as_movie_clip())
+        {
+            mc.prev_frame(context);
+        }
+    }
+
+    fn set_run_state(&mut self, state: RunState) {
+        let play_audio = match state {
+            RunState::Playing => true,
+            RunState::Suspended => false,
+            // Do not run audio when stepping frame-by-frame,
+            // to avoid unpleasant short bursts of sound.
+            RunState::Stepping => false,
+        };
+
+        if play_audio {
+            // Allow auto-play after user gesture for web backends.
+            self.audio.play();
+        } else {
+            self.audio.pause();
+        }
+
+        self.run_state = state;
+    }
+
+    /// AQW build: suspends this player's audio output, or resumes it (only while playing):
+    /// for a tab behind another one, whose sound is muted anyway. The backend stops its
+    /// output stream; sounds started meanwhile run silently by the clock and end on time
+    /// (see `AudioMixer::enter_silent_mode`).
+    pub fn set_audio_suspended(&mut self, suspended: bool) {
+        if suspended {
+            self.audio.pause();
+        } else if self.is_playing() {
+            self.audio.play();
+        }
+    }
+
+    pub fn set_is_playing(&mut self, v: bool) {
+        self.set_run_state(if v {
+            RunState::Playing
+        } else {
+            RunState::Suspended
+        });
+    }
+
+    pub fn suspend_after_next_frame(&mut self) {
+        self.set_run_state(RunState::Stepping);
+    }
+
+    pub fn needs_render(&self) -> bool {
+        self.needs_render
+    }
+
+    /// AQW build: gc-arena only collects in proportion to new allocations and sleeps until the
+    /// heap grows by half, so with AQW's large, slowly-growing heap a cycle takes minutes. Until
+    /// a cycle finishes, every removed-but-unreferenced clip (avatars of players who left,
+    /// closed inventory icons) stays on the orphan list and is constructed and run on every
+    /// goto - tens of thousands of objects after 10 minutes of play. Adding steady debt per
+    /// frame finishes a cycle in about `gc_cycle_seconds()` regardless of allocation rate; it
+    /// only changes *when* garbage is freed.
+    fn add_gc_pressure(&self) {
+        let seconds = gc_cycle_seconds();
+        if seconds <= 0.0 {
+            return;
+        }
+        // A full cycle costs roughly (mark + trace + keep) work per live `Gc` with the default
+        // pacing: 0.1 + 0.4 + 0.05.
+        const CYCLE_WORK_PER_GC: f64 = 0.55;
+        let frames_per_cycle = (seconds * self.frame_rate).max(1.0);
+        let arena = self.gc_arena.borrow();
+        let metrics = arena.metrics();
+        metrics.adjust_debt(metrics.total_gc_count() as f64 * CYCLE_WORK_PER_GC / frames_per_cycle);
+    }
+
+    /// AQW build: logs the `top` kinds of GC values there are most of (AS3 objects by class),
+    /// to find what grows in long sessions, then what grew most since the last call and what
+    /// holds one of each of those. Walks the whole heap, so it takes a moment.
+    pub fn log_heap_census(&mut self, top: usize) {
+        static LAST: std::sync::Mutex<Option<std::collections::HashMap<String, u64>>> =
+            std::sync::Mutex::new(None);
+        let started = Instant::now();
+        let (counts, grown, paths) = self.gc_arena.borrow().mutate(|_, root| {
+            let found = crate::aqw_retention::census(root);
+            let counts: std::collections::HashMap<String, u64> =
+                found.iter().map(|(kind, (n, _))| (kind.clone(), *n)).collect();
+            let last = LAST
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .replace(counts.clone());
+            let mut grown: Vec<(String, u64, *const ())> = last
+                .map(|last| {
+                    found
+                        .into_iter()
+                        .map(|(kind, (n, sample))| {
+                            let before = last.get(&kind).copied().unwrap_or(0);
+                            (kind, n.saturating_sub(before), sample)
+                        })
+                        .filter(|(_, more, _)| *more >= 1000)
+                        .collect()
+                })
+                .unwrap_or_default();
+            grown.sort_by(|a, b| b.1.cmp(&a.1));
+            grown.truncate(6);
+            let targets: Vec<*const ()> = grown.iter().map(|g| g.2).collect();
+            let paths = if targets.is_empty() {
+                Vec::new()
+            } else {
+                crate::aqw_retention::retention_paths(root, &targets)
+            };
+            let grown: Vec<(String, u64)> = grown.into_iter().map(|g| (g.0, g.1)).collect();
+            (counts, grown, paths)
+        });
+        for ((kind, more), path) in grown.iter().zip(&paths) {
+            tracing::warn!(target: "ruffle_aqw_perf", "heap census: {kind} grew by {more}; one is held by:");
+            for (depth, line) in path.iter().enumerate() {
+                // A long list shows its start and its end, never thousands of links.
+                if depth < 25 || depth + 15 > path.len() {
+                    tracing::warn!(target: "ruffle_aqw_perf", "  {depth:>3}: {line}");
+                }
+            }
+        }
+        let total: u64 = counts.values().sum();
+        let mut counts: Vec<(String, u64)> = counts.into_iter().collect();
+        counts.sort_by(|a, b| b.1.cmp(&a.1));
+        counts.truncate(top);
+        tracing::warn!(
+            target: "ruffle_aqw_perf",
+            "heap census: {total} reachable ({:.0} ms); most: {counts:?}",
+            started.elapsed().as_secs_f64() * 1000.0
+        );
+    }
+
+    /// AQW build: logs what keeps up to `max_targets` orphaned clips of AS3 class `class`
+    /// alive (oldest, middle, newest). Walks the whole heap once, so it takes a moment.
+    pub fn log_retention_paths(&mut self, class: &str, max_targets: usize) {
+        use crate::avm2::object::TObject;
+        let targets: Vec<*const ()> = self.mutate_with_update_context(|context| {
+            let mut found = Vec::new();
+            OrphanManager::each_orphan_obj(context, |orphan, _| {
+                if orphan
+                    .object2()
+                    .is_some_and(|o| o.instance_class().name().local_name().to_string() == class)
+                {
+                    found.push(orphan.as_ptr() as *const ());
+                }
+            });
+            let n = found.len();
+            let mut picked: Vec<_> = [0, n / 2, n.saturating_sub(1)]
+                .into_iter()
+                .filter(|&i| i < n)
+                .map(|i| found[i])
+                .collect();
+            picked.dedup();
+            picked.truncate(max_targets);
+            picked
+        });
+        if targets.is_empty() {
+            return;
+        }
+        let started = Instant::now();
+        let paths = self
+            .gc_arena
+            .borrow()
+            .mutate(|_, root| crate::aqw_retention::retention_paths(root, &targets));
+        tracing::warn!(
+            target: "ruffle_aqw_perf",
+            "retention report for {} orphaned {class} ({:.0} ms):",
+            targets.len(),
+            started.elapsed().as_secs_f64() * 1000.0
+        );
+        for (i, path) in paths.iter().enumerate() {
+            for (depth, line) in path.iter().enumerate() {
+                tracing::warn!(target: "ruffle_aqw_perf", "  #{i} {depth:>3}: {line}");
+            }
+        }
+    }
+
+    /// Turu: logs what keeps up to `max_targets` live `LoaderInfo`s whose movie's URL contains
+    /// `url_part` alive (oldest, middle, newest), to find why loaded images aren't freed. Walks
+    /// the whole heap once, so it takes a moment.
+    pub fn log_loader_retention(&mut self, url_part: &str, max_targets: usize) {
+        let (live, targets): (usize, Vec<*const ()>) = self.mutate_with_update_context(|context| {
+            let found: Vec<*const ()> = context
+                .avm2
+                .aqw_loader_infos(context.gc())
+                .into_iter()
+                .filter(|li| li.loader_stream().movie().url().contains(url_part))
+                .map(|li| gc_arena::Gc::as_ptr(li.0) as *const ())
+                .collect();
+            let n = found.len();
+            let mut picked: Vec<_> = [0, n / 2, n.saturating_sub(1)]
+                .into_iter()
+                .filter(|&i| i < n)
+                .map(|i| found[i])
+                .collect();
+            picked.dedup();
+            picked.truncate(max_targets);
+            (n, picked)
+        });
+        tracing::warn!(
+            target: "ruffle_aqw_perf",
+            "loader retention: {live} live LoaderInfos for movies matching {url_part:?}"
+        );
+        if targets.is_empty() {
+            return;
+        }
+        let started = Instant::now();
+        let paths = self
+            .gc_arena
+            .borrow()
+            .mutate(|_, root| crate::aqw_retention::retention_paths(root, &targets));
+        tracing::warn!(
+            target: "ruffle_aqw_perf",
+            "retention report for {} LoaderInfos ({:.0} ms):",
+            targets.len(),
+            started.elapsed().as_secs_f64() * 1000.0
+        );
+        for (i, path) in paths.iter().enumerate() {
+            for (depth, line) in path.iter().enumerate() {
+                tracing::warn!(target: "ruffle_aqw_perf", "  #{i} {depth:>3}: {line}");
+            }
+        }
+    }
+
+    /// Turu: logs what keeps up to `max_targets` loaded movies whose URL contains `url_part`
+    /// alive (their libraries are freed only once the movie isn't reached: see
+    /// `Library::sweep_movie_libraries`), to find why a busy map's gear stays loaded. Walks the
+    /// whole heap once, so it takes a moment.
+    pub fn log_movie_retention(&mut self, url_part: &str, max_targets: usize) {
+        let (live, targets): (usize, Vec<*const ()>) = self.mutate_with_update_context(|context| {
+            let mut found: Vec<(String, *const ())> = context
+                .library
+                .known_movies()
+                .filter(|movie| movie.url().contains(url_part))
+                .map(|movie| (movie.url().to_owned(), movie.as_ptr() as *const ()))
+                .collect();
+            // (In URL order, so the picks are spread out rather than the hash map's order.)
+            found.sort();
+            let n = found.len();
+            let mut picked: Vec<_> = (0..max_targets)
+                .map(|i| i * n / max_targets.max(1))
+                .filter(|&i| i < n)
+                .map(|i| found[i].1)
+                .collect();
+            picked.dedup();
+            (n, picked)
+        });
+        tracing::warn!(
+            target: "ruffle_aqw_perf",
+            "movie retention: {live} loaded movies matching {url_part:?}"
+        );
+        if targets.is_empty() {
+            return;
+        }
+        let started = Instant::now();
+        // (Each library holds its own movie: set them aside, as the libraries' test does, to
+        // see what else holds it.)
+        let set_aside = self.mutate_with_update_context(|context| {
+            context.library.aqw_set_aside_libraries(true, &[])
+        });
+        let paths = self
+            .gc_arena
+            .borrow()
+            .mutate(|_, root| crate::aqw_retention::retention_paths(root, &targets));
+        self.mutate_with_update_context(|context| {
+            context.library.aqw_set_aside_libraries(false, &set_aside)
+        });
+        tracing::warn!(
+            target: "ruffle_aqw_perf",
+            "retention report for {} movies ({:.0} ms):",
+            targets.len(),
+            started.elapsed().as_secs_f64() * 1000.0
+        );
+        for (i, path) in paths.iter().enumerate() {
+            for (depth, line) in path.iter().enumerate() {
+                tracing::warn!(target: "ruffle_aqw_perf", "  #{i} {depth:>3}: {line}");
+            }
+        }
+    }
+
+    /// Turu: a loaded movie whose URL `matches` (see `Library::loaded_movie`).
+    pub fn loaded_movie(
+        &mut self,
+        matches: impl Fn(&str) -> bool,
+    ) -> Option<Arc<crate::tag_utils::SwfMovieData>> {
+        self.mutate_with_update_context(|context| context.library.loaded_movie(&matches))
+    }
+
+    /// AQW build, for the perf log: the URLs with the most live movies (`url xN`, with how many
+    /// are images and their decoded size), to find what's loaded again and again and kept.
+    pub fn aqw_movie_census(&mut self, top: usize) -> String {
+        let rows = self.mutate_with_update_context(|context| context.library.movie_census(top));
+        rows.iter()
+            .map(|(url, n, images, pixels)| {
+                let url = url.split('?').next().unwrap_or(url);
+                let url = url.rsplit("/gamefiles/").next().unwrap_or(url);
+                if *images > 0 {
+                    format!(
+                        "{url} x{n} ({images} images, {:.1} MB pixels)",
+                        *pixels as f64 / 1048576.0
+                    )
+                } else {
+                    format!("{url} x{n}")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    /// AQW build, for the perf log: the `top` URLs whose live movies hold the most memory, as
+    /// `url xN 1.7 MB` (see `MovieLibraries::movie_sizes`).
+    pub fn aqw_movie_sizes(&mut self, top: usize) -> String {
+        let rows = self.mutate_with_update_context(|context| context.library.movie_sizes(top));
+        rows.iter()
+            .map(|(url, n, bytes)| {
+                let url = url.split('?').next().unwrap_or(url);
+                let url = url.rsplit("/gamefiles/").next().unwrap_or(url);
+                format!("{url} x{n} {:.1} MB", *bytes as f64 / 1048576.0)
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    /// AQW build, for the perf log: loaded SWF movies and live GC objects.
+    pub fn aqw_memory_report(&mut self) -> String {
+        let gc_objects = self.gc_arena.borrow().metrics().total_gc_count();
+        let movies =
+            self.mutate_with_update_context(|context| context.library.loaded_movie_count());
+        let freed = self.mutate_with_update_context(|context| context.library.freed_movie_count());
+        let freed_gear =
+            self.mutate_with_update_context(|context| context.library.freed_gear_count());
+        let (_, urls, total, distinct) =
+            self.mutate_with_update_context(|context| context.library.movie_data_stats());
+        let (parsed, shared) = crate::display_object::graphic::shared_shapes::counts();
+        // (How the freeing of unused libraries is doing: tested and found in use so far, the
+        // GC cycles so far and the longest end of a cycle since the last line.)
+        let (tested, in_use) = crate::library::library_gc_counts();
+        let (longest, _, cycles) = gc_finalize_micros(true);
+        // (Frame scripts of clips put on the stage between frames, see
+        // `frame_lifecycle::early_scripts`: run early so far, in how many goes, and clips drawn
+        // with a script still waiting.)
+        let (early_runs, early_scripts, drawn_waiting) =
+            crate::frame_lifecycle::early_scripts::counts();
+        let (early_walks, early_micros) = crate::frame_lifecycle::early_scripts::walks();
+        let (marks_scripts, marks_exit, marks_idle) =
+            crate::frame_lifecycle::early_scripts::marks();
+        const MB: f64 = 1024.0 * 1024.0;
+        format!(
+            "{movies} loaded SWFs ({freed} freed so far, {tested} tested, {in_use} found in use, {freed_gear} gear out of a domain in use; {urls} distinct URLs; SWF data {:.0} MB, {:.0} MB distinct; shape tags parsed {parsed}, shared {shared}), {gc_objects} GC objects ({cycles} GC cycles, longest step at a cycle's end {:.1} ms); frame scripts run early {early_scripts} in {early_runs} goes ({early_walks} looks, {:.0} ms in all; asked for in the script phase {marks_scripts}, the exit phase {marks_exit}, between frames {marks_idle}), clips drawn before theirs {drawn_waiting}",
+            total as f64 / MB,
+            distinct as f64 / MB,
+            longest as f64 / 1000.0,
+            early_micros as f64 / 1000.0
+        )
+    }
+
+    /// AQW build, for the perf log: sharp copies of small snapshots made so far and the draws
+    /// given to them (see `bitmap_data::Sharp`); `None` while the switch is off.
+    pub fn sharp_snapshot_counts() -> Option<(u64, u64)> {
+        use crate::bitmap::bitmap_data::Sharp;
+        Sharp::enabled().then(Sharp::stats)
+    }
+
+    /// AQW build, for the perf log: `useWeakReference` listeners registered so far
+    /// (method closures, anonymous closures).
+    pub fn weak_listener_counts() -> (u64, u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        (
+            crate::avm2::WEAK_LISTENERS.load(Relaxed),
+            crate::avm2::WEAK_ANON_LISTENERS.load(Relaxed),
+        )
+    }
+
+    pub fn frames_run(&self) -> u64 {
+        self.frames_run
+    }
+
+    /// AQW build, for the perf log: (live orphans, display objects on stage, display objects
+    /// under orphans, the most common orphan AS3 classes). Every goto walks all of them, so
+    /// growth here slows the game down.
+    pub fn display_object_counts(&mut self) -> (usize, usize, usize, Vec<(String, usize)>) {
+        use crate::avm2::object::TObject;
+        fn count(object: DisplayObject<'_>) -> usize {
+            1 + object
+                .as_container()
+                .map(|c| c.iter_render_list().map(count).sum())
+                .unwrap_or(0)
+        }
+        self.mutate_with_update_context(|context| {
+            let on_stage = count(context.stage.into());
+            let (mut orphans, mut under_orphans) = (0, 0);
+            let mut classes: HashMap<String, usize> = HashMap::new();
+            OrphanManager::each_orphan_obj(context, |orphan, _| {
+                orphans += 1;
+                under_orphans += count(orphan);
+                let class = orphan.object2().map_or_else(
+                    || "<no AS3 object>".to_string(),
+                    |object| object.instance_class().name().local_name().to_string(),
+                );
+                *classes.entry(class).or_default() += 1;
+            });
+            let mut classes: Vec<_> = classes.into_iter().collect();
+            classes.sort_by(|a, b| b.1.cmp(&a.1));
+            classes.truncate(5);
+            (orphans, on_stage, under_orphans, classes)
+        })
+    }
+
+    /// Turu (diagnostic): the cacheAsBitmap textures that objects on the stage and orphans (with
+    /// their children) hold: count and MB for each, then the classes holding the most bytes.
+    /// What the renderer counts beyond these is held by objects reachable from neither (off the
+    /// display list, or garbage the GC hasn't freed yet).
+    pub fn aqw_cache_census(&mut self) -> String {
+        use crate::avm2::object::TObject;
+        #[derive(Default)]
+        struct Tally {
+            count: usize,
+            bytes: u64,
+        }
+        fn walk<'gc>(
+            object: DisplayObject<'gc>,
+            tally: &mut Tally,
+            classes: &mut HashMap<String, (usize, u64)>,
+        ) {
+            if let Some((width, height)) = object.base().aqw_cache_size() {
+                let bytes = width as u64 * height as u64 * 4;
+                tally.count += 1;
+                tally.bytes += bytes;
+                let class = object.object2().map_or_else(
+                    || "<no AS3 object>".to_string(),
+                    |o| o.instance_class().name().local_name().to_string(),
+                );
+                let entry = classes.entry(class).or_default();
+                entry.0 += 1;
+                entry.1 += bytes;
+            }
+            if let Some(container) = object.as_container() {
+                for child in container.iter_render_list() {
+                    walk(child, tally, classes);
+                }
+            }
+        }
+        self.mutate_with_update_context(|context| {
+            let (mut on_stage, mut orphans) = (Tally::default(), Tally::default());
+            let mut classes = HashMap::new();
+            walk(context.stage.into(), &mut on_stage, &mut classes);
+            OrphanManager::each_orphan_obj(context, |orphan, _| {
+                walk(orphan, &mut orphans, &mut classes);
+            });
+            let mut classes: Vec<_> = classes.into_iter().collect();
+            classes.sort_by(|a, b| b.1.1.cmp(&a.1.1));
+            const MB: f64 = 1024.0 * 1024.0;
+            let top = classes
+                .iter()
+                .take(6)
+                .map(|(class, (count, bytes))| {
+                    format!("{class} x{count} ({:.0} MB)", *bytes as f64 / MB)
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!(
+                "on stage {} ({:.0} MB), orphans {} ({:.0} MB); by class: {top}",
+                on_stage.count,
+                on_stage.bytes as f64 / MB,
+                orphans.count,
+                orphans.bytes as f64 / MB,
+            )
+        })
+    }
+
+    pub fn background_color(&mut self) -> Option<Color> {
+        self.mutate_with_update_context(|context| context.stage.background_color())
+    }
+
+    pub fn set_background_color(&mut self, color: Option<Color>) {
+        self.mutate_with_update_context(|context| context.stage.set_background_color(color))
+    }
+
+    pub fn letterbox(&mut self) -> Letterbox {
+        self.mutate_with_update_context(|context| context.stage.letterbox())
+    }
+
+    pub fn set_letterbox(&mut self, letterbox: Letterbox) {
+        self.mutate_with_update_context(|context| context.stage.set_letterbox(letterbox))
+    }
+
+    pub fn movie_width(&mut self) -> u32 {
+        self.mutate_with_update_context(|context| context.stage.movie_size().0)
+    }
+
+    pub fn movie_height(&mut self) -> u32 {
+        self.mutate_with_update_context(|context| context.stage.movie_size().1)
+    }
+
+    pub fn viewport_dimensions(&mut self) -> ViewportDimensions {
+        self.mutate_with_update_context(|context| context.renderer.viewport_dimensions())
+    }
+
+    pub fn set_viewport_dimensions(&mut self, dimensions: ViewportDimensions) {
+        self.mutate_with_update_context(|context| {
+            context.renderer.set_viewport_dimensions(dimensions);
+            context.stage.build_matrices(context);
+        });
+
+        // Flash Player renders right away when the viewport is resized,
+        // without waiting for the next frame.
+        // AQW build: the next picture is for the new size (with frame interpolation it would
+        // be drawn from the last one recorded, for the old size, see `replay::Saved::plan`).
+        self.needs_render = true;
+    }
+
+    pub fn set_show_menu(&mut self, show_menu: bool) {
+        self.mutate_with_update_context(|context| {
+            let stage = context.stage;
+            stage.set_show_menu(show_menu);
+        })
+    }
+
+    /// Set whether the Stage's display state can be changed.
+    pub fn set_allow_fullscreen(&mut self, allow_fullscreen: bool) {
+        self.mutate_with_update_context(|context| {
+            let stage = context.stage;
+            stage.set_allow_fullscreen(allow_fullscreen);
+        })
+    }
+
+    pub fn quality(&mut self) -> StageQuality {
+        self.mutate_with_update_context(|context| context.stage.quality())
+    }
+
+    pub fn set_quality(&mut self, quality: StageQuality) {
+        self.mutate_with_update_context(|context| {
+            context.stage.set_quality(context, quality);
+        })
+    }
+
+    pub fn set_window_mode(&mut self, window_mode: &str) {
+        self.mutate_with_update_context(|context| {
+            let stage = context.stage;
+            if let Ok(window_mode) = WindowMode::from_str(window_mode) {
+                stage.set_window_mode(window_mode);
+            }
+        })
+    }
+
+    pub fn scale_mode(&mut self) -> StageScaleMode {
+        self.mutate_with_update_context(|context| context.stage.scale_mode())
+    }
+
+    pub fn set_scale_mode(&mut self, scale_mode: StageScaleMode) {
+        self.mutate_with_update_context(|context| {
+            context.stage.set_scale_mode(context, scale_mode, false);
+        })
+    }
+
+    pub fn forced_scale_mode(&mut self) -> bool {
+        self.mutate_with_update_context(|context| context.stage.forced_scale_mode())
+    }
+
+    pub fn set_forced_scale_mode(&mut self, force: bool) {
+        self.mutate_with_update_context(|context| {
+            context.stage.set_forced_scale_mode(force);
+        })
+    }
+
+    /// Handle an event sent into the player from the external windowing system
+    /// or an HTML element.
+    pub fn handle_event(&mut self, event: PlayerEvent) -> bool {
+        match event {
+            PlayerEvent::FocusGained | PlayerEvent::FocusLost => self.handle_focus_event(event),
+            PlayerEvent::KeyDown { .. }
+            | PlayerEvent::KeyUp { .. }
+            | PlayerEvent::MouseMove { .. }
+            | PlayerEvent::MouseUp { .. }
+            | PlayerEvent::MouseDown { .. }
+            | PlayerEvent::MouseLeave
+            | PlayerEvent::MouseWheel { .. }
+            | PlayerEvent::GamepadButtonDown { .. }
+            | PlayerEvent::GamepadButtonUp { .. }
+            | PlayerEvent::Ime { .. }
+            | PlayerEvent::TextInput { .. }
+            | PlayerEvent::TextControl { .. } => self.handle_input_event(event),
+        }
+    }
+
+    /// Turu: finger `id` that isn't the mouse (Flash's secondary touch point) at `x`, `y`
+    /// in window pixels, as a `TouchEvent` (`touchBegin`, `touchMove`, `touchEnd`, bubbling,
+    /// `isPrimaryTouchPoint` false) on the object under it, else the stage. Flash sends no mouse
+    /// events for such a finger. Only when the frontend `supports_touch_events`, and only for
+    /// AVM2 movies. Returns whether a listener got it.
+    pub fn handle_touch(&mut self, phase: TouchPhase, id: i32, x: f64, y: f64) -> bool {
+        if !self.ui.supports_touch_events() {
+            return false;
+        }
+        let point = self.mutate_with_update_context(|context| context.stage.inverse_view_matrix())
+            * Point::from_pixels(x, y);
+        // The pick and the event's local point go by the mouse's position.
+        let mouse = std::mem::replace(&mut self.mouse_position, point);
+        let handled = self.mutate_with_update_context(|context| {
+            let target = run_mouse_pick(context, false)
+                .map(|object| object.as_displayobject())
+                .unwrap_or_else(|| context.stage.into());
+            if !target.movie().is_action_script_3() {
+                return false;
+            }
+            let Some(object) = target.object2() else {
+                return false;
+            };
+            let event_type = match phase {
+                TouchPhase::Begin => "touchBegin",
+                TouchPhase::Move => "touchMove",
+                TouchPhase::End => "touchEnd",
+            };
+            let local = target.local_mouse_position(context);
+            let mut activation = Avm2Activation::from_nothing(context);
+            let class = activation.avm2().classes().touchevent;
+            let event_type = AvmString::new_utf8(activation.gc(), event_type);
+            let ctrl = activation.context.input.is_key_down(KeyCode::CONTROL);
+            let alt = activation.context.input.is_key_down(KeyCode::ALT);
+            let shift = activation.context.input.is_key_down(KeyCode::SHIFT);
+            let event = Avm2EventObject::from_class_and_args(
+                &mut activation,
+                class,
+                &[
+                    event_type.into(),
+                    true.into(),
+                    false.into(),
+                    id.into(),
+                    false.into(),
+                    local.x.to_pixels().into(),
+                    local.y.to_pixels().into(),
+                    f64::NAN.into(),
+                    f64::NAN.into(),
+                    f64::NAN.into(),
+                    crate::avm2::Value::Null,
+                    ctrl.into(),
+                    alt.into(),
+                    shift.into(),
+                ],
+            );
+            Avm2::dispatch_event(activation.context, event, object.into())
+        });
+        self.mouse_position = mouse;
+        handled
+    }
+
+    fn handle_focus_event(&mut self, event: PlayerEvent) -> bool {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            self.input.clear_keys();
+            self.mutate_with_update_context(|context| {
+                let event_name = match event {
+                    PlayerEvent::FocusLost => "deactivate",
+                    PlayerEvent::FocusGained => "activate",
+                    _ => return,
+                };
+                if let Some(stage) = context.stage.object2() {
+                    let evt = Avm2EventObject::bare_default_event(context, event_name);
+                    Avm2::dispatch_event(context, evt, stage.into());
+                }
+            });
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        if let PlayerEvent::FocusLost = event {
+            self.mutate_with_update_context(|context| {
+                let focus_tracker = context.focus_tracker;
+                focus_tracker.reset_focus(context);
+            });
+        }
+
+        true
+    }
+
+    /// Input event handling is a complicated affair, involving several different
+    /// concerns that need to resolve with specific priority.
+    ///
+    /// 0. Transform gamepad button events into key events.
+    /// 1. If the incoming event is text input or key input that could be
+    ///    related to text input (e.g. pressing a letter key), we dispatch a
+    ///    key press event onto the stage.
+    /// 2. If the event from step 3 was not handled, we check if an `EditText`
+    ///    object is in focus and dispatch a text-control event to said object.
+    /// 3. If the incoming event is text input, and neither step 3 nor step 4
+    ///    resulted in an event being handled, we dispatch a text input event
+    ///    to the currently focused `EditText` (if present).
+    /// 4. Regardless of all prior event handling, we dispatch the event
+    ///    through the stage normally.
+    /// 5. Then, we dispatch the event through AVM1 global listener objects.
+    /// 6. The AVM1 action queue is drained.
+    /// 7. Mouse state is updated. This triggers button rollovers, which are a
+    ///    second wave of event processing.
+    fn handle_input_event(&mut self, event: PlayerEvent) -> bool {
+        let mut player_event_handled = false;
+        let prev_mouse_buttons = self.input.get_mouse_down_buttons();
+        let Some(event) = self.input.process_event(event) else {
+            return false;
+        };
+
+        let changed_mouse_buttons = self
+            .input
+            .get_mouse_down_buttons()
+            .symmetric_difference(prev_mouse_buttons);
+
+        self.mutate_with_update_context(|context| {
+            let button_event = ButtonKeyCode::from_input_event(&event)
+                .map(|key_code| ClipEvent::KeyPress { key_code });
+
+            if let InputEvent::KeyDown {
+                key_code,
+                key_char,
+                key_location,
+            }
+            | InputEvent::KeyUp {
+                key_code,
+                key_char,
+                key_location,
+            } = &event
+            {
+                let ctrl_key = context.input.is_key_down(KeyCode::CONTROL);
+                let alt_key = context.input.is_key_down(KeyCode::ALT);
+                let shift_key = context.input.is_key_down(KeyCode::SHIFT);
+
+                let mut activation = Avm2Activation::from_nothing(context);
+
+                let event_name = match event {
+                    InputEvent::KeyDown { .. } => istr!("keyDown"),
+                    InputEvent::KeyUp { .. } => istr!("keyUp"),
+                    _ => unreachable!(),
+                };
+
+                let keyboardevent_class = activation.avm2().classes().keyboardevent;
+
+                // ctrlKey and controlKey can be different from each other on Mac.
+                // commandKey should be supported.
+                let keyboard_event = Avm2EventObject::from_class_and_args(
+                    &mut activation,
+                    keyboardevent_class,
+                    &[
+                        event_name.into(),                       /* type */
+                        true.into(),                             /* bubbles */
+                        false.into(),                            /* cancelable */
+                        key_char.map_or(0, |c| c as u32).into(), /* charCode */
+                        key_code.value().into(),                 /* keyCode */
+                        (*key_location as u32).into(),           /* keyLocation */
+                        ctrl_key.into(),                         /* ctrlKey */
+                        alt_key.into(),                          /* altKey */
+                        shift_key.into(),                        /* shiftKey */
+                        ctrl_key.into(),                         /* controlKey */
+                    ],
+                );
+
+                let target_object = activation
+                    .context
+                    .focus_tracker
+                    .get()
+                    .map(|o| o.as_displayobject())
+                    .unwrap_or_else(|| activation.context.stage.into());
+
+                if target_object.movie().is_action_script_3() {
+                    let target = target_object
+                        .object2()
+                        .expect("DisplayObject was not constructed!");
+
+                    Avm2::dispatch_event(activation.context, keyboard_event, target.into());
+                }
+            }
+
+            // Propagate clip events.
+            let (clip_event, listener) = match &event {
+                InputEvent::KeyDown { .. } => (
+                    Some(ClipEvent::KeyDown),
+                    Some((istr!(context, "Key"), istr!(context, "onKeyDown"), vec![])),
+                ),
+                InputEvent::KeyUp { .. } => (
+                    Some(ClipEvent::KeyUp),
+                    Some((istr!(context, "Key"), istr!(context, "onKeyUp"), vec![])),
+                ),
+                InputEvent::MouseMove { .. } => (
+                    Some(ClipEvent::MouseMove),
+                    Some((
+                        istr!(context, "Mouse"),
+                        istr!(context, "onMouseMove"),
+                        vec![],
+                    )),
+                ),
+                InputEvent::MouseUp {
+                    button: MouseButton::Left,
+                    ..
+                } => (
+                    Some(ClipEvent::MouseUp),
+                    Some((istr!(context, "Mouse"), istr!(context, "onMouseUp"), vec![])),
+                ),
+                InputEvent::MouseDown {
+                    button: MouseButton::Left,
+                    ..
+                } => (
+                    Some(ClipEvent::MouseDown),
+                    Some((
+                        istr!(context, "Mouse"),
+                        istr!(context, "onMouseDown"),
+                        vec![],
+                    )),
+                ),
+                InputEvent::MouseWheel { delta } => {
+                    let delta = Value::from(delta.lines());
+                    (
+                        None,
+                        Some((
+                            istr!(context, "Mouse"),
+                            istr!(context, "onMouseWheel"),
+                            vec![delta],
+                        )),
+                    )
+                }
+                InputEvent::MouseUp {
+                    button: MouseButton::Right,
+                    ..
+                } => (Some(ClipEvent::RightMouseUp), None),
+                InputEvent::MouseDown {
+                    button: MouseButton::Right,
+                    ..
+                } => (Some(ClipEvent::RightMouseDown), None),
+                InputEvent::MouseUp {
+                    button: MouseButton::Middle,
+                    ..
+                } => (Some(ClipEvent::MiddleMouseUp), None),
+                InputEvent::MouseDown {
+                    button: MouseButton::Middle,
+                    ..
+                } => (Some(ClipEvent::MiddleMouseDown), None),
+                _ => (None, None),
+            };
+
+            // Fire clip event on all clips.
+            if let Some(clip_event) = clip_event
+                && context.stage.handle_clip_event(context, clip_event) == ClipEventResult::Handled
+            {
+                player_event_handled = true;
+            }
+
+            // AQW build: the broadcast above skips everything inside clips with
+            // `mouseEnabled = false`, but in AS3 that only affects the clip itself. A text field
+            // being drag-selected needs the moves to extend its selection: AQW's chat box sits
+            // inside such clips, so its text couldn't be highlighted. Only the pressed text
+            // field gets the move (extending a selection twice to the same spot is harmless).
+            if matches!(clip_event, Some(ClipEvent::MouseMove))
+                && let Some(pressed) = context.mouse_data.pressed
+                && pressed.as_displayobject().as_edit_text().is_some()
+            {
+                pressed.event_dispatch(context, ClipEvent::MouseMove);
+            }
+
+            // Fire event listener on appropriate object
+            if let Some((listener_type, event_name, args)) = listener
+                && let Some(root_clip) = context.stage.root_clip()
+            {
+                context.action_queue.queue_action(
+                    root_clip,
+                    ActionType::NotifyListeners {
+                        listener: listener_type,
+                        method: event_name,
+                        args,
+                    },
+                    false,
+                );
+            }
+
+            // Propagate button events.
+            // It has to be done after propagating the clip event,
+            // so that KeyPress is always fired after KeyDown.
+            let key_press_handled = if let Some(button_event) = button_event {
+                context.stage.handle_clip_event(context, button_event) == ClipEventResult::Handled
+            } else {
+                false
+            };
+
+            if key_press_handled {
+                player_event_handled = true;
+            }
+
+            // KeyPress events take precedence over text input.
+            if !key_press_handled && let Some(text) = context.focus_tracker.get_as_edit_text() {
+                if let InputEvent::TextInput { codepoint } = &event {
+                    text.text_input((*codepoint).to_string(), context);
+                }
+                if let InputEvent::TextControl { code } = &event {
+                    text.text_control_input(*code, context);
+                }
+                if let InputEvent::Ime(ime) = &event {
+                    text.ime(ime.clone(), context);
+                }
+            }
+
+            // KeyPress events also take precedence over tabbing.
+            if !key_press_handled
+                && let InputEvent::KeyDown {
+                    key_code: KeyCode::TAB,
+                    ..
+                } = &event
+            {
+                let reversed = context.input.is_key_down(KeyCode::SHIFT);
+                let tracker = context.focus_tracker;
+                tracker.cycle(context, reversed);
+            }
+
+            // KeyPress events also take precedence over keyboard navigation.
+            // Note that keyboard navigation works only when the highlight is visible.
+            if !key_press_handled
+                && context.focus_tracker.highlight().is_visible()
+                && let Some(focus) = context.focus_tracker.get()
+            {
+                if matches!(
+                    &event,
+                    InputEvent::KeyDown {
+                        key_code: KeyCode::ENTER,
+                        ..
+                    } | InputEvent::TextInput { codepoint: ' ' }
+                ) {
+                    // The button/clip is pressed and then immediately released.
+                    // We do not have to wait for KeyUp.
+                    focus.handle_clip_event(context, ClipEvent::Press { index: 0 });
+                    focus.handle_clip_event(context, ClipEvent::Release { index: 0 });
+                }
+
+                if let InputEvent::KeyDown { key_code, .. } = &event
+                    && let Some(direction) = NavigationDirection::from_key_code(*key_code)
+                {
+                    let tracker = context.focus_tracker;
+                    tracker.navigate(context, direction);
+                }
+            }
+
+            Self::run_actions(context);
+        });
+
+        // Update mouse state.
+        if let InputEvent::MouseMove { x, y }
+        | InputEvent::MouseDown { x, y, .. }
+        | InputEvent::MouseUp { x, y, .. } = event
+        {
+            let inverse_view_matrix =
+                self.mutate_with_update_context(|context| context.stage.inverse_view_matrix());
+            let prev_mouse_position = self.mouse_position;
+            self.mouse_position = inverse_view_matrix * Point::from_pixels(x, y);
+
+            // Update the dragged object here to keep it constantly in sync with the mouse position.
+            self.mutate_with_update_context(|context| {
+                Self::update_drag(context);
+            });
+
+            let is_mouse_moved = prev_mouse_position != self.mouse_position;
+
+            // This fires button rollover/press events, which should run after the above mouseMove events.
+            if self.update_mouse_state(
+                changed_mouse_buttons,
+                is_mouse_moved,
+                &mut player_event_handled,
+            ) {
+                self.needs_render = true;
+            }
+        }
+
+        if let InputEvent::MouseWheel { delta } = &event {
+            self.mutate_with_update_context(|context| {
+                let target = if let Some(over_object) = context.mouse_data.hovered {
+                    if over_object.as_displayobject().movie().is_action_script_3()
+                        || !over_object.as_displayobject().avm1_removed()
+                    {
+                        Some(over_object)
+                    } else {
+                        None
+                    }
+                } else {
+                    Some(context.stage.into())
+                };
+                if let Some(target) = target {
+                    let event = ClipEvent::MouseWheel { delta: *delta };
+                    if target.event_dispatch_to_avm2(context, event) == ClipEventResult::Handled {
+                        player_event_handled = true;
+                    }
+                    if target.handle_clip_event(context, event) == ClipEventResult::Handled {
+                        player_event_handled = true;
+                    }
+                }
+            });
+        }
+
+        if let InputEvent::MouseLeave = event
+            && self.update_mouse_state(changed_mouse_buttons, true, &mut player_event_handled)
+        {
+            self.needs_render = true;
+        }
+
+        self.mutate_with_update_context(|context| {
+            if Self::should_reset_highlight(context, event) {
+                context.focus_tracker.reset_highlight();
+            }
+        });
+
+        player_event_handled
+    }
+
+    fn should_reset_highlight(context: &mut UpdateContext<'_>, event: InputEvent) -> bool {
+        if matches!(
+            event,
+            InputEvent::MouseDown {
+                button: MouseButton::Left,
+                ..
+            }
+        ) {
+            // Left mouse button down always resets the highlight.
+            return true;
+        }
+
+        if context.root_swf.version() < 9
+            && matches!(
+                event,
+                InputEvent::MouseDown {
+                    button: MouseButton::Left | MouseButton::Right,
+                    ..
+                } | InputEvent::MouseUp {
+                    button: MouseButton::Left | MouseButton::Right,
+                    ..
+                } | InputEvent::MouseMove { .. }
+            )
+        {
+            // For SWF8 and older, other mouse events also reset the highlight.
+            return true;
+        }
+
+        false
+    }
+
+    /// Update dragged object, if any.
+    pub fn update_drag(context: &mut UpdateContext<'_>) {
+        if context.mouse_data.updating_drop_target {
+            // Prevent stack overflow.
+            return;
+        }
+        let mouse_position = *context.mouse_position;
+        if let Some(drag_object) = context.drag_object {
+            let display_object = drag_object.display_object;
+            if !display_object.movie().is_action_script_3() && display_object.avm1_removed() {
+                // Be sure to clear the drag if the object was removed.
+                *context.drag_object = None;
+                return;
+            }
+
+            let local_to_global_matrix = match display_object.parent() {
+                Some(parent) => parent.local_to_global_matrix(),
+                None => Matrix::IDENTITY,
+            };
+            let global_to_local_matrix = local_to_global_matrix.inverse().unwrap_or_default();
+
+            let new_position = if drag_object.lock_center {
+                let new_position = global_to_local_matrix * mouse_position;
+                drag_object.constraint.clamp(new_position)
+            } else {
+                // TODO: Introduce `DisplayObject::position()`?
+                let position = Point::new(display_object.x(), display_object.y());
+                let mouse_delta = mouse_position - drag_object.last_mouse_position;
+                let new_position = position + global_to_local_matrix * mouse_delta;
+                let new_position = drag_object.constraint.clamp(new_position);
+
+                let mouse_delta = local_to_global_matrix * (new_position - position);
+                drag_object.last_mouse_position += mouse_delta;
+
+                new_position
+            };
+
+            // TODO: Introduce `DisplayObject::set_position()`?
+            display_object.set_x(new_position.x);
+            display_object.set_y(new_position.y);
+
+            // Update `_droptarget` property of dragged object.
+            if let Some(movie_clip) = display_object.as_movie_clip() {
+                // Turn the dragged object invisible so that we don't pick it.
+                // TODO: This could be handled via adding a `HitTestOptions::SKIP_DRAGGED`.
+                let was_visible = display_object.visible();
+                display_object.set_visible(context, false);
+                // Set `_droptarget` to the object the mouse is hovering over.
+                context.mouse_data.updating_drop_target = true;
+                let drop_target_object = run_mouse_pick(context, false);
+                context.mouse_data.updating_drop_target = false;
+                movie_clip.set_drop_target(
+                    context.gc(),
+                    drop_target_object.map(|d| d.as_displayobject()),
+                );
+                display_object.set_visible(context, was_visible);
+            }
+        }
+    }
+
+    /// Updates the hover state of buttons.
+    fn update_mouse_state(
+        &mut self,
+        changed_mouse_buttons: EnumSet<MouseButton>,
+        is_mouse_moved: bool,
+        player_event_handled: &mut bool,
+    ) -> bool {
+        let mut new_cursor = self.mouse_cursor;
+        let mut mouse_cursor_needs_check = self.mouse_cursor_needs_check;
+        let mouse_in_stage = self.mouse_in_stage();
+
+        // Determine the display object the mouse is hovering over.
+        // Search through levels from top-to-bottom, returning the first display object that is under the mouse.
+        let needs_render = self.mutate_with_update_context(|context| {
+            // Objects may be hovered using Tab,
+            // skip mouse hover when it's not necessary.
+            let mut skip_mouse_hover = !is_mouse_moved
+                && changed_mouse_buttons.is_empty()
+                && context.mouse_data.hovered.is_some();
+
+            // AQW build: the pick walks every object under the stage (a guild's member list
+            // of 773 rows: half of each frame's time), and `update` asks for it after every
+            // frame and timer. With the mouse idle over something that is still there, its
+            // result is used nowhere below (`skip_mouse_hover` stays true, nothing reads
+            // `new_over_object`), so it isn't done. `RUFFLE_EAGER_PICK` (testing) always
+            // picks, as before.
+            let pick_unused = skip_mouse_hover
+                && !aqw_eager_pick()
+                && context.mouse_data.hovered.is_some_and(|hovered| {
+                    let hovered = hovered.as_displayobject();
+                    hovered.visible()
+                        && (hovered.movie().is_action_script_3() || !hovered.avm1_removed())
+                });
+            let new_over_object = if mouse_in_stage && !pick_unused {
+                LOOP_PICKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                run_mouse_pick(context, true)
+            } else {
+                None
+            };
+            let mut events: smallvec::SmallVec<[(InteractiveObject<'_>, ClipEvent); 2]> =
+                Default::default();
+
+            if is_mouse_moved {
+                events.push((
+                    new_over_object.unwrap_or_else(|| context.stage.into()),
+                    ClipEvent::MouseMoveInside,
+                ));
+            }
+
+            let mut new_over_object_updated = false;
+            if let Some(hovered) = context.mouse_data.hovered {
+                // Cancel hover if an object is removed from the stage.
+                if !hovered.as_displayobject().movie().is_action_script_3()
+                    && hovered.as_displayobject().avm1_removed()
+                {
+                    context.mouse_data.hovered = None;
+                    if let Some(new_object) = new_over_object
+                        && Self::check_display_object_equality(
+                            new_object.as_displayobject(),
+                            hovered.as_displayobject(),
+                        )
+                    {
+                        if let Some(state) = hovered.as_displayobject().state() {
+                            new_object.as_displayobject().set_state(context, state);
+                        }
+                        context.mouse_data.hovered = Some(new_object);
+                        new_over_object_updated = true;
+                    }
+                }
+
+                // Ensure that hover is canceled when an object disappears,
+                // even if the mouse was idle.
+                if !hovered.as_displayobject().visible() {
+                    skip_mouse_hover = false;
+                }
+            }
+
+            if let Some(pressed) = context.mouse_data.pressed
+                && !pressed.as_displayobject().movie().is_action_script_3()
+                && pressed.as_displayobject().avm1_removed()
+            {
+                context.mouse_data.pressed = None;
+                let mut display_object = None;
+                if let Some(root_clip) = context.stage.root_clip() {
+                    display_object =
+                        Self::find_first_character_instance(root_clip, pressed.as_displayobject());
+                }
+
+                if let Some(new_down_object) = display_object {
+                    if let Some(state) = pressed.as_displayobject().state() {
+                        new_down_object.set_state(context, state);
+                    }
+
+                    context.mouse_data.pressed = new_down_object.as_interactive();
+                }
+            }
+
+            // Update the cursor if the object was removed from the stage.
+            if new_cursor != MouseCursor::Arrow {
+                let object_removed =
+                    context.mouse_data.hovered.is_none() && context.mouse_data.pressed.is_none();
+                if !object_removed {
+                    mouse_cursor_needs_check = false;
+                    if changed_mouse_buttons.contains(MouseButton::Left) {
+                        // The object is pressed/released and may be removed immediately, we need to check
+                        // in the next frame if it still exists. If it doesn't, we'll update the cursor.
+                        mouse_cursor_needs_check = true;
+                    }
+                } else if mouse_cursor_needs_check {
+                    mouse_cursor_needs_check = false;
+                    new_cursor = MouseCursor::Arrow;
+                } else if !context.input.is_mouse_down(MouseButton::Left)
+                    && (is_mouse_moved || changed_mouse_buttons.contains(MouseButton::Left))
+                {
+                    // In every other case, the cursor remains until the user interacts with the mouse again.
+                    new_cursor = MouseCursor::Arrow;
+                }
+            } else {
+                mouse_cursor_needs_check = false;
+            }
+
+            let cur_over_object = context.mouse_data.hovered;
+            // Check if a new object has been hovered over.
+            if !skip_mouse_hover
+                && !InteractiveObject::option_ptr_eq(cur_over_object, new_over_object)
+            {
+                if aqw_pick_log_enabled() {
+                    aqw_log_hover(cur_over_object, new_over_object);
+                }
+                // AQW build: remember the new hovered object's ancestors now, while it's still
+                // attached (see `aqw_rollout_chain`).
+                let mut new_chain = Vec::new();
+                let mut node = new_over_object.map(|o| o.as_displayobject());
+                while let Some(object) = node {
+                    new_chain.push(object);
+                    node = object.parent();
+                }
+                context.mouse_data.aqw_rollout_chain =
+                    std::mem::replace(&mut context.mouse_data.aqw_hovered_chain, new_chain);
+                // If the mouse button is down, the object the user clicked on grabs the focus
+                // and fires "drag" events.
+                if context.input.is_mouse_down(MouseButton::Left) {
+                    context.mouse_data.hovered = new_over_object;
+                    if let Some(down_object) = context.mouse_data.pressed {
+                        if InteractiveObject::option_ptr_eq(
+                            context.mouse_data.pressed,
+                            cur_over_object,
+                        ) {
+                            // Dragged from inside the clicked object to the outside.
+                            events.push((
+                                down_object,
+                                ClipEvent::DragOut {
+                                    to: new_over_object,
+                                },
+                            ));
+                        } else if InteractiveObject::option_ptr_eq(
+                            context.mouse_data.pressed,
+                            new_over_object,
+                        ) {
+                            // Dragged from outside the clicked object to the inside.
+                            events.push((
+                                down_object,
+                                ClipEvent::DragOver {
+                                    from: cur_over_object,
+                                },
+                            ));
+                        }
+                    }
+
+                    // While dragging, dispatch hover roll/drag events.
+                    // Suppress RollOver/RollOut and DragOver/DragOut events to hovered objects while AVM1 startDrag is active
+                    let suppress_hover_events = context.drag_object.is_some()
+                        && !context.stage.movie().is_action_script_3();
+
+                    if !suppress_hover_events {
+                        // For AVM1, avoid roll events while dragging; only drag events should be emitted.
+                        let allow_roll_while_dragging = context.stage.movie().is_action_script_3();
+
+                        if let Some(cur_over_object) = cur_over_object {
+                            if allow_roll_while_dragging {
+                                events.push((
+                                    cur_over_object,
+                                    ClipEvent::RollOut {
+                                        to: new_over_object,
+                                    },
+                                ));
+                            }
+                            if !InteractiveObject::option_ptr_eq(
+                                context.mouse_data.pressed,
+                                Some(cur_over_object),
+                            ) && !cur_over_object
+                                .as_displayobject()
+                                .movie()
+                                .is_action_script_3()
+                            {
+                                events.push((
+                                    cur_over_object,
+                                    ClipEvent::DragOut {
+                                        to: new_over_object,
+                                    },
+                                ));
+                            }
+                        }
+                        if let Some(new_over_object) = new_over_object {
+                            if allow_roll_while_dragging {
+                                events.push((
+                                    new_over_object,
+                                    ClipEvent::RollOver {
+                                        from: cur_over_object,
+                                    },
+                                ));
+                            }
+                            if !InteractiveObject::option_ptr_eq(
+                                context.mouse_data.pressed,
+                                Some(new_over_object),
+                            ) && !new_over_object
+                                .as_displayobject()
+                                .movie()
+                                .is_action_script_3()
+                            {
+                                events.push((
+                                    new_over_object,
+                                    ClipEvent::DragOver {
+                                        from: cur_over_object,
+                                    },
+                                ));
+                            }
+                        }
+                    }
+                } else {
+                    // The mouse button is up, so fire rollover states for the object we are hovering over.
+                    // Rolled out of the previous object.
+                    if let Some(cur_over_object) = cur_over_object {
+                        events.push((
+                            cur_over_object,
+                            ClipEvent::RollOut {
+                                to: new_over_object,
+                            },
+                        ));
+                    }
+                    // Rolled over the new object.
+                    if let Some(new_over_object) = new_over_object {
+                        events.push((
+                            new_over_object,
+                            ClipEvent::RollOver {
+                                from: cur_over_object,
+                            },
+                        ));
+                    }
+                }
+            }
+            if !skip_mouse_hover && !new_over_object_updated {
+                context.mouse_data.hovered = new_over_object;
+            }
+
+            // This needs set even when the new_over_object hasn't changed,
+            // so that the forced cursor, if previously set, can reset properly.
+            if is_mouse_moved && context.mouse_data.forced_cursor.is_none() {
+                new_cursor =
+                    new_over_object.map_or(MouseCursor::Arrow, |o| o.mouse_cursor(context));
+            }
+
+            // Handle presses and releases.
+            for button in [MouseButton::Left, MouseButton::Middle, MouseButton::Right] {
+                if !changed_mouse_buttons.contains(button) {
+                    continue;
+                }
+
+                if context.input.is_mouse_down(button) {
+                    let event = match button {
+                        MouseButton::Left => ClipEvent::Press {
+                            index: context.input.last_click_index(),
+                        },
+                        MouseButton::Right => ClipEvent::RightPress,
+                        MouseButton::Middle => ClipEvent::MiddlePress,
+                        _ => unreachable!(),
+                    };
+                    if button == MouseButton::Left && aqw_pick_log_enabled() {
+                        aqw_log_press(context);
+                    }
+                    // Pressed on a hovered object.
+                    if let Some(over_object) = context.mouse_data.hovered {
+                        events.push((over_object, event));
+                        context
+                            .mouse_data
+                            .set_pressed(button, context.mouse_data.hovered);
+                    } else {
+                        events.push((context.stage.into(), event));
+                    }
+                } else {
+                    let event = match button {
+                        MouseButton::Left => ClipEvent::MouseUpInside,
+                        MouseButton::Right => ClipEvent::RightMouseUpInside,
+                        MouseButton::Middle => ClipEvent::MiddleMouseUpInside,
+                        _ => unreachable!(),
+                    };
+                    if let Some(over_object) = context.mouse_data.hovered {
+                        events.push((over_object, event));
+                    } else {
+                        events.push((context.stage.into(), event));
+                    }
+
+                    let mut released_inside = InteractiveObject::option_ptr_eq(
+                        context.mouse_data.pressed(button),
+                        context.mouse_data.hovered,
+                    );
+                    if let Some(down) = context.mouse_data.pressed(button)
+                        && let Some(over) = context.mouse_data.hovered
+                        && !released_inside
+                    {
+                        released_inside = Self::check_display_object_equality(
+                            down.as_displayobject(),
+                            over.as_displayobject(),
+                        );
+                    }
+                    if released_inside {
+                        let event = match button {
+                            MouseButton::Left => ClipEvent::Release {
+                                index: context.input.last_click_index(),
+                            },
+                            MouseButton::Right => ClipEvent::RightRelease,
+                            MouseButton::Middle => ClipEvent::MiddleRelease,
+                            _ => unreachable!(),
+                        };
+                        // Released inside the clicked object.
+                        if let Some(down_object) = context.mouse_data.pressed(button) {
+                            if button == MouseButton::Left {
+                                new_cursor = down_object.mouse_cursor(context);
+                            }
+                            events.push((down_object, event));
+                        } else {
+                            events.push((context.stage.into(), event));
+                        }
+                    } else {
+                        let event = match button {
+                            MouseButton::Left => ClipEvent::ReleaseOutside,
+                            MouseButton::Right => ClipEvent::RightReleaseOutside,
+                            MouseButton::Middle => ClipEvent::MiddleReleaseOutside,
+                            _ => unreachable!(),
+                        };
+                        // Released outside the clicked object.
+                        if let Some(down_object) = context.mouse_data.pressed(button) {
+                            events.push((down_object, event));
+                        } else {
+                            events.push((context.stage.into(), event));
+                        }
+
+                        if button == MouseButton::Left {
+                            // The new object is rolled over immediately.
+                            if let Some(over_object) = context.mouse_data.hovered {
+                                new_cursor = over_object.mouse_cursor(context);
+                                events.push((
+                                    over_object,
+                                    ClipEvent::RollOver {
+                                        from: cur_over_object,
+                                    },
+                                ));
+                            } else {
+                                new_cursor = MouseCursor::Arrow;
+                            }
+                        }
+                    }
+                    context.mouse_data.set_pressed(button, None);
+                }
+            }
+
+            // Fire any pending mouse events.
+            let needs_render = if events.is_empty() {
+                false
+            } else {
+                let mut refresh = false;
+                for (object, event) in events {
+                    let display_object = object.as_displayobject();
+                    if !display_object.avm1_removed() {
+                        if object.handle_clip_event(context, event) == ClipEventResult::Handled {
+                            *player_event_handled = true;
+                        }
+                        if matches!(event, ClipEvent::Press { .. }) {
+                            Self::update_focus_on_mouse_press(context, display_object);
+                        }
+                        if object.event_dispatch_to_avm2(context, event) == ClipEventResult::Handled
+                        {
+                            *player_event_handled = true;
+                        }
+                    }
+                    if !refresh && event.is_button_event() {
+                        let is_button_mode = display_object.as_avm1_button().is_some()
+                            || display_object.as_avm2_button().is_some()
+                            || display_object
+                                .as_movie_clip()
+                                .map(|mc| mc.is_button_mode(context))
+                                .unwrap_or_default();
+                        if is_button_mode {
+                            refresh = true;
+                        }
+                    }
+                }
+                refresh
+            };
+
+            // A cursor forced through `flash.ui.Mouse.cursor`
+            // overrides the automatic cursor.
+            if let Some(forced) = context.mouse_data.forced_cursor {
+                new_cursor = forced;
+            }
+
+            Self::run_actions(context);
+            needs_render
+        });
+
+        // Update mouse cursor if it has changed.
+        if new_cursor != self.mouse_cursor {
+            self.mouse_cursor = new_cursor;
+            self.ui.set_mouse_cursor(new_cursor)
+        }
+        self.mouse_cursor_needs_check = mouse_cursor_needs_check;
+
+        needs_render
+    }
+
+    fn update_focus_on_mouse_press<'gc>(
+        context: &mut UpdateContext<'gc>,
+        pressed_object: DisplayObject<'gc>,
+    ) {
+        let tracker = context.focus_tracker;
+        let mut pressed_object = pressed_object.as_interactive();
+        if InteractiveObject::option_ptr_eq(pressed_object, Some(context.stage.into())) {
+            pressed_object = None;
+        }
+
+        let should_focus = pressed_object.is_some_and(|int| {
+            // AVM2 fires focus change events even if the related object is not focusable
+            int.as_displayobject().movie().is_action_script_3()
+                || int.is_focusable_by_mouse(context)
+        });
+        if should_focus {
+            tracker.set_by_mouse(pressed_object, context);
+        } else if tracker
+            .get()
+            .is_some_and(|int| int.is_focusable_by_mouse(context))
+        {
+            // Need to clear the focus if an object focusable by mouse was un-focused.
+            tracker.set_by_mouse(None, context);
+        }
+    }
+
+    //Checks if two displayObjects have the same depth and id and accur in the same movie.s
+    fn check_display_object_equality<'gc>(
+        object1: DisplayObject<'gc>,
+        object2: DisplayObject<'gc>,
+    ) -> bool {
+        object1.depth() == object2.depth()
+            && object1.id() == object2.id()
+            && SwfMovie::ptr_eq(&object1.movie(), &object2.movie())
+    }
+    ///This searches for a display object by it's id.
+    ///When a button is being held down but the mouse stops hovering over the object
+    ///we need to know if th button is still there after goto.
+    //TODO: is there a better place to place next two functions?
+    fn find_first_character_instance<'gc>(
+        obj: DisplayObject<'gc>,
+        previous_object: DisplayObject<'gc>,
+    ) -> Option<DisplayObject<'gc>> {
+        if let Some(parent) = obj.as_container() {
+            for child in parent.iter_render_list() {
+                if Self::check_display_object_equality(child, previous_object) {
+                    return Some(child);
+                }
+
+                let display_object = Self::find_first_character_instance(child, previous_object);
+                if display_object.is_some() {
+                    return display_object;
+                }
+            }
+        }
+        None
+    }
+
+    /// Preload all pending movies in the player, including the root movie.
+    ///
+    /// This should be called periodically with a reasonable execution limit.
+    /// By default, the Player will do so after every `run_frame` using a limit
+    /// derived from the current frame rate and execution time. Clients that
+    /// want synchronous or 'lockstep' preloading may call this function with
+    /// an unlimited execution limit.
+    ///
+    /// Returns true if all preloading work has completed. Clients that want to
+    /// simulate a particular load condition or stress chunked loading may use
+    /// this in lieu of an unlimited execution limit.
+    pub fn preload(&mut self, limit: &mut ExecutionLimit) -> bool {
+        self.mutate_with_update_context(|context| {
+            let mut did_finish = true;
+
+            if let Some(root) = context
+                .stage
+                .root_clip()
+                .and_then(|root| root.as_movie_clip())
+            {
+                let was_root_movie_loaded = root.loaded_bytes() as i32 == root.total_bytes();
+                did_finish = root.preload(context, limit);
+                let is_root_movie_loaded = root.loaded_bytes() as i32 == root.total_bytes();
+
+                // The final `progress` event is fired at the end of the frame, together with
+                // `init` and `complete` (see `LoaderInfoObject::fire_init_and_complete_events`).
+                if let Some(loader_info) = root
+                    .loader_info()
+                    .filter(|_| !was_root_movie_loaded && !is_root_movie_loaded)
+                {
+                    let mut activation = Avm2Activation::from_nothing(context);
+
+                    let progress_evt = Avm2EventObject::progress_event(
+                        &mut activation,
+                        "progress",
+                        root.compressed_loaded_bytes() as usize,
+                        root.compressed_total_bytes() as usize,
+                    );
+
+                    Avm2::dispatch_event(context, progress_evt, loader_info.into());
+                }
+            }
+
+            if did_finish {
+                did_finish = LoadManager::preload_tick(context, limit);
+            }
+
+            Self::run_actions(context);
+
+            did_finish
+        })
+    }
+
+    #[instrument(level = "debug", skip_all)]
+    pub fn run_frame(&mut self) {
+        crate::display_object::interp::new_frame();
+        let frame_time = self.frame_time(750_000_000.0);
+        let frame_time = Duration::from_nanos(frame_time as u64);
+        let (mut execution_limit, may_execute_while_streaming) = match self.load_behavior {
+            LoadBehavior::Streaming => (
+                ExecutionLimit::with_max_ops_and_time(10000, frame_time),
+                true,
+            ),
+            LoadBehavior::Delayed => (
+                ExecutionLimit::with_max_ops_and_time(10000, frame_time),
+                false,
+            ),
+            LoadBehavior::Blocking => (ExecutionLimit::none(), false),
+        };
+        let preload_finished = self.preload(&mut execution_limit);
+
+        if !preload_finished && !may_execute_while_streaming {
+            return;
+        }
+
+        self.update(|context| {
+            // TODO: Is this order correct?
+            run_all_phases_avm2(context);
+            Avm1::run_frame(context);
+            AudioManager::update_sounds(context);
+            LocalConnections::update_connections(context);
+
+            // Only run the current list of callbacks - any callbacks added during callback execution
+            // will be run at the end of the *next* frame.
+            for cb in std::mem::take(context.post_frame_callbacks) {
+                (cb.callback)(context, cb.data);
+            }
+        });
+
+        self.needs_render = true;
+        crate::display_object::interp::frame_finished();
+    }
+
+    pub fn render(&mut self) {
+        let started = Instant::now();
+        self.render_impl::<true>();
+        self.recent_render_timings
+            .push_back(started.elapsed().as_secs_f64() * 1000.0);
+        if self.recent_render_timings.len() > 10 {
+            self.recent_render_timings.pop_front();
+        }
+    }
+
+    /// Does everything `render` does, except drawing the frame itself.
+    ///
+    /// `Event.RENDER` is dispatched, the display list is updated (e.g. pending
+    /// `scrollRect` changes are applied) and bitmap caches are drawn, but the
+    /// frame isn't. This is for frames that nobody looks at, like in tests.
+    pub fn render_no_draw(&mut self) {
+        self.render_impl::<false>();
+    }
+
+    #[instrument(name = "render", level = "debug", skip_all)]
+    fn render_impl<const DRAW_FRAME: bool>(&mut self) {
+        let invalidated = self.enter_arena(|_, gc_root, _| gc_root.stage.invalidated());
+
+        if invalidated {
+            self.update(|context| {
+                let stage = context.stage;
+                stage.broadcast_render(context);
+            });
+        }
+        // AQW build: clips put on the stage since the last frame by code that did not come
+        // through `update` (a finished load) run their first frame scripts before they are
+        // drawn (see `frame_lifecycle::early_scripts`; `update` does it).
+        if crate::frame_lifecycle::early_scripts::waiting() {
+            self.update(|_| {});
+        }
+
+        let mut background_color = Color::WHITE;
+
+        // AQW build: the clock shapes are stamped with when drawn (see `tessellation_cache`).
+        crate::tessellation_cache::set_clock(self.start_time.elapsed().as_secs() as u32);
+        // AQW build: frame interpolation blends objects' transforms while the stage is walked.
+        crate::display_object::interp::begin_render(self.frame_duration().as_millis());
+        let walk_started = Instant::now();
+        let (cache_draws, commands) = self.enter_arena_mut(|gc_context, gc_root, this| {
+            let stage = gc_root.stage;
+
+            // AQW build: with frame interpolation, the picture may be drawn from the last one
+            // recorded instead of walking the stage (see `replay`).
+            use crate::display_object::replay::Plan;
+            let (mut recorder, program) = match gc_root.replay.plan(this.needs_render) {
+                Plan::Walk => (None, None),
+                Plan::Record(recorder) => (Some(recorder), None),
+                Plan::Replay(program) => (None, Some(program)),
+            };
+
+            let mut cache_draws = vec![];
+            let mut render_context = RenderContext {
+                recorder: recorder.as_mut(),
+                renderer: this.renderer.deref_mut(),
+                commands: CommandList::new(),
+                cache_draws: &mut cache_draws,
+                gc_context,
+                library: &mut gc_root.library,
+                ui: this.ui.deref(),
+                transform_stack: &mut this.transform_stack,
+                is_offscreen: false,
+                use_bitmap_cache: true,
+                stage,
+                player_runtime: this.player_runtime,
+            };
+
+            // AQW build: shapes this frame draws for the first time are tessellated together,
+            // in parallel, once the frame's commands are built (see `deferred_shapes`).
+            let deferred_shapes = crate::display_object::graphic::deferred_shapes::Scope::begin();
+
+            if let Some(program) = program {
+                gc_root
+                    .replay
+                    .replay(program, &mut render_context, |context| {
+                        stage.render_viewport(context)
+                    });
+            } else {
+                stage.render_viewport(&mut render_context);
+            }
+            if let Some(recorder) = render_context.recorder.take() {
+                gc_root.replay.recorded(recorder, &render_context.commands);
+            }
+
+            #[cfg(feature = "egui")]
+            {
+                this.debug_ui
+                    .borrow_mut()
+                    .draw_debug_rects(&mut render_context, gc_root.dynamic_root);
+            }
+
+            deferred_shapes.resolve(
+                render_context.library,
+                render_context.renderer,
+                &mut render_context.commands,
+                render_context.cache_draws,
+            );
+
+            background_color =
+                if stage.window_mode() != WindowMode::Transparent || stage.is_fullscreen() {
+                    stage.background_color().unwrap_or(Color::WHITE)
+                } else {
+                    Color::from_rgba(0)
+                };
+
+            let commands = render_context.commands;
+
+            gc_root.library.sweep_font_caches();
+
+            (cache_draws, commands)
+        });
+
+        crate::display_object::interp::end_render();
+        crate::add_render_walk_micros(walk_started.elapsed().as_micros() as u64);
+        if DRAW_FRAME {
+            self.renderer
+                .submit_frame(background_color, commands, cache_draws);
+        } else if !cache_draws.is_empty() {
+            // Even an empty frame gets cleared and copied to the target, which
+            // is expensive on software renderers, so only submit it when the
+            // bitmap caches need updating.
+            self.renderer
+                .submit_frame(background_color, CommandList::new(), cache_draws);
+        }
+
+        self.needs_render = false;
+    }
+
+    /// The current frame of the main timeline, if available.
+    /// The first frame is frame 1.
+    pub fn current_frame(&self) -> Option<u16> {
+        self.current_frame
+    }
+
+    pub fn audio(&self) -> &dyn AudioBackend {
+        &*self.audio
+    }
+
+    pub fn audio_mut(&mut self) -> &mut dyn AudioBackend {
+        &mut *self.audio
+    }
+
+    pub fn navigator(&self) -> &dyn NavigatorBackend {
+        &*self.navigator
+    }
+
+    pub fn navigator_mut(&mut self) -> &mut dyn NavigatorBackend {
+        &mut *self.navigator
+    }
+
+    // The frame rate of the current movie in FPS.
+    pub fn frame_rate(&self) -> f64 {
+        self.frame_rate
+    }
+
+    pub fn renderer(&self) -> &dyn RenderBackend {
+        &*self.renderer
+    }
+
+    /// BeastQuest: the renderer went on with another graphics device after the last one was
+    /// lost: every shape and bitmap registered with it is gone (`is_lost` of their handles).
+    /// They're registered again as they're drawn; this lets go of what was kept from the
+    /// last picture and asks for a new one.
+    pub fn graphics_device_replaced(&mut self) {
+        let shapes = crate::tessellation_cache::forget_lost();
+        self.enter_arena_mut(|_, gc_root, _| gc_root.replay.forget());
+        crate::display_object::replay::changed();
+        self.needs_render = true;
+        tracing::info!(
+            target: "ruffle_aqw_perf",
+            "graphics device replaced: {shapes} shapes to prepare again when drawn"
+        );
+    }
+
+    pub fn renderer_mut(&mut self) -> &mut dyn RenderBackend {
+        &mut *self.renderer
+    }
+
+    pub fn storage(&self) -> &dyn StorageBackend {
+        &*self.storage
+    }
+
+    pub fn storage_mut(&mut self) -> &mut dyn StorageBackend {
+        &mut *self.storage
+    }
+
+    /// Only used by tests.
+    // TODO: consider removing this?
+    pub fn swap_storage(&mut self, storage: &mut Box<dyn StorageBackend>) {
+        std::mem::swap(&mut self.storage, storage);
+    }
+
+    pub fn ui(&self) -> &dyn UiBackend {
+        &*self.ui
+    }
+
+    pub fn ui_mut(&mut self) -> &mut dyn UiBackend {
+        &mut *self.ui
+    }
+
+    pub fn run_actions(context: &mut UpdateContext<'_>) {
+        // Note that actions can queue further actions, so a while loop is necessary here.
+        while let Some(action) = context.action_queue.pop_action() {
+            // We don't run frame actions if the clip was removed (or scheduled to be removed) after it queued the action.
+            if !action.is_unload
+                && (!action.clip.movie().is_action_script_3()
+                    && (action.clip.avm1_removed() || action.clip.avm1_pending_removal()))
+            {
+                continue;
+            }
+
+            match action.action_type {
+                // DoAction/clip event code.
+                ActionType::Normal { bytecode, name }
+                | ActionType::Initialize { bytecode, name } => {
+                    Avm1::run_stack_frame_for_action(action.clip, name, bytecode, context);
+                }
+                // Change the prototype of a MovieClip and run constructor events.
+                ActionType::Construct {
+                    constructor: Some(constructor),
+                    events,
+                } => {
+                    let mut activation = Activation::from_nothing(
+                        context,
+                        ActivationIdentifier::root("[Construct]"),
+                        action.clip,
+                    );
+                    // TODO(moulins): should this use `Object::prototype`?
+                    if let Ok(prototype) = constructor.get(istr!("prototype"), &mut activation)
+                        && let Some(object) = action.clip.object1()
+                    {
+                        object.define_value(
+                            activation.gc(),
+                            istr!("__proto__"),
+                            prototype,
+                            Attribute::DONT_ENUM | Attribute::DONT_DELETE,
+                        );
+                        for event in events {
+                            let _ = activation.run_child_frame_for_action(
+                                "[Actions]",
+                                action.clip,
+                                event,
+                            );
+                        }
+
+                        let _ = constructor.construct_on_existing(&mut activation, object, &[]);
+                    }
+                }
+                // Run constructor events without changing the prototype.
+                ActionType::Construct {
+                    constructor: None,
+                    events,
+                } => {
+                    for event in events {
+                        Avm1::run_stack_frame_for_action(
+                            action.clip,
+                            "[Construct]",
+                            event,
+                            context,
+                        );
+                    }
+                }
+                // Event handler method call (e.g. onEnterFrame).
+                ActionType::Method { object, name, args } => {
+                    Avm1::run_stack_frame_for_method(action.clip, object, name, &args, context);
+                }
+
+                // Event handler method call (e.g. onEnterFrame).
+                ActionType::NotifyListeners {
+                    listener,
+                    method,
+                    args,
+                } => {
+                    // A native function ends up resolving immediately,
+                    // so this doesn't require any further execution.
+                    Avm1::notify_system_listeners(action.clip, listener, method, &args, context);
+                }
+            }
+        }
+    }
+
+    /// Runs the closure `f` with an `UpdateContext`.
+    /// This takes cares of populating the `UpdateContext` struct, avoiding borrow issues.
+    pub fn mutate_with_update_context<F, R>(&mut self, f: F) -> R
+    where
+        F: for<'gc> FnOnce(&mut UpdateContext<'gc>) -> R,
+    {
+        self.enter_arena_mut(|gc_context, gc_root, this| {
+            #[allow(unused_variables)]
+            let (
+                stage,
+                root_swf,
+                library,
+                action_queue,
+                interner,
+                avm1,
+                avm2,
+                drag_object,
+                load_manager,
+                avm1_shared_objects,
+                avm2_shared_objects,
+                unbound_text_fields,
+                timers,
+                current_context_menu,
+                external_interface,
+                audio_manager,
+                stream_manager,
+                sockets,
+                net_connections,
+                local_connections,
+                orphan_manager,
+                post_frame_callbacks,
+                mouse_data,
+                dynamic_root,
+            ) = gc_root.update_context_params();
+
+            let mut update_context = UpdateContext {
+                player_version: this.player_version,
+                player_mode: this.player_mode,
+                allow_networking: this.allow_networking,
+                root_swf,
+                library,
+                rng: &mut this.rng,
+                renderer: this.renderer.deref_mut(),
+                audio: this.audio.deref_mut(),
+                navigator: this.navigator.deref_mut(),
+                ui: this.ui.deref_mut(),
+                action_queue,
+                gc_context,
+                strings: StringContext::from_parts(gc_context, interner),
+                stage,
+                mouse_data,
+                input: &this.input,
+                mouse_position: &this.mouse_position,
+                drag_object,
+                player: this.self_reference.clone(),
+                load_manager,
+                system: &mut this.system,
+                page_url: &mut this.page_url,
+                instance_counter: &mut this.instance_counter,
+                storage: this.storage.deref_mut(),
+                log: this.log.deref_mut(),
+                video: this.video.deref_mut(),
+                locale: this.locale.deref_mut(),
+                avm1_shared_objects,
+                avm2_shared_objects,
+                unbound_text_fields,
+                timers,
+                current_context_menu,
+                needs_render: &mut this.needs_render,
+                avm1,
+                avm2,
+                external_interface,
+                start_time: this.start_time,
+                update_start: Instant::now(),
+                max_execution_duration: this.max_execution_duration,
+                focus_tracker: stage.focus_tracker(),
+                times_get_time_called: 0,
+                time_offset: &mut this.time_offset,
+                audio_manager,
+                frame_rate: &mut this.frame_rate,
+                forced_frame_rate: this.forced_frame_rate,
+                actions_since_timeout_check: &mut this.actions_since_timeout_check,
+                frame_phase: &mut this.frame_phase,
+                stub_tracker: &mut this.stub_tracker,
+                stream_manager,
+                sockets,
+                net_connections,
+                local_connections,
+                orphan_manager,
+                dynamic_root,
+                post_frame_callbacks,
+                notification_sender: this.notification_sender.as_ref(),
+                frame_script_cleanup_queue: VecDeque::new(),
+            };
+
+            let prev_frame_rate = *update_context.frame_rate;
+
+            let ret = f(&mut update_context);
+
+            // If we changed the framerate, let the audio handler now.
+            if *update_context.frame_rate != prev_frame_rate {
+                update_context
+                    .audio
+                    .set_frame_rate(*update_context.frame_rate);
+            }
+
+            this.current_frame = update_context
+                .stage
+                .root_clip()
+                .and_then(|root| root.as_movie_clip())
+                .map(|clip| clip.current_frame());
+            ret
+        })
+    }
+
+    #[cfg(feature = "egui")]
+    pub fn show_debug_ui(&mut self, egui_ctx: &egui::Context, movie_offset: f64) {
+        // To allow using `mutate_with_update_context` and passing the context inside the debug ui,
+        // we avoid borrowing directly from self here.
+        // This method should only be called once and it will panic if it tries to recursively render.
+        let debug_ui = self.debug_ui.clone();
+        let mut debug_ui = debug_ui.borrow_mut();
+        self.mutate_with_update_context(|context| {
+            debug_ui.show(egui_ctx, context, movie_offset);
+        });
+    }
+
+    #[cfg(feature = "egui")]
+    pub fn debug_ui(&mut self) -> core::cell::RefMut<'_, crate::debug_ui::DebugUi> {
+        self.debug_ui.borrow_mut()
+    }
+
+    /// Update the current state of the player.
+    ///
+    /// The given function will be called with the current stage root, current
+    /// mouse hover node, AVM, and an update context.
+    ///
+    /// This particular function runs necessary post-update bookkeeping, such
+    /// as executing any actions queued on the update context, keeping the
+    /// hover state up to date, and running garbage collection.
+    pub fn update<F, R>(&mut self, func: F) -> R
+    where
+        F: for<'gc> FnOnce(&mut UpdateContext<'gc>) -> R,
+    {
+        self.update_inner(true, func)
+    }
+
+    /// [`Self::update`]; `pick` says whether to look for a newly hovered object afterwards.
+    fn update_inner<F, R>(&mut self, pick: bool, func: F) -> R
+    where
+        F: for<'gc> FnOnce(&mut UpdateContext<'gc>) -> R,
+    {
+        let rval = self.mutate_with_update_context(|context| {
+            let rval = func(context);
+
+            Self::run_actions(context);
+            // AQW build: what this put on the stage between frames runs its first frame
+            // scripts before a picture is drawn.
+            crate::frame_lifecycle::early_scripts::run(context);
+
+            rval
+        });
+
+        // Update mouse state (check for new hovered button, etc.)
+        self.mutate_with_update_context(|context| {
+            Self::update_drag(context);
+        });
+        if pick {
+            self.update_mouse_state(EnumSet::empty(), false, &mut false);
+        }
+
+        // GC
+        Self::collect_garbage(&mut self.gc_arena.borrow_mut());
+        self.unregister_freed_sounds();
+
+        rval
+    }
+
+    /// Pays off GC debt. AQW build: every cycle stops once fully marked so weak-keyed
+    /// `Dictionary`s can keep entries whose keys are alive and drop the rest (ephemerons)
+    /// before anything is swept; `collect_debt` alone could run straight through to sweeping.
+    /// Unused SWF libraries are freed at the same point (`Library::finalize_movie_libraries`).
+    ///
+    /// What happens in one go here, inside one frame, is a pause, and it was a long one with
+    /// many SWFs loaded (measured with 4,825 of them: 13 ms a cycle while 53 libraries were
+    /// tested, 57 ms with 1,150), for two reasons, both gone now:
+    /// - the last step borrowed the root data mutably through the write barrier, which made
+    ///   the collector trace all of it once more before sweeping: every character of every
+    ///   library (10 ms). That step only removes things, which needs no barrier;
+    /// - what only a tested library reaches was marked at once when the library was found in
+    ///   use (39 us a library). Now the cycle goes back to marking over frames, like
+    ///   everything else it marks, and comes here again when that is done
+    ///   (`RUFFLE_LIBRARY_REVIVE_AT_ONCE` = as it was).
+    fn collect_garbage(arena: &mut GcArena) {
+        use gc_arena::arena::CollectionPhase;
+        LOOP_GC_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let finalize = Self::finalize_marked;
+        if arena.collection_phase() != CollectionPhase::Sweeping {
+            let Some(marked) = arena.mark_debt() else {
+                return;
+            };
+            // (Timed, for the log and the load benchmark.)
+            let mut timed = FinalizeTimer(Instant::now(), false);
+            let (mut revived, libraries_revived) = finalize(marked);
+            if libraries_revived && !revive_at_once() {
+                // The libraries found in use are gray now. Nothing was removed and nothing is
+                // swept while marking goes on, and the tests run again in full when it is done:
+                // a library that comes into use meanwhile is found then.
+                return;
+            }
+            while revived {
+                let marked = arena
+                    .finish_marking()
+                    .expect("finish_marking always reaches the Marked phase");
+                revived = finalize(marked).0;
+            }
+            // Sweep right away: while the arena stays merely "marked", upgrading a weak pointer
+            // (e.g. the orphan list running a removed clip's frame scripts) resurrects a dead
+            // object — one whose movie library was just removed above, which crashed on the
+            // library lookup. Once sweeping, dead objects can no longer be upgraded.
+            if let Some(marked) = arena.finish_marking() {
+                marked.start_sweeping();
+            }
+            timed.1 = true;
+        }
+        let sweeping = arena.collection_phase() == CollectionPhase::Sweeping;
+        arena.cycle_debt();
+        if sweeping && arena.collection_phase() != CollectionPhase::Sweeping {
+            Self::forget_freed_addresses(arena);
+        }
+    }
+
+    /// AQW build: the audio backend forgets the sounds of the libraries freed since the last
+    /// call (see `Library::take_freed_sounds`). Cheap when there are none: no write barrier.
+    fn unregister_freed_sounds(&mut self) {
+        let freed = self
+            .gc_arena
+            .borrow()
+            .mutate(|_, root| root.data.borrow().library.take_freed_sounds());
+        for sound in freed {
+            self.audio.unregister_sound(sound);
+        }
+    }
+
+    /// AQW build: see `Library::forget_freed_addresses` (called when a sweep is through).
+    fn forget_freed_addresses(arena: &mut GcArena) {
+        arena.mutate(|mc, root| root.data.borrow_mut(mc).library.forget_freed_addresses());
+    }
+
+    /// AQW build: what `collect_garbage` does with a fully marked arena: the tests of the
+    /// libraries and the weak dictionaries, and, in a round that revived nothing, the removal
+    /// of what is unused. -> (something was revived, of which libraries)
+    fn finalize_marked(
+        marked: gc_arena::arena::MarkedArena<'_, Rootable![GcRoot<'_>]>,
+    ) -> (bool, bool) {
+        marked.finalize(|fc, root| {
+            let (revived, libraries_revived) = {
+                let data = root.data.borrow();
+                let mut anchored = fnv::FnvHashSet::default();
+                data.avm2.movie_anchors(fc, &mut anchored);
+                let libraries_revived = data.library.finalize_movie_libraries(fc, &mut anchored);
+                (
+                    data.avm2.finalize_weak_dictionaries(fc, !libraries_revived)
+                        || libraries_revived,
+                    libraries_revived,
+                )
+            };
+            if !revived {
+                // SAFETY: nothing below stores a `Gc` pointer anywhere: libraries, class
+                // registry entries and anchors are removed, and the libraries' plain test
+                // marks are set. Without new pointers the root data needs no write barrier
+                // (which would have it traced again, see `collect_garbage`).
+                let mut data = unsafe { root.data.as_ref_cell() }.borrow_mut();
+                let root_movie = data.root_swf;
+                data.library.sweep_movie_libraries(fc, root_movie);
+                data.avm2.prune_movie_anchors(fc);
+            }
+            (revived, libraries_revived)
+        })
+    }
+
+    /// AQW build: one whole GC cycle, now: what is left of the marking, the end of the cycle
+    /// as `collect_garbage` does it (everything in one go), and all of the sweep.
+    fn finish_gc_cycle(arena: &mut GcArena) {
+        use gc_arena::arena::CollectionPhase;
+        if arena.collection_phase() != CollectionPhase::Sweeping {
+            let mut revived = true;
+            while revived {
+                let marked = arena
+                    .finish_marking()
+                    .expect("finish_marking always reaches the Marked phase");
+                revived = Self::finalize_marked(marked).0;
+            }
+            if let Some(marked) = arena.finish_marking() {
+                marked.start_sweeping();
+            }
+        }
+        if arena.collection_phase() == CollectionPhase::Sweeping {
+            arena.finish_cycle();
+            Self::forget_freed_addresses(arena);
+        }
+    }
+
+    /// AQW build, for "Free memory now": every library nothing uses is freed now, with all
+    /// other garbage, instead of over the next cycles. Two whole cycles: the first ends by
+    /// picking every library for its test, the second tests them and sweeps what was unused.
+    /// A pause (tens to a few hundred milliseconds with a big heap): only for a click.
+    /// -> (libraries freed, milliseconds)
+    pub fn free_unused_libraries_now(&mut self) -> (usize, f64) {
+        let started = Instant::now();
+        let freed_before =
+            self.mutate_with_update_context(|context| context.library.freed_movie_count());
+        self.mutate_with_update_context(|context| context.library.test_all_libraries_next());
+        for _ in 0..2 {
+            Self::finish_gc_cycle(&mut self.gc_arena.borrow_mut());
+        }
+        self.unregister_freed_sounds();
+        let freed = self.mutate_with_update_context(|context| context.library.freed_movie_count());
+        (
+            freed - freed_before,
+            started.elapsed().as_secs_f64() * 1000.0,
+        )
+    }
+
+    pub fn flush_shared_objects(&mut self) {
+        self.update(|context| {
+            if let Some(mut avm1_activation) =
+                Activation::try_from_stub(context, ActivationIdentifier::root("[Flush]"))
+            {
+                for so in avm1_activation.context.avm1_shared_objects.clone().values() {
+                    if let Err(e) =
+                        crate::avm1::globals::shared_object::flush(&mut avm1_activation, *so, &[])
+                    {
+                        tracing::error!("Error flushing AVM1 shared object `{:?}`: {:?}", so, e);
+                    }
+                }
+            }
+
+            let mut avm2_activation = Avm2Activation::from_nothing(context);
+            for so in avm2_activation.context.avm2_shared_objects.clone().values() {
+                if crate::avm2::globals::flash::net::shared_object::flush_impl(
+                    &mut avm2_activation,
+                    *so,
+                    0,
+                )
+                .is_err()
+                {
+                    tracing::error!("Error flushing AVM2 shared object");
+                }
+            }
+        });
+    }
+
+    /// Update all AVM-based timers (such as created via setInterval).
+    /// Returns the approximate amount of time until the next timer tick.
+    pub fn update_timers(&mut self, dt: FloatDuration) {
+        self.time_til_next_timer =
+            self.mutate_with_update_context(|context| Timers::update_timers(context, dt));
+    }
+
+    /// Update connected Sockets.
+    pub fn update_sockets(&mut self) {
+        self.mutate_with_update_context(|context| {
+            Sockets::update_sockets(context);
+        })
+    }
+
+    /// Apply worker state changes and dispatch their `workerState` events.
+    ///
+    /// AQW build: `tick` calls this on every turn of the event loop, and `update` ends with
+    /// a hit-test of everything under the mouse (`update_mouse_state`), which `tick` itself
+    /// left out on purpose (see there). The hit-test is only done here when a worker changed
+    /// state (AQW starts none); the rest of `update` (queued actions, early frame scripts,
+    /// dragging, the garbage collector) runs as before. `RUFFLE_WORKER_PICK=1` (testing): as it
+    /// was.
+    pub fn update_workers(&mut self) {
+        let pending = self.gc_arena.borrow().mutate(|_, root| {
+            !root.data.borrow().avm2.pending_worker_updates.is_empty()
+        });
+        self.update_inner(pending || aqw_worker_pick() || aqw_eager_pick(), |context| {
+            Avm2::update_pending_workers(context);
+        });
+    }
+
+    /// Update connected NetConnections.
+    pub fn update_net_connections(&mut self) {
+        self.mutate_with_update_context(|context| {
+            NetConnections::update_connections(context);
+        })
+    }
+
+    /// Returns whether this player consumes mouse wheel events.
+    /// Used by web to prevent scrolling.
+    pub fn should_prevent_scrolling(&mut self) -> bool {
+        self.mutate_with_update_context(|context| context.avm1.has_mouse_listener())
+    }
+
+    pub fn set_external_interface_provider(
+        &mut self,
+        provider: Option<Box<dyn ExternalInterfaceProvider>>,
+    ) {
+        self.mutate_with_update_context(|context| {
+            context.external_interface.set_provider(provider)
+        });
+    }
+
+    /// Turu: see [`crate::socket::SocketObserver`].
+    pub fn set_socket_observer(
+        &mut self,
+        observer: Option<Box<dyn crate::socket::SocketObserver>>,
+    ) {
+        self.mutate_with_update_context(|context| context.sockets.set_observer(observer));
+    }
+
+    pub fn call_internal_interface(
+        &mut self,
+        name: &str,
+        args: impl IntoIterator<Item = ExternalValue>,
+    ) -> ExternalValue {
+        self.mutate_with_update_context(|context| {
+            if let Some(callback) = context.external_interface.get_callback(name) {
+                callback.call(context, name, args)
+            } else {
+                tracing::warn!("Calling unknown internal interface: {}", name);
+                ExternalValue::Null
+            }
+        })
+    }
+
+    pub fn spoofed_url(&self) -> Option<&str> {
+        self.spoofed_url.as_deref()
+    }
+
+    pub fn compatibility_rules(&self) -> &CompatibilityRules {
+        &self.compatibility_rules
+    }
+
+    pub fn log_backend(&self) -> &dyn LogBackend {
+        &*self.log
+    }
+
+    pub fn max_execution_duration(&self) -> Duration {
+        self.max_execution_duration
+    }
+
+    pub fn set_max_execution_duration(&mut self, max_execution_duration: Duration) {
+        self.max_execution_duration = max_execution_duration
+    }
+
+    pub fn callstack(&self) -> StaticCallstack {
+        StaticCallstack {
+            arena: Rc::downgrade(&self.gc_arena),
+        }
+    }
+
+    /// Eagerly load any device fonts.
+    /// It's preferable to use [UiBackend::load_device_font] for lazy font loading,
+    /// but this is for situations where you don't know the names of the fonts you're going to register.
+    pub fn register_device_font(&mut self, definition: FontDefinition<'_>) {
+        self.mutate_with_update_context(|context| {
+            context
+                .library
+                .register_device_font(context.gc(), context.renderer, definition);
+        });
+    }
+
+    pub fn set_default_font(&mut self, font: DefaultFont, names: Vec<String>) {
+        self.mutate_with_update_context(|context| {
+            context.library.set_default_font(font, names);
+        });
+    }
+
+    pub fn fetch(
+        &self,
+        mut request: Request,
+        fetch_reason: FetchReason,
+    ) -> OwnedFuture<Box<dyn SuccessResponse>, ErrorResponse> {
+        match self.compatibility_rules.block_or_rewrite_swf_url(
+            request.url().into(),
+            UrlRewriteStage::BeforeRequest,
+            fetch_reason,
+        ) {
+            Ok(Some(new_url)) => request.set_url(new_url),
+            Ok(None) => {}
+            Err(error) => return Box::pin(async move { Err(error) }),
+        }
+
+        let self_reference = self.self_reference.clone();
+        let fetch = self.navigator.fetch(request);
+        Box::pin(async move {
+            let response = fetch.await;
+
+            let Ok(mut response) = response else {
+                return response;
+            };
+
+            let Some(player) = self_reference.upgrade() else {
+                return Ok(response);
+            };
+
+            let new_url = player
+                .lock()
+                .unwrap()
+                .compatibility_rules
+                .block_or_rewrite_swf_url(
+                    response.url(),
+                    UrlRewriteStage::AfterResponse,
+                    fetch_reason,
+                )?;
+            if let Some(new_url) = new_url {
+                response.set_url(new_url);
+            }
+
+            Ok(response)
+        })
+    }
+}
+
+impl Drop for Player {
+    fn drop(&mut self) {
+        self.flush_shared_objects();
+    }
+}
+
+/// Player factory, which can be used to configure the aspects of a Ruffle player.
+pub struct PlayerBuilder {
+    movie: Option<SwfMovieData>,
+
+    // Backends
+    audio: Option<Box<dyn AudioBackend>>,
+    log: Option<Box<dyn LogBackend>>,
+    navigator: Option<Box<dyn NavigatorBackend>>,
+    renderer: Option<Box<dyn RenderBackend>>,
+    storage: Option<Box<dyn StorageBackend>>,
+    ui: Option<Box<dyn UiBackend>>,
+    video: Option<Box<dyn VideoBackend>>,
+    locale: Option<Box<dyn LocaleBackend>>,
+
+    // Notifications
+    notification_sender: Option<Sender<PlayerNotification>>,
+
+    // Misc. player configuration
+    autoplay: bool,
+    align: StageAlign,
+    forced_align: bool,
+    scale_mode: StageScaleMode,
+    forced_scale_mode: bool,
+    allow_fullscreen: bool,
+    fullscreen: bool,
+    letterbox: Letterbox,
+    max_execution_duration: Duration,
+    viewport_width: u32,
+    viewport_height: u32,
+    viewport_scale_factor: f64,
+    load_behavior: LoadBehavior,
+    spoofed_url: Option<String>,
+    allow_networking: NetworkingAccessMode,
+    compatibility_rules: CompatibilityRules,
+    gamepad_button_mapping: HashMap<GamepadButton, KeyCode>,
+    player_version: Option<u8>,
+    player_runtime: PlayerRuntime,
+    player_mode: PlayerMode,
+    tick_mode: TickMode,
+    quality: StageQuality,
+    page_url: Option<String>,
+    frame_rate: Option<f64>,
+    external_interface_provider: Option<Box<dyn ExternalInterfaceProvider>>,
+    /// Turu: see [`crate::socket::SocketObserver`].
+    socket_observer: Option<Box<dyn crate::socket::SocketObserver>>,
+    fs_command_provider: Box<dyn FsCommandProvider>,
+    #[cfg(feature = "known_stubs")]
+    stub_report_output: Option<std::path::PathBuf>,
+    avm2_early_binding_enabled: bool,
+    avm2_dse_enabled: bool,
+    #[cfg(feature = "default_font")]
+    default_font: bool,
+}
+
+impl PlayerBuilder {
+    /// Generates the base configuration for creating a player.
+    ///
+    /// All settings will be at their defaults, and "null" backends will be used. The settings
+    /// can be changed by chaining the configuration methods.
+    #[inline]
+    pub fn new() -> Self {
+        Self {
+            movie: None,
+
+            audio: None,
+            log: None,
+            navigator: None,
+            renderer: None,
+            storage: None,
+            ui: None,
+            video: None,
+            locale: None,
+
+            notification_sender: None,
+
+            autoplay: false,
+            align: StageAlign::default(),
+            forced_align: false,
+            scale_mode: StageScaleMode::default(),
+            forced_scale_mode: false,
+            allow_fullscreen: true,
+            fullscreen: false,
+            // Disable script timeout in debug builds by default.
+            letterbox: Letterbox::Fullscreen,
+            max_execution_duration: Duration::from_secs(if cfg!(debug_assertions) {
+                u64::MAX
+            } else {
+                15
+            }),
+            viewport_width: 550,
+            viewport_height: 400,
+            viewport_scale_factor: 1.0,
+            load_behavior: LoadBehavior::Streaming,
+            spoofed_url: None,
+            allow_networking: NetworkingAccessMode::All,
+            compatibility_rules: CompatibilityRules::default(),
+            gamepad_button_mapping: HashMap::new(),
+            player_version: None,
+            player_runtime: PlayerRuntime::default(),
+            player_mode: PlayerMode::default(),
+            tick_mode: TickMode::Scheduling,
+            quality: StageQuality::High,
+            page_url: None,
+            frame_rate: None,
+            external_interface_provider: None,
+            socket_observer: None,
+            fs_command_provider: Box::new(NullFsCommandProvider),
+            #[cfg(feature = "known_stubs")]
+            stub_report_output: None,
+            avm2_early_binding_enabled: true,
+            avm2_dse_enabled: true,
+            #[cfg(feature = "default_font")]
+            default_font: true,
+        }
+    }
+
+    /// Configures the player to play an already-loaded movie.
+    #[inline]
+    pub fn with_movie(mut self, movie: SwfMovieData) -> Self {
+        self.movie = Some(movie);
+        self
+    }
+
+    /// Sets the audio backend of the player.
+    #[inline]
+    pub fn with_audio(mut self, audio: impl 'static + AudioBackend) -> Self {
+        self.audio = Some(Box::new(audio));
+        self
+    }
+
+    /// Sets the audio backend of the player.
+    #[inline]
+    pub fn with_boxed_audio(mut self, audio: Box<dyn AudioBackend>) -> Self {
+        self.audio = Some(audio);
+        self
+    }
+
+    /// Sets the logging backend of the player.
+    #[inline]
+    pub fn with_log(mut self, log: impl 'static + LogBackend) -> Self {
+        self.log = Some(Box::new(log));
+        self
+    }
+
+    /// Sets the navigator backend of the player.
+    #[inline]
+    pub fn with_navigator(mut self, navigator: impl 'static + NavigatorBackend) -> Self {
+        self.navigator = Some(Box::new(navigator));
+        self
+    }
+
+    /// Sets the rendering backend of the player.
+    #[inline]
+    pub fn with_renderer(mut self, renderer: impl 'static + RenderBackend) -> Self {
+        self.renderer = Some(Box::new(renderer));
+        self
+    }
+
+    /// Sets the rendering backend of the player.
+    #[inline]
+    pub fn with_boxed_renderer(mut self, renderer: Box<dyn RenderBackend>) -> Self {
+        self.renderer = Some(renderer);
+        self
+    }
+
+    /// Sets the storage backend of the player.
+    #[inline]
+    pub fn with_storage(mut self, storage: Box<dyn StorageBackend>) -> Self {
+        self.storage = Some(storage);
+        self
+    }
+
+    /// Sets the UI backend of the player.
+    #[inline]
+    pub fn with_ui(mut self, ui: impl 'static + UiBackend) -> Self {
+        self.ui = Some(Box::new(ui));
+        self
+    }
+
+    /// Sets the video backend of the player.
+    #[inline]
+    pub fn with_video(mut self, video: impl 'static + VideoBackend) -> Self {
+        self.video = Some(Box::new(video));
+        self
+    }
+
+    /// Sets the locale backend of the player.
+    #[inline]
+    pub fn with_locale(mut self, locale: impl 'static + LocaleBackend) -> Self {
+        self.locale = Some(Box::new(locale));
+        self
+    }
+
+    /// Sets the channel for player notifications.
+    #[inline]
+    pub fn with_notification_sender(mut self, sender: Sender<PlayerNotification>) -> Self {
+        self.notification_sender = Some(sender);
+        self
+    }
+
+    /// Sets the stage scale mode and optionally prevents movies from changing it.
+    #[inline]
+    pub fn with_align(mut self, align: StageAlign, force: bool) -> Self {
+        self.align = align;
+        self.forced_align = force;
+        self
+    }
+
+    /// Sets whether the movie will start playing immediately upon load.
+    #[inline]
+    pub fn with_autoplay(mut self, autoplay: bool) -> Self {
+        self.autoplay = autoplay;
+        self
+    }
+
+    /// Sets the letterbox setting for the player.
+    #[inline]
+    pub fn with_letterbox(mut self, letterbox: Letterbox) -> Self {
+        self.letterbox = letterbox;
+        self
+    }
+
+    /// Sets the maximum execution time of ActionScript code.
+    #[inline]
+    pub fn with_max_execution_duration(mut self, duration: Duration) -> Self {
+        self.max_execution_duration = duration;
+        self
+    }
+
+    /// Sets the dimensions of the stage.
+    #[inline]
+    pub fn with_viewport_dimensions(
+        mut self,
+        width: u32,
+        height: u32,
+        dpi_scale_factor: f64,
+    ) -> Self {
+        self.viewport_width = width;
+        self.viewport_height = height;
+        self.viewport_scale_factor = dpi_scale_factor;
+        self
+    }
+
+    /// Sets the stage scale mode and optionally prevents movies from changing it.
+    #[inline]
+    pub fn with_scale_mode(mut self, scale: StageScaleMode, force: bool) -> Self {
+        self.scale_mode = scale;
+        self.forced_scale_mode = force;
+        self
+    }
+
+    /// Sets whether the stage is fullscreen.
+    pub fn with_fullscreen(mut self, fullscreen: bool) -> Self {
+        self.fullscreen = fullscreen;
+        self
+    }
+
+    /// Sets the default stage quality
+    pub fn with_quality(mut self, quality: StageQuality) -> Self {
+        self.quality = quality;
+        self
+    }
+
+    /// Configures how the root movie should be loaded.
+    pub fn with_load_behavior(mut self, load_behavior: LoadBehavior) -> Self {
+        self.load_behavior = load_behavior;
+        self
+    }
+
+    /// Sets the root SWF URL provided to ActionScript.
+    pub fn with_spoofed_url(mut self, url: Option<String>) -> Self {
+        self.spoofed_url = url;
+        self
+    }
+
+    pub fn with_allow_networking(mut self, allow_networking: NetworkingAccessMode) -> Self {
+        self.allow_networking = allow_networking;
+        self
+    }
+
+    /// Sets the compatibility rules to use with this movie.
+    pub fn with_compatibility_rules(mut self, compatibility_rules: CompatibilityRules) -> Self {
+        self.compatibility_rules = compatibility_rules;
+        self
+    }
+
+    /// Configures the target player version.
+    pub fn with_player_version(mut self, version: Option<u8>) -> Self {
+        self.player_version = version;
+        self
+    }
+
+    /// Configures the player runtime (default is `PlayerRuntime::FlashPlayer`)
+    pub fn with_player_runtime(mut self, runtime: PlayerRuntime) -> Self {
+        self.player_runtime = runtime;
+        self
+    }
+
+    /// Configures the player mode (default is `PlayerMode::Release`)
+    pub fn with_player_mode(mut self, mode: PlayerMode) -> Self {
+        self.player_mode = mode;
+        self
+    }
+
+    /// Configures how the frontend ticks the player (default is `TickMode::Scheduling`)
+    pub fn with_tick_mode(mut self, mode: TickMode) -> Self {
+        self.tick_mode = mode;
+        self
+    }
+
+    // Configure the embedding page's URL (if applicable)
+    pub fn with_page_url(mut self, page_url: Option<String>) -> Self {
+        self.page_url = page_url;
+        self
+    }
+
+    /// Sets and locks the player's frame rate. If None is provided, this has no effect.
+    pub fn with_frame_rate(mut self, frame_rate: Option<f64>) -> Self {
+        self.frame_rate = frame_rate;
+        self
+    }
+
+    /// Adds an External Interface provider for movies to communicate with
+    pub fn with_external_interface(mut self, provider: Box<dyn ExternalInterfaceProvider>) -> Self {
+        self.external_interface_provider = Some(provider);
+        self
+    }
+
+    /// Turu: told what the movie's sockets send and receive ([`crate::socket::SocketObserver`]).
+    pub fn with_socket_observer(
+        mut self,
+        observer: Box<dyn crate::socket::SocketObserver>,
+    ) -> Self {
+        self.socket_observer = Some(observer);
+        self
+    }
+
+    /// Adds an FSCommand implementation for movies to communicate with
+    pub fn with_fs_commands(mut self, provider: Box<dyn FsCommandProvider>) -> Self {
+        self.fs_command_provider = provider;
+        self
+    }
+
+    pub fn with_gamepad_button_mapping(mut self, mapping: HashMap<GamepadButton, KeyCode>) -> Self {
+        self.gamepad_button_mapping = mapping;
+        self
+    }
+
+    #[cfg(feature = "known_stubs")]
+    /// Sets the output path for the stub report. When set, the player
+    /// will write the report to this path and exit the process.
+    pub fn with_stub_report_output(mut self, output: std::path::PathBuf) -> Self {
+        self.stub_report_output = Some(output);
+        self
+    }
+
+    pub fn with_avm2_early_binding_enabled(mut self, value: bool) -> Self {
+        self.avm2_early_binding_enabled = value;
+        self
+    }
+
+    pub fn with_avm2_dse_enabled(mut self, value: bool) -> Self {
+        self.avm2_dse_enabled = value;
+        self
+    }
+
+    #[cfg(feature = "default_font")]
+    pub fn with_default_font(mut self, value: bool) -> Self {
+        self.default_font = value;
+        self
+    }
+
+    fn create_gc_root<'gc>(
+        gc_context: &'gc Mutation<'gc>,
+        player_version: u8,
+        player_runtime: PlayerRuntime,
+        fullscreen: bool,
+        external_interface_provider: Option<Box<dyn ExternalInterfaceProvider>>,
+        fs_command_provider: Box<dyn FsCommandProvider>,
+    ) -> GcRoot<'gc> {
+        let mut interner = AvmStringInterner::new(gc_context);
+        let (avm1, avm2) = {
+            // SAFETY: Extending this borrow to `'gc` is sound, as the result of this
+            // block implements `Collect`, preventing any `&'gc _` outliving it.
+            let interner: &'gc mut _ = unsafe { &mut *(&mut interner as *mut _) };
+            let mut init = StringContext::from_parts(gc_context, interner);
+            (
+                Avm1::new(&mut init, player_version),
+                Avm2::new(&mut init, player_version, player_runtime),
+            )
+        };
+
+        let fake_movie = SwfMovie::new(gc_context, SwfMovieData::empty(player_version, None));
+
+        let data = GcRootData {
+            replay: Default::default(),
+            audio_manager: AudioManager::new(),
+            action_queue: ActionQueue::new(),
+            avm1,
+            avm2,
+            interner,
+            current_context_menu: None,
+            drag_object: None,
+            external_interface: ExternalInterface::new(
+                external_interface_provider,
+                fs_command_provider,
+            ),
+            library: Library::empty(),
+            load_manager: LoadManager::new(),
+            mouse_data: MouseData {
+                custom_cursors: FnvHashSet::default(),
+                current_custom_cursor: None,
+                hovered: None,
+                pressed: None,
+                right_pressed: None,
+                middle_pressed: None,
+                forced_cursor: None,
+                updating_drop_target: false,
+                aqw_hovered_chain: Vec::new(),
+                aqw_rollout_chain: Vec::new(),
+            },
+            avm1_shared_objects: HashMap::new(),
+            avm2_shared_objects: HashMap::new(),
+            stage: Stage::empty(gc_context, fullscreen, fake_movie),
+            root_swf: fake_movie,
+            timers: Timers::new(),
+            unbound_text_fields: Vec::new(),
+            stream_manager: StreamManager::new(),
+            sockets: Sockets::empty(),
+            net_connections: NetConnections::default(),
+            local_connections: LocalConnections::empty(),
+            orphan_manager: OrphanManager::default(),
+            dynamic_root: DynamicRootSet::new(gc_context),
+            post_frame_callbacks: Vec::new(),
+        };
+
+        GcRoot {
+            avm2_callstack: data.avm2.call_stack(),
+            data: GcRefLock::new(gc_context, data.into()),
+        }
+    }
+
+    /// Builds the player, wiring up the backends and configuring the specified settings.
+    pub fn build(self) -> Arc<Mutex<Player>> {
+        use crate::backend::*;
+        use ruffle_video::null;
+        let audio = self
+            .audio
+            .unwrap_or_else(|| Box::new(audio::NullAudioBackend::new()));
+        let log = self
+            .log
+            .unwrap_or_else(|| Box::new(log::NullLogBackend::new()));
+        let navigator = self
+            .navigator
+            .unwrap_or_else(|| Box::new(navigator::NullNavigatorBackend::new()));
+        let renderer = self.renderer.unwrap_or_else(|| {
+            Box::new(NullRenderer::new(ViewportDimensions {
+                width: self.viewport_width,
+                height: self.viewport_height,
+                scale_factor: self.viewport_scale_factor,
+            }))
+        });
+        let storage = self
+            .storage
+            .unwrap_or_else(|| Box::new(storage::MemoryStorageBackend::new()));
+        let ui = self
+            .ui
+            .unwrap_or_else(|| Box::new(ui::NullUiBackend::new()));
+        let video = self
+            .video
+            .unwrap_or_else(|| Box::new(null::NullVideoBackend::new()));
+        let locale = self
+            .locale
+            .unwrap_or_else(|| Box::new(locale::DefaultLocaleBackend::new()));
+
+        let player_version = self.player_version.unwrap_or(DEFAULT_PLAYER_VERSION);
+        let language = ui.language();
+
+        // Instantiate the player.
+        let frame_rate = self.frame_rate.unwrap_or(12.0);
+        let forced_frame_rate = self.frame_rate.is_some();
+        let player = Arc::new_cyclic(|self_ref| {
+            Mutex::new(Player {
+                // Backends
+                audio,
+                log,
+                navigator,
+                renderer,
+                storage,
+                ui,
+                video,
+                locale,
+
+                // SWF info
+                current_frame: None,
+
+                // Timing
+                frame_rate,
+                forced_frame_rate,
+                frame_phase: Default::default(),
+                frame_accumulator: FloatDuration::ZERO,
+                recent_run_frame_timings: VecDeque::with_capacity(10),
+                recent_render_timings: VecDeque::with_capacity(10),
+                skip_late_renders: false,
+                frames_run: 0,
+                start_time: Instant::now(),
+                time_offset: 0,
+                time_til_next_timer: None,
+                max_execution_duration: self.max_execution_duration,
+                actions_since_timeout_check: 0,
+
+                // Input
+                input: InputManager::new(self.gamepad_button_mapping),
+                mouse_in_stage: true,
+                mouse_position: Point::ZERO,
+                mouse_cursor: MouseCursor::Arrow,
+                mouse_cursor_needs_check: false,
+
+                // Misc. state
+                // TODO: AVM1 and AVM2 use separate RNGs (though algorithm is same), so this is technically incorrect.
+                // See: https://github.com/ruffle-rs/ruffle/issues/20244
+                rng: AvmRng::default(),
+                system: SystemProperties::new(language),
+                page_url: self.page_url.clone(),
+                transform_stack: TransformStack::new(),
+                instance_counter: 0,
+                player_version,
+                player_runtime: self.player_runtime,
+                player_mode: self.player_mode,
+                tick_mode: self.tick_mode,
+                run_state: if self.autoplay {
+                    RunState::Playing
+                } else {
+                    RunState::Suspended
+                },
+                needs_render: true,
+                self_reference: self_ref.clone(),
+                load_behavior: self.load_behavior,
+                spoofed_url: self.spoofed_url.clone(),
+                allow_networking: self.allow_networking,
+                compatibility_rules: self.compatibility_rules.clone(),
+                stub_tracker: StubCollection::new(),
+                notification_sender: self.notification_sender,
+                #[cfg(feature = "egui")]
+                debug_ui: Default::default(),
+
+                // GC data
+                gc_arena: Rc::new(RefCell::new(GcArena::new(|gc_context| {
+                    Self::create_gc_root(
+                        gc_context,
+                        player_version,
+                        self.player_runtime,
+                        self.fullscreen,
+                        self.external_interface_provider,
+                        self.fs_command_provider,
+                    )
+                }))),
+            })
+        });
+
+        // Finalize configuration and load the movie.
+        let mut player_lock = player.lock().unwrap();
+
+        #[cfg(feature = "default_font")]
+        if self.default_font {
+            use crate::font::FontFileData;
+            use flate2::read::DeflateDecoder;
+            use std::io::Read;
+
+            let mut data = Vec::new();
+            let mut decoder = DeflateDecoder::new(FALLBACK_DEVICE_FONT);
+            decoder
+                .read_to_end(&mut data)
+                .expect("default font decompression must succeed");
+
+            player_lock.register_device_font(FontDefinition::FontFile {
+                name: "Noto Sans".into(),
+                is_bold: false,
+                is_italic: false,
+                data: FontFileData::new(data),
+                index: 0,
+            });
+
+            player_lock.set_default_font(DefaultFont::Sans, vec!["Noto Sans".to_string()]);
+            player_lock.set_default_font(DefaultFont::Serif, vec!["Noto Sans".to_string()]);
+            player_lock.set_default_font(DefaultFont::Typewriter, vec!["Noto Sans".to_string()]);
+            player_lock.set_default_font(
+                DefaultFont::JapaneseGothicMono,
+                vec!["Noto Sans".to_string()],
+            );
+            player_lock
+                .set_default_font(DefaultFont::JapaneseGothic, vec!["Noto Sans".to_string()]);
+            player_lock
+                .set_default_font(DefaultFont::JapaneseMincho, vec!["Noto Sans".to_string()]);
+        }
+
+        player_lock.mutate_with_update_context(|context| {
+            if !self.avm2_early_binding_enabled {
+                tracing::warn!(
+                    "AVM2 early binding optimizations disabled, some bytecode may behave incorrectly"
+                );
+            }
+
+            context
+                .avm2
+                .set_optimizer_settings(OptimizerSettings {
+                    early_binding_enabled: self.avm2_early_binding_enabled,
+                    dse_enabled: self.avm2_dse_enabled,
+                });
+
+            Avm1::load_player_globals(context);
+            Avm2::load_player_globals(context);
+
+            let stage = context.stage;
+            stage.set_align(context, self.align);
+            stage.set_forced_align(self.forced_align);
+            stage.set_scale_mode(context, self.scale_mode, false);
+            stage.set_forced_scale_mode(self.forced_scale_mode);
+            stage.set_allow_fullscreen(self.allow_fullscreen);
+            stage.post_instantiation(context, None, Instantiator::Movie, false);
+            stage.build_matrices(context);
+            #[cfg(feature = "known_stubs")]
+            if let Some(stub_path) = self.stub_report_output {
+                crate::avm2::specification::capture_specification(context, &stub_path);
+            }
+        });
+        player_lock.audio.set_frame_rate(frame_rate);
+        if let Some(observer) = self.socket_observer {
+            player_lock.set_socket_observer(Some(observer));
+        }
+        player_lock.set_letterbox(self.letterbox);
+        player_lock.set_quality(self.quality);
+        player_lock.set_viewport_dimensions(ViewportDimensions {
+            width: self.viewport_width,
+            height: self.viewport_height,
+            scale_factor: self.viewport_scale_factor,
+        });
+        if let Some(mut movie) = self.movie {
+            if let Some(url) = self.spoofed_url.clone() {
+                movie.set_url(url);
+            }
+            player_lock.mutate_with_update_context(|context| {
+                context.set_root_movie(movie);
+            });
+        }
+        drop(player_lock);
+        player
+    }
+}
+
+impl Default for PlayerBuilder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[derive(Collect)]
+#[collect(no_drop)]
+pub struct DragObject<'gc> {
+    /// The display object being dragged.
+    pub display_object: DisplayObject<'gc>,
+
+    /// The last seen mouse position.
+    #[collect(require_static)]
+    pub last_mouse_position: Point<Twips>,
+
+    /// Whether the dragged object is locked to the center of the mouse position, or locked to the
+    /// point where the user first clicked it.
+    #[collect(require_static)]
+    pub lock_center: bool,
+
+    /// The bounding rectangle where the clip will be maintained.
+    #[collect(require_static)]
+    pub constraint: Rectangle<Twips>,
+}
+
+fn run_mouse_pick<'gc>(
+    context: &mut UpdateContext<'gc>,
+    require_button_mode: bool,
+) -> Option<InteractiveObject<'gc>> {
+    // AQW build (testing): how long picks take and what they find (`RUFFLE_PICK_STATS`,
+    // `RUFFLE_PICK_TRACE`).
+    if !aqw_pick_stats::wanted() {
+        return run_mouse_pick_inner(context, require_button_mode);
+    }
+    let started = std::time::Instant::now();
+    let found = run_mouse_pick_inner(context, require_button_mode);
+    aqw_pick_stats::picked(started.elapsed(), *context.mouse_position, found);
+    found
+}
+
+/// AQW build (testing): `RUFFLE_PICK_STATS` logs every 5 seconds how many mouse picks ran,
+/// how long they took and what `display_object::pick_notes` did in them; `RUFFLE_PICK_TRACE`
+/// logs each pick's position and result when either differs from the pick before (for
+/// comparing two runs of a still scene with the test pointer).
+mod aqw_pick_stats {
+    use crate::display_object::InteractiveObject;
+    use crate::display_object::pick_notes;
+    use std::cell::RefCell;
+    use std::time::{Duration, Instant};
+    use swf::{Point, Twips};
+
+    fn stats() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            std::env::var_os("RUFFLE_PICK_STATS").is_some()
+                || pick_notes::verify() != pick_notes::Verify::Off
+        })
+    }
+
+    fn trace() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("RUFFLE_PICK_TRACE").is_some())
+    }
+
+    pub fn wanted() -> bool {
+        stats() || trace()
+    }
+
+    #[derive(Default)]
+    struct Window {
+        since: Option<Instant>,
+        picks: u32,
+        total: Duration,
+        longest: Duration,
+        last: String,
+    }
+
+    thread_local! {
+        static WINDOW: RefCell<Window> = RefCell::new(Window::default());
+    }
+
+    pub fn picked(took: Duration, point: Point<Twips>, found: Option<InteractiveObject<'_>>) {
+        WINDOW.with(|window| {
+            let mut window = window.borrow_mut();
+            if trace() {
+                let line = format!(
+                    "pick at ({:.1}, {:.1}) -> {}",
+                    point.x.to_pixels(),
+                    point.y.to_pixels(),
+                    super::aqw_chain(found)
+                );
+                if line != window.last {
+                    tracing::info!(target: "ruffle_aqw_perf", "{line}");
+                    window.last = line;
+                }
+            }
+            if !stats() {
+                return;
+            }
+            let now = Instant::now();
+            let since = *window.since.get_or_insert(now);
+            window.picks += 1;
+            window.total += took;
+            window.longest = window.longest.max(took);
+            if now.duration_since(since) >= Duration::from_secs(5) {
+                let [skipped, entered_plain, entered_other, rebuilt, stale, mismatches] =
+                    pick_notes::take_counters();
+                tracing::info!(
+                    target: "ruffle_aqw_perf",
+                    "mouse picks: {} in {:.1} s, avg {:.0} us, longest {:.0} us; branches skipped {skipped}, plain ones entered {entered_plain}, other clips entered {entered_other}, notes rebuilt {rebuilt}; notes out of date {stale}, skipped branches that would have been hit {mismatches}",
+                    window.picks,
+                    now.duration_since(since).as_secs_f64(),
+                    window.total.as_secs_f64() * 1e6 / f64::from(window.picks.max(1)),
+                    window.longest.as_secs_f64() * 1e6,
+                );
+                let last = std::mem::take(&mut window.last);
+                *window = Window {
+                    since: Some(now),
+                    last,
+                    ..Default::default()
+                };
+            }
+        });
+    }
+}
+
+fn run_mouse_pick_inner<'gc>(
+    context: &mut UpdateContext<'gc>,
+    require_button_mode: bool,
+) -> Option<InteractiveObject<'gc>> {
+    let _matrices = crate::display_object::pick_matrix_cache::PickMatrixCache::new();
+    context.stage.iter_render_list().rev().find_map(|level| {
+        level.as_interactive().and_then(|l| {
+            if l.as_displayobject().movie().is_action_script_3() {
+                let pick = l
+                    .mouse_pick_avm2(context, *context.mouse_position, require_button_mode)
+                    .combine_with_parent(context.stage.into());
+
+                if let Avm2MousePick::Hit(target) = pick {
+                    if target == context.stage.into() {
+                        // The caller does not expect the stage to be the target, instead return
+                        // None. We can end up here because the root objects of stages and
+                        // loaders do not accept hit events. (handled by combine_with_parent)
+                        return None;
+                    }
+                    Some(target)
+                } else {
+                    None
+                }
+            } else {
+                l.mouse_pick_avm1(context, *context.mouse_position, require_button_mode)
+            }
+        })
+    })
+}
+
+#[cfg_attr(feature = "clap", derive(clap::ValueEnum))]
+#[derive(Default, Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Deserialize))]
+pub enum PlayerRuntime {
+    #[default]
+    FlashPlayer,
+    AIR,
+}
+
+impl fmt::Display for PlayerRuntime {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            PlayerRuntime::AIR => "air",
+            PlayerRuntime::FlashPlayer => "flash_player",
+        })
+    }
+}
+
+pub struct ParseEnumError;
+
+impl FromStr for PlayerRuntime {
+    type Err = ParseEnumError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let player_runtime = match s {
+            "air" => PlayerRuntime::AIR,
+            "flash_player" => PlayerRuntime::FlashPlayer,
+            _ => return Err(ParseEnumError),
+        };
+        Ok(player_runtime)
+    }
+}
+
+#[derive(Default, Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Deserialize))]
+pub enum PlayerMode {
+    /// Represents the release version of Flash Player, i.e. flashplayer.
+    #[default]
+    Release,
+
+    /// Represents the debug version of Flash Player, i.e. flashplayerdebugger.
+    Debug,
+}
+
+/// AQW build: extra frames `tick` may run to catch up after a late frame, from
+/// `RUFFLE_CATCHUP_FRAMES` (default 1; 0 = draw every frame and let the game slow down instead,
+/// 4 = stock Ruffle's limit).
+fn catchup_frames() -> u32 {
+    static FRAMES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *FRAMES.get_or_init(|| {
+        std::env::var("RUFFLE_CATCHUP_FRAMES")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1)
+    })
+}
+
+/// Turu: wall-clock catch-up window (ms) when the frontend skips late renders
+/// (`Player::set_skip_late_renders`): ~2 frames at 30 FPS (66.7 ms), scaling to 4 at 60 FPS
+/// and 8 at 120 FPS so higher `Set FPS` gets the same catch-up headroom.
+pub const SKIP_RENDER_CATCHUP_WINDOW_MS: f64 = 66.0;
+
+/// Turu: maximum SWF frames `Player::tick` may run on a catch-up tick when the frontend skips
+/// rendering (`Player::set_skip_late_renders(true)`).
+///
+/// `catchup == 0` disables catch-up (returns `1`), honouring `RUFFLE_CATCHUP_FRAMES=0`.
+#[must_use]
+pub fn skip_render_max_frames(
+    frame_ms: f64,
+    average_run_frame_ms: Option<f64>,
+    catchup: u32,
+) -> u32 {
+    if catchup == 0 {
+        return 1;
+    }
+    let min_cap = 1 + catchup;
+    let max_cap = 16.max(min_cap);
+    let cap = if frame_ms.is_finite() && frame_ms > 0.0 {
+        ((SKIP_RENDER_CATCHUP_WINDOW_MS / frame_ms).ceil() as u32).clamp(min_cap, max_cap)
+    } else {
+        min_cap
+    };
+    let Some(run_ms) = average_run_frame_ms else {
+        return cap;
+    };
+    if !frame_ms.is_finite() || frame_ms <= 0.0 {
+        return 1;
+    }
+    ((frame_ms / run_ms.max(0.1)) as u32).clamp(1, cap)
+}
+
+/// AQW build: the longest and the summed time of the steps at the ends of the GC's cycles so
+/// far, in microseconds, and how many cycles there were (see `Player::collect_garbage`: those
+/// steps are what a cycle cannot spread over frames).
+static FINALIZE_MICROS: [std::sync::atomic::AtomicU64; 3] = [
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+];
+
+/// (Since when, and whether the cycle ended with this step.)
+struct FinalizeTimer(Instant, bool);
+
+impl Drop for FinalizeTimer {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let micros = self.0.elapsed().as_micros() as u64;
+        FINALIZE_MICROS[0].fetch_max(micros, Relaxed);
+        FINALIZE_MICROS[1].fetch_add(micros, Relaxed);
+        if self.1 {
+            FINALIZE_MICROS[2].fetch_add(1, Relaxed);
+        }
+    }
+}
+
+/// AQW build: `RUFFLE_LIBRARY_REVIVE_AT_ONCE`: what the libraries found in use reach is marked
+/// in one go at the end of the cycle, as it was (see `Player::collect_garbage`).
+fn revive_at_once() -> bool {
+    static AT_ONCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *AT_ONCE.get_or_init(|| std::env::var_os("RUFFLE_LIBRARY_REVIVE_AT_ONCE").is_some())
+}
+
+/// AQW build: (longest, summed) microseconds of the steps at the ends of the GC's cycles and
+/// the number of cycles, so far; `reset` starts the longest over (for a log's window).
+pub fn gc_finalize_micros(reset: bool) -> (u64, u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let longest = if reset {
+        FINALIZE_MICROS[0].swap(0, Relaxed)
+    } else {
+        FINALIZE_MICROS[0].load(Relaxed)
+    };
+    (
+        longest,
+        FINALIZE_MICROS[1].load(Relaxed),
+        FINALIZE_MICROS[2].load(Relaxed),
+    )
+}
+
+/// AQW build: target seconds per full GC cycle (`RUFFLE_GC_CYCLE_SECONDS`, default 10; 0 = stock
+/// allocation-driven pacing).
+fn gc_cycle_seconds() -> f64 {
+    static SECONDS: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *SECONDS.get_or_init(|| {
+        std::env::var("RUFFLE_GC_CYCLE_SECONDS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(10.0)
+    })
+}
+
+/// AQW build (diagnostic): true when a `pick-log` file sits next to the player exe.
+fn aqw_pick_log_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(|dir| dir.join("pick-log").exists()))
+            .unwrap_or(false)
+    })
+}
+
+/// AQW build: see [`crate::loop_counters`].
+pub(crate) static LOOP_TICKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) static LOOP_PICKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) static LOOP_GC_CALLS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// AQW build: `RUFFLE_WORKER_PICK=1` (testing) has `Player::update_workers` end with a mouse
+/// pick on every tick again, as before.
+fn aqw_worker_pick() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RUFFLE_WORKER_PICK").is_some())
+}
+
+/// AQW build: `RUFFLE_EAGER_PICK` (testing) looks up what is under the mouse after every
+/// frame and timer even when the answer can't be used (see `Player::update_mouse_state`).
+fn aqw_eager_pick() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RUFFLE_EAGER_PICK").is_some())
+}
+
+/// AQW build (diagnostic): logs what a left click landed on, and every text field under the
+/// mouse with the flags that decide whether it can be selected, to find out why AQW's chat
+/// text can't be drag-selected.
+fn aqw_log_press<'gc>(context: &mut UpdateContext<'gc>) {
+    use crate::avm2::object::TObject;
+    use crate::display_object::{
+        DisplayObject, HitTestOptions, TDisplayObject, TDisplayObjectContainer,
+    };
+    fn describe(object: DisplayObject<'_>) -> String {
+        let class = object.object2().map_or_else(
+            || "-".to_string(),
+            |o| o.instance_class().name().local_name().to_string(),
+        );
+        let name = object.name().map(|n| n.to_string()).unwrap_or_default();
+        let mouse = object
+            .as_interactive()
+            .map(|i| {
+                if i.mouse_enabled() {
+                    ""
+                } else {
+                    " [mouseEnabled=false]"
+                }
+            })
+            .unwrap_or("");
+        let children = object
+            .as_container()
+            .map(|c| {
+                if c.raw_container().mouse_children() {
+                    ""
+                } else {
+                    " [mouseChildren=false]"
+                }
+            })
+            .unwrap_or("");
+        format!("{class} '{name}'{mouse}{children}")
+    }
+    fn chain(mut object: Option<DisplayObject<'_>>) -> String {
+        let mut parts = Vec::new();
+        while let Some(o) = object {
+            parts.push(describe(o));
+            object = o.parent();
+        }
+        parts.join(" < ")
+    }
+    fn walk<'gc>(
+        context: &mut UpdateContext<'gc>,
+        object: DisplayObject<'gc>,
+        point: Point<Twips>,
+        found: &mut Vec<DisplayObject<'gc>>,
+    ) {
+        if !object.visible() {
+            return;
+        }
+        if let Some(text) = object.as_edit_text() {
+            if text.hit_test_shape(context, point, HitTestOptions::MOUSE_PICK) {
+                found.push(object);
+            }
+        }
+        if let Some(container) = object.as_container() {
+            let children: Vec<_> = container.iter_render_list().collect();
+            for child in children {
+                walk(context, child, point, found);
+            }
+        }
+    }
+
+    let point = *context.mouse_position;
+    let hovered = context.mouse_data.hovered.map(|o| o.as_displayobject());
+    tracing::info!(
+        target: "ruffle_aqw_perf",
+        "press at ({:.0}, {:.0}) on: {}",
+        point.x.to_pixels(),
+        point.y.to_pixels(),
+        chain(hovered)
+    );
+
+    // The mouse listeners along the clicked path (alive / weak ones already collected), to see
+    // whether the click reaches anything that handles it.
+    let events = [
+        (istr!(context, "click"), "click"),
+        (istr!(context, "mouseDown"), "mouseDown"),
+        (istr!(context, "mouseUp"), "mouseUp"),
+    ];
+    let mut listeners = Vec::new();
+    let mut node = hovered;
+    while let Some(object) = node {
+        let list = object.object2().and_then(|o| {
+            crate::avm2::Object::from(o)
+                .get_slot(crate::avm2::globals::slots::flash_events_event_dispatcher::DISPATCH_LIST)
+                .as_object()
+        });
+        if let Some(list) = list.as_ref().and_then(|l| l.as_dispatch_mut(context.gc())) {
+            let counts: Vec<String> = events
+                .iter()
+                .filter_map(|&(event, name)| {
+                    let (alive, collected) = list.aqw_listener_counts(event);
+                    (alive + collected > 0).then(|| format!("{name} {alive}/{collected}"))
+                })
+                .collect();
+            if !counts.is_empty() {
+                listeners.push(format!("{} {}", describe(object), counts.join(" ")));
+            }
+        }
+        node = object.parent();
+    }
+    tracing::info!(
+        target: "ruffle_aqw_perf",
+        "  listeners on the path (alive/collected): {}",
+        if listeners.is_empty() { "none".to_string() } else { listeners.join("; ") }
+    );
+
+    // What is drawn under the mouse, topmost first, whatever its mouse flags (masks of clips are
+    // respected, timeline mask layers aren't): a click on empty space vs. on art the pick skipped.
+    fn drawn<'gc>(
+        context: &mut UpdateContext<'gc>,
+        object: DisplayObject<'gc>,
+        point: Point<Twips>,
+        found: &mut Vec<DisplayObject<'gc>>,
+    ) {
+        if found.len() >= 4
+            || !object.visible()
+            || object.maskee().is_some()
+            || object.clip_depth() > 0
+        {
+            return;
+        }
+        if let Some(masker) = object.masker()
+            && !masker.hit_test_shape(context, point, HitTestOptions::empty())
+        {
+            return;
+        }
+        if let Some(container) = object.as_container() {
+            let children: Vec<_> = container.iter_render_list().collect();
+            for child in children.into_iter().rev() {
+                drawn(context, child, point, found);
+            }
+        } else if object.hit_test_shape(context, point, HitTestOptions::MOUSE_PICK) {
+            found.push(object);
+        }
+    }
+    let mut leaves = Vec::new();
+    drawn(context, context.stage.into(), point, &mut leaves);
+    for leaf in leaves {
+        let mut alpha = 1.0;
+        let mut node = Some(leaf);
+        while let Some(o) = node {
+            alpha *= o.alpha();
+            node = o.parent();
+        }
+        tracing::info!(
+            target: "ruffle_aqw_perf",
+            "  drawn under mouse (alpha {alpha:.2}): {}",
+            chain(Some(leaf))
+        );
+    }
+    let mut found = Vec::new();
+    walk(context, context.stage.into(), point, &mut found);
+    for object in found {
+        let text = object.as_edit_text().unwrap();
+        tracing::info!(
+            target: "ruffle_aqw_perf",
+            "  text field under mouse: selectable {}, editable {}, was_static {}, {} chars: {}",
+            text.is_selectable(),
+            text.is_editable(),
+            text.was_static(),
+            text.text_length(),
+            chain(Some(object))
+        );
+    }
+}
+
+/// AQW build (diagnostic): an object with its ancestors, as class and name.
+fn aqw_chain(object: Option<InteractiveObject<'_>>) -> String {
+    use crate::avm2::object::TObject;
+    use crate::display_object::{DisplayObject, TDisplayObject};
+    let mut parts = Vec::new();
+    let mut object: Option<DisplayObject<'_>> = object.map(|o| o.as_displayobject());
+    while let Some(o) = object {
+        if parts.len() == 5 {
+            parts.push("…".to_string());
+            break;
+        }
+        let class = o.object2().map_or_else(
+            || "-".to_string(),
+            |obj| obj.instance_class().name().local_name().to_string(),
+        );
+        let name = o.name().map(|n| n.to_string()).unwrap_or_default();
+        parts.push(format!("{class} '{name}'"));
+        object = o.parent();
+    }
+    parts.join(" < ")
+}
+
+/// AQW build (diagnostic): logs every change of the object under the mouse.
+fn aqw_log_hover(old: Option<InteractiveObject<'_>>, new: Option<InteractiveObject<'_>>) {
+    tracing::info!(
+        target: "ruffle_aqw_perf",
+        "hover: {} -> {}",
+        aqw_chain(old),
+        aqw_chain(new)
+    );
+}
+
+/// AQW build: see `Player::tick`.
+fn stop_at_frame() -> Option<u64> {
+    static STOP: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *STOP.get_or_init(|| {
+        std::env::var("RUFFLE_TEST_STOP_AT_FRAME")
+            .ok()
+            .and_then(|n| n.parse().ok())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn skip_render_max_frames_scales_with_frame_rate_and_run_cost() {
+        // 24 FPS (41.67 ms) and 30 FPS (33.33 ms): 2-frame cap.
+        assert_eq!(skip_render_max_frames(1000.0 / 24.0, Some(3.0), 1), 2);
+        assert_eq!(skip_render_max_frames(1000.0 / 30.0, Some(3.0), 1), 2);
+        // 60 FPS (16.67 ms): 4-frame cap when run_frame is fast, 2 when 8 ms, 1 when 12 ms.
+        assert_eq!(skip_render_max_frames(1000.0 / 60.0, Some(1.0), 1), 4);
+        assert_eq!(skip_render_max_frames(1000.0 / 60.0, Some(3.0), 1), 4);
+        assert_eq!(skip_render_max_frames(1000.0 / 60.0, Some(8.0), 1), 2);
+        assert_eq!(skip_render_max_frames(1000.0 / 60.0, Some(12.0), 1), 1);
+        // 120 FPS (8.33 ms): 8-frame cap when run_frame is fast.
+        assert_eq!(skip_render_max_frames(1000.0 / 120.0, Some(1.0), 1), 8);
+        // Slow run_frame (>= frame_ms / 2) at 30 FPS drops to 1 frame.
+        assert_eq!(skip_render_max_frames(1000.0 / 30.0, Some(20.0), 1), 1);
+        // No timings recorded yet returns the frame-rate cap.
+        assert_eq!(skip_render_max_frames(1000.0 / 60.0, None, 1), 4);
+        // RUFFLE_CATCHUP_FRAMES=0 disables catch-up even when skip_late_renders is enabled.
+        assert_eq!(skip_render_max_frames(1000.0 / 30.0, Some(1.0), 0), 1);
+        assert_eq!(skip_render_max_frames(1000.0 / 60.0, None, 0), 1);
+        // Non-finite, non-positive, or tiny frame_ms stays bounded.
+        assert_eq!(skip_render_max_frames(0.0, None, 1), 2);
+        assert_eq!(skip_render_max_frames(-10.0, None, 1), 2);
+        assert_eq!(skip_render_max_frames(f64::NAN, None, 1), 2);
+        assert_eq!(skip_render_max_frames(f64::INFINITY, None, 1), 2);
+        assert_eq!(skip_render_max_frames(f64::INFINITY, Some(1.0), 1), 1);
+        assert_eq!(skip_render_max_frames(0.001, None, 1), 16);
+        assert_eq!(skip_render_max_frames(0.001, None, 20), 21);
+    }
+
+    #[test]
+    fn player_max_frames_per_tick_honors_skip_late_renders() {
+        let player = PlayerBuilder::new().with_frame_rate(Some(30.0)).build();
+        let mut p = player.lock().expect("fresh player lock");
+        p.recent_run_frame_timings.push_back(3.0);
+        // Heavy 50 ms renders exceed a 33.3 ms frame.
+        p.recent_render_timings.push_back(50.0);
+
+        // Default (desktop): render time leaves no budget, so max_frames_per_tick is 1.
+        assert_eq!(p.max_frames_per_tick(), 1);
+
+        // Android (skip_late_renders): catch-up ticks don't render, so 2 frames fit at 30 FPS.
+        p.set_skip_late_renders(true);
+        assert_eq!(p.max_frames_per_tick(), 2);
+
+        // Slow run_frame (20 ms) still caps to 1 even with skip_late_renders.
+        p.recent_run_frame_timings.clear();
+        p.recent_run_frame_timings.push_back(20.0);
+        assert_eq!(p.max_frames_per_tick(), 1);
+
+        // 60 FPS with fast run_frame (3 ms) allows 4 catch-up frames.
+        p.frame_rate = 60.0;
+        p.recent_run_frame_timings.clear();
+        p.recent_run_frame_timings.push_back(3.0);
+        assert_eq!(p.max_frames_per_tick(), 4);
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TickMode {
+    /// The frontend ticks when `Player::time_til_next_frame` says to.
+    Scheduling,
+
+    /// The frontend ticks at a constant rate, e.g. on every display refresh.
+    ConstantRate,
+}
+
+#[cfg(test)]
+mod frame_pacing_tests {
+    use super::*;
+
+    /// Frames run on each display refresh, with timestamps rounded to 0.1ms as browsers report them.
+    fn frames_per_refresh(refresh_hz: f64) -> Vec<usize> {
+        let player = PlayerBuilder::new()
+            .with_movie(SwfMovieData::empty(10, None))
+            .with_frame_rate(Some(60.0))
+            .with_tick_mode(TickMode::ConstantRate)
+            .with_autoplay(true)
+            .build();
+        let mut player = player.lock().unwrap();
+        let stamp = |k: u32| (f64::from(k) * 10_000.0 / refresh_hz).round() / 10.0;
+        (1..=240)
+            .map(|k| {
+                player.recent_run_frame_timings.clear();
+                player.tick(FloatDuration::from_millis(stamp(k) - stamp(k - 1)));
+                player.recent_run_frame_timings.len()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn jittered_refreshes_run_steady_frames() {
+        assert_eq!(frames_per_refresh(60.0), vec![1; 240]);
+        assert!(
+            frames_per_refresh(120.0)
+                .chunks(2)
+                .all(|pair| pair == [0, 1])
+        );
+    }
+}

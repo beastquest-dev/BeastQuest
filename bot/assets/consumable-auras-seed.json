@@ -1,0 +1,15 @@
+{
+  "format": "beastquest-consumable-auras-seed",
+  "version": 1,
+  "note": "Which aura the game shows while a bag item's effect is on. A pair ships only with its source: a game fact written in a public script (the file and line where a script checks that aura after using that item; read for the fact only, no code or data copied) or an owner observation on the test account. Item and aura names are the game's own. An item matches by its full name in any case, never by part of it. What this install learns after a confirmed use replaces a pair here. These pairs predate the game's change of 20261126 and are unconfirmed against the live game since then.",
+  "pairs": [
+    {"item": "Fate Tonic", "aura": "Fate", "source": "script: auqw/Scripts Prototypes/FourHarbingers/Mors.cs:325"},
+    {"item": "Sage Tonic", "aura": "Sage", "source": "script: auqw/Scripts Prototypes/FourHarbingers/Mors.cs:319"},
+    {"item": "Might Tonic", "aura": "Might", "source": "script: auqw/Scripts Prototypes/FourHarbingers/Bello.cs:191"},
+    {"item": "Potent Battle Elixir", "aura": "Potent Battle Elixir", "source": "script: auqw/Scripts Prototypes/FourHarbingers/Bello.cs:193"},
+    {"item": "Potent Revitalize Elixir", "aura": "Potent Revitalize Elixir", "source": "script: auqw/Scripts Prototypes/FourHarbingers/Mors.cs:320"},
+    {"item": "Potent Malevolence Elixir", "aura": "Potent Malevolence Elixir", "source": "script: auqw/Scripts Prototypes/FourHarbingers/Halosis.cs:372"},
+    {"item": "Potent Honor Potion", "aura": "Potent Honor Malice", "source": "script: auqw/Scripts Prototypes/FourHarbingers/Mors.cs:321"},
+    {"item": "Felicitous Philtre", "aura": "Felicitous Philtre", "source": "script: auqw/Scripts Prototypes/FourHarbingers/Mors.cs:327"}
+  ]
+}

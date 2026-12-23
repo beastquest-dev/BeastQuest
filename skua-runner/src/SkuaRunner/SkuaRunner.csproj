@@ -1,0 +1,26 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>skua-runner</AssemblyName>
+    <RootNamespace>SkuaRunner</RootNamespace>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <!-- Scripts are compiled at run time and call through reflection; trimming would break them. -->
+    <PublishTrimmed>false</PublishTrimmed>
+    <!-- Keep the generated stubs on disk (obj/generated) so they can be read when reviewing coverage. -->
+    <EmitCompilerGeneratedFiles>true</EmitCompilerGeneratedFiles>
+    <CompilerGeneratedFilesOutputPath>$(BaseIntermediateOutputPath)generated</CompilerGeneratedFilesOutputPath>
+    <!-- No commit id in the file: the same source gives the same bytes, so the saved script checks,
+         which are keyed to them, stay valid across commits that do not touch the helper. -->
+    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../BeastQuest.ScriptApi/BeastQuest.ScriptApi.csproj" />
+    <ProjectReference Include="../SkuaRunner.Generators/SkuaRunner.Generators.csproj" OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.CodeAnalysis.CSharp" Version="5.12.0" />
+  </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="SkuaRunner.Tests" />
+  </ItemGroup>
+</Project>

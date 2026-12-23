@@ -1,0 +1,42 @@
+BeastQuest source code
+
+This is a modified version of Grimlite Ri
+(https://github.com/Froztt13/Grimlite-Ri), changed since December 2026.
+Copyright © 2026 Grimlite Ri contributors.
+Changes: Copyright © 2026 BeastQuest contributors.
+
+BeastQuest is free software. You may use, study, share and change it under the
+GNU General Public License, version 3 or (at your option) any later version.
+The full licence is in LICENSE in this folder.
+
+Your right to the source
+
+The complete source code for this copy is published beside the DMG, at no
+charge (GPL version 3, section 6):
+
+    https://github.com/beastquest-dev/BeastQuest/releases
+
+Take the source archive from the same release as your DMG. The repository is
+https://github.com/beastquest-dev/BeastQuest. If someone else gave you this
+copy, they must be able to give you that source too.
+
+The archive holds the BeastQuest code and the modified Ruffle code it is built
+on. It does not hold the other Rust packages. They are public, and Cargo.lock in
+the archive pins the exact version of each. Most come from https://crates.io,
+pinned by checksum. These come from Git repositories under
+https://github.com/ruffle-rs, pinned by commit:
+
+    rust-flash-lso, h263-rs, jpegxr, nellymoser, nihav-vp6, regras3
+
+Cargo downloads all of them when it builds the app.
+
+Building it yourself
+
+docs/SECURITY.md in the source archive explains how to build the app from that
+source and how to compare your build with the copy you were given.
+
+Other licences
+
+THIRD-PARTY-LICENSES.txt lists every package compiled into the app and the
+full text of each licence. RUFFLE-LICENSE.md, THIRD-PARTY-NOTICES.md and
+OpenH264-license.txt carry the notices of the larger parts.

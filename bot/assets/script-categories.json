@@ -1,0 +1,31 @@
+{
+  "version": 1,
+  "about": "Category rules for the Scripts library. Read by scripts/import-script-library.ts and by bot/src/script_library/category.rs. Words are matched against the tokens of a script's folder path, file name, title and header tags. Rules are checked top to bottom and the first match wins.",
+  "fallback": "Other",
+  "rules": [
+    {
+      "category": "Dailies",
+      "words": ["daily", "dailies", "dailys", "weekly", "weeklies", "monthly"]
+    },
+    {
+      "category": "Classes",
+      "words": ["class", "classes", "skill", "skills", "combo", "combos"]
+    },
+    {
+      "category": "Reputation",
+      "words": ["rep", "reps", "reputation", "faction", "factions", "rank", "ranks"]
+    },
+    {
+      "category": "Gold",
+      "words": ["gold"]
+    },
+    {
+      "category": "Quests",
+      "words": ["quest", "quests", "questline", "story", "stories", "storyline", "saga", "chapter"]
+    },
+    {
+      "category": "Farming",
+      "words": ["farm", "farms", "farming", "farmer", "grind", "grinding", "xp", "exp", "level", "leveling", "levelling", "merge", "drop", "drops", "kill", "hunt", "ultra", "ultras", "boss", "bosses"]
+    }
+  ]
+}

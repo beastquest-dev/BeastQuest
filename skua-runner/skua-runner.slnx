@@ -1,0 +1,11 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/BeastQuest.ScriptApi/BeastQuest.ScriptApi.csproj" />
+    <Project Path="src/SkuaRunner.Generators/SkuaRunner.Generators.csproj" />
+    <Project Path="src/SkuaRunner/SkuaRunner.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/SkuaRunner.FakeHost/SkuaRunner.FakeHost.csproj" />
+    <Project Path="tests/SkuaRunner.Tests/SkuaRunner.Tests.csproj" />
+  </Folder>
+</Solution>

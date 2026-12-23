@@ -1,0 +1,22 @@
+[package]
+name = "grimlite_egui"
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+grimlite_bot = { path = "../bot" }
+egui = { workspace = true }
+image = { workspace = true, features = ["png", "jpeg", "webp", "bmp", "gif"] }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+arboard = "3"
+
+[dev-dependencies]
+egui_kittest = { version = "0.36.2", features = ["wgpu", "snapshot"] }

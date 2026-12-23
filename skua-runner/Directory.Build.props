@@ -1,0 +1,14 @@
+<Project>
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <LangVersion>latest</LangVersion>
+    <Deterministic>true</Deterministic>
+    <!-- No telemetry, no workload checks: this build never needs anything but NuGet restore. -->
+    <!-- Real cultures (macOS's own ICU, libicucore): scripts written on Windows format numbers and dates
+         with named cultures. The sandbox profiles allow ICU's data (/usr/share/icu). -->
+    <InvariantGlobalization>false</InvariantGlobalization>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+  </PropertyGroup>
+</Project>

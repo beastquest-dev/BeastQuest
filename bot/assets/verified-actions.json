@@ -1,0 +1,19 @@
+{
+  "format": "beastquest-verified-actions",
+  "version": 1,
+  "note": "How BeastQuest may use each kind of action it would otherwise have to build by hand. A kind is 'unverified' until a recorded observation of the official client matches: then its entry names the path (game_call with a function name, or bag_use with a command and its fields), the game build it was observed on and the SHA-256 of the fixture that proves it (the fixture stays in the test tree and never enters the app). Potions and scrolls are not listed: they go through the game's own equipPotion and potion-slot skill, and the game builds every message itself. Read by bot/src/engine/consumables.rs.",
+  "kinds": {
+    "tonic": {
+      "path": "unverified",
+      "why": "Tonics stopped being equippable on 20261126 and no capture of how the game uses one since then is on record (live observation O-1)."
+    },
+    "elixir": {
+      "path": "unverified",
+      "why": "Elixirs stopped being equippable on 20261126 and no capture of how the game uses one since then is on record (live observation O-1)."
+    },
+    "enhance": {
+      "path": "unverified",
+      "why": "No capture of the game's enhancement message is on record (live observation O-2)."
+    }
+  }
+}
