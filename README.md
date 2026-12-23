@@ -2,12 +2,12 @@
 
 A free AdventureQuest Worlds (AQW) bot client for Apple silicon Macs. It runs `.gbot` bots and C# scripts made for Skua, and can let an AI agent such as Claude Code or Codex play when you switch that on. The game runs on [Ruffle](https://ruffle.rs), so no Adobe Flash Player is needed. macOS only.
 
-> [!WARNING]
-> **Artix Entertainment bans botting.** Running scripts or automation with BeastQuest can get your account suspended or permanently banned. You use it at your own risk. BeastQuest is not made or endorsed by Artix Entertainment.
+> [!NOTE]
+> Artix's rules don't allow botting, so there is some risk to your account. Use it at your own discretion. BeastQuest is not made or endorsed by Artix Entertainment.
 
 BeastQuest is a modified version of [Grimlite Ri](https://github.com/Froztt13/Grimlite-Ri) by Froztt13 and contributors, changed since December 2026. It is free software under the [GNU GPL, version 3 or later](LICENSE).
 
-**[Download the latest version](https://github.com/beastquest-dev/BeastQuest/releases/latest)** · [See every tool](https://github.com/beastquest-dev/BeastQuest/releases/tag/v1.0.0) · [Join the Discord](https://discord.gg/N6TGezgRjZ)
+**[Website](https://beastquest-dev.github.io/BeastQuest/)** · **[Download the latest version](https://github.com/beastquest-dev/BeastQuest/releases/latest)** · [See every tool](https://github.com/beastquest-dev/BeastQuest/releases/tag/v1.0.0) · [Join the Discord](https://discord.gg/N6TGezgRjZ)
 
 ![Farm, with a list of goals to choose from](https://raw.githubusercontent.com/beastquest-dev/BeastQuest/v1.0.0/docs/images/farm-home.png)
 
@@ -82,8 +82,6 @@ Pictures show sample data, not a real account.
 **Does it work on an Intel Mac, Windows or Linux?** No. It is built for Apple silicon Macs only.
 
 **Can Claude Code, Codex or another AI agent control it?** Yes, through its MCP server, once you switch AI Control on. It is off by default.
-
-**Can I get banned?** Yes. Artix Entertainment bans botting, and no bot client is safe from that.
 
 ## Report a problem
 
