@@ -51,6 +51,14 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering}
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
+/// Why C# scripts don't run on this system, in words for the Scripts window. `None` on supported systems.
+/// The helper runs only inside a sandbox, on supported desktop systems.
+pub const CS_OFF: Option<&str> = if cfg!(any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))) {
+    None
+} else {
+    Some("C# scripts require macOS or x86-64 Linux.")
+};
+
 /// How long a stopped helper has to end on its own before it is killed. The helper needs up to
 /// about 5 seconds for a script that ignores the stop (skua-runner PROTOCOL.md section 9).
 pub const STOP_GRACE: Duration = Duration::from_secs(6);
@@ -107,10 +115,17 @@ impl LauncherConfig {
     pub fn app_default() -> Self {
         Self {
             resolve: Arc::new(|| {
+                if let Some(off) = CS_OFF {
+                    return Err(format!("C# scripts can't run here yet. {off}"));
+                }
                 skua::forget_probe();
                 skua::skua_runner_status().and_then(|p| p.helper_command())
             }),
+            #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
             base_dir: crate::privacy::data_dir().join("skua-runner"),
+            // The box takes no path with a link in it, and people do link their data folder.
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            base_dir: helper_sandbox::resolved(&crate::privacy::data_dir().join("skua-runner")),
             sandbox_exec: PathBuf::from(helper_sandbox::SANDBOX_EXEC),
             library_root: crate::script_library::default_library_root(),
             stop_grace: STOP_GRACE,
@@ -123,6 +138,9 @@ impl LauncherConfig {
 
 /// One helper process of a run.
 struct Proc {
+    // Linux delivers PDEATHSIG when the spawning thread exits.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    _parent: std::sync::mpsc::Sender<()>,
     pid: i32,
     /// Processes the helper started, with their start times (so a reused id is never killed).
     descendants: Mutex<Vec<(i32, (u64, u64))>>,
@@ -499,6 +517,8 @@ pub struct HelperLauncher {
     starting: Mutex<()>,
     /// The options readers now running. Closed when the app quits.
     readers: options::Readers,
+    // The type is written out once, where it is used; an alias would only move it.
+    #[allow(clippy::type_complexity)]
     #[cfg(test)]
     hook: Mutex<Option<Arc<dyn Fn(&HelperLauncher, &'static str) + Send + Sync>>>,
 }
@@ -649,17 +669,22 @@ impl HelperLauncher {
 
     /// Both launches enter the same deny-by-default sandbox. Only a run
     /// receives a control socket, from launch_helper_watched after this.
-    fn sandboxed(&self, command: &HelperCommand, profile: &str, dirs: &HelperDirs) -> Command {
+    fn sandboxed(&self, command: &HelperCommand, profile: &str, dirs: &HelperDirs) -> Result<Command, String> {
         let mut cmd = Command::new(&self.config.sandbox_exec);
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
         cmd.arg("-p").arg(profile).arg(&command.program).args(&command.args);
         helper_env(&mut cmd, &dirs.home, &dirs.tmp, command);
         cmd.current_dir(&dirs.work).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).process_group(0);
-        cmd
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        helper_sandbox::configure(&mut cmd, profile, command)?;
+        Ok(cmd)
     }
 
     /// Starts one helper for `start` on `tab`.
     /// The caller holds `starting` until the helper is registered, or another tab's start would
     /// sweep its folder away. `still` is asked right before the process starts.
+    // Each argument is a separate input; a struct would only rename them.
+    #[allow(clippy::too_many_arguments)]
     fn spawn(
         &self,
         bot: &Arc<Bot>,
@@ -699,7 +724,7 @@ impl HelperLauncher {
             format!("{name} not started: {e}")
         })?;
 
-        let mut cmd = self.sandboxed(&checked.command, &profile, &dirs);
+        let mut cmd = self.sandboxed(&checked.command, &profile, &dirs).inspect_err(|_| dirs.remove_tmp())?;
         cmd.arg(&script_path)
             .arg("--scripts-root")
             .arg(&dirs.src)
@@ -712,11 +737,11 @@ impl HelperLauncher {
             .arg("--cache-dir")
             .arg(&cache_dir)
             .arg("--quiet");
-
-        let mut caps = Caps::helper_default().with(Cap::PacketSend);
-        if may_trade {
-            caps = caps.with(Cap::Shop).with(Cap::Trade).with(Cap::Bank);
+        if let Some(percent) = start.rest_below {
+            cmd.arg("--rest-below").arg(percent.to_string());
         }
+
+        let caps = helper_caps(may_trade, start.hold_back);
         self.at("before_start");
         // Compiling takes a while: a bot may have started on this tab meanwhile.
         if bot.runner.is_running() {
@@ -727,11 +752,29 @@ impl HelperLauncher {
             dirs.remove_tmp();
             return Err(format!("{name} not started."));
         }
-        let (child, signals) = server.launch_helper_watched(cmd, tab, caps, Some(permit.clone())).map_err(|e| {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        let (parent, lifetime) = std::sync::mpsc::channel::<()>();
+        let permit = permit.clone();
+        let launch = move || server.launch_helper_watched(cmd, tab, caps, Some(permit));
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        let launched = (|| {
+            // A UI or control worker can return immediately after Start. Keep
+            // the actual parent alive until this Proc is released.
+            let (tx, rx) = std::sync::mpsc::sync_channel(0);
+            std::thread::Builder::new().name("skua-parent".into()).spawn(move || {
+                if tx.send(launch()).is_ok() { let _ = lifetime.recv(); }
+            })?;
+            rx.recv().map_err(|_| std::io::Error::other("the helper's parent ended"))?
+        })();
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        let launched = launch();
+        let (child, signals) = launched.map_err(|e| {
             dirs.remove_tmp();
             format!("{name} not started: the C# helper could not be launched ({e}).")
         })?;
         let proc = Arc::new(Proc {
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            _parent: parent,
             pid: i32::try_from(child.id()).unwrap_or(0),
             descendants: Mutex::new(Vec::new()),
             kill_at: Mutex::new(None),
@@ -759,7 +802,8 @@ impl HelperLauncher {
         Ok((proc, child))
     }
 
-    fn launch(&self, bot: &Arc<Bot>, start: &SkuaStart, origin: RunOrigin) -> Result<String, String> {
+    /// `still` is asked right before the helper starts, and again once a stop can reach it.
+    fn launch(&self, bot: &Arc<Bot>, start: &SkuaStart, origin: RunOrigin, still: &dyn Fn() -> bool) -> Result<String, String> {
         let name = skua::file_name(&start.path);
         // Drawn before the approval is read: one taken back from here on refuses the start.
         let ticket = permit::ticket();
@@ -797,7 +841,7 @@ impl HelperLauncher {
             return Err(format!("{name} not started: BeastQuest is closing."));
         }
         let permit = cs_permit(bot, ticket, tab, start, &approved).map_err(|e| format!("{name} not started: {e}"))?;
-        let (proc, child) = self.spawn(bot, checked, tab, start, start.may_trade, &permit, &|| true).inspect_err(|_| permit.end())?;
+        let (proc, child) = self.spawn(bot, checked, tab, start, start.may_trade, &permit, still).inspect_err(|_| permit.end())?;
         let record = begin_cs_record(bot, cs_run_start(bot, origin, start, &self.config));
         let run = Arc::new(Run {
             script: name.clone(),
@@ -853,7 +897,9 @@ impl HelperLauncher {
         self.runs.lock().insert(tab, run.clone());
         drop(starting);
 
-        let trade = if start.may_trade {
+        let trade = if start.hold_back != Rights::NONE {
+            held_back_words(start)
+        } else if start.may_trade {
             if asked {
                 "It may buy, sell and use the bank (your grant)."
             } else {
@@ -864,6 +910,10 @@ impl HelperLauncher {
         };
         run.log("Starting the script.");
         run.log(trade);
+        // A stop that came before the run was registered reached nothing.
+        if !still() {
+            self.stop(bot, OWNER_STOP);
+        }
         read_from(&run, &proc, child, |child| {
             if let Err(std::sync::mpsc::SendError((run, proc, mut child))) = child_tx.send((run.clone(), proc.clone(), child)) {
                 // The watcher is gone (it cannot be, it only waits for this): end and reap here.
@@ -874,6 +924,37 @@ impl HelperLauncher {
             }
             Ok(format!("Started {name}."))
         })
+    }
+}
+
+/// What a helper may do: the capabilities every script gets, and the owner's trade grant, less
+/// what this run goes without.
+fn helper_caps(may_trade: bool, hold_back: Rights) -> Caps {
+    let mut caps = Caps::helper_default();
+    for (cap, right, granted) in [
+        (Cap::PacketSend, Right::Packets, true),
+        (Cap::Shop, Right::Shop, may_trade),
+        (Cap::Trade, Right::Trade, may_trade),
+        (Cap::Bank, Right::Bank, may_trade),
+    ] {
+        if granted && !hold_back.has(right) {
+            caps = caps.with(cap);
+        }
+    }
+    caps
+}
+
+/// The log line of a run that goes without some rights.
+fn held_back_words(start: &SkuaStart) -> &'static str {
+    let without = |right| start.hold_back.has(right);
+    if [Right::Shop, Right::Trade, Right::Bank].into_iter().all(|r| without(r) || !start.may_trade) {
+        if without(Right::Packets) {
+            "It may not buy, sell, use the bank or send raw game messages in this run."
+        } else {
+            "It may not buy, sell or use the bank in this run, but it may send raw game messages, which can do the same."
+        }
+    } else {
+        "Some of what you allowed this script is off in this run."
     }
 }
 
@@ -925,6 +1006,11 @@ fn cs_permit(bot: &Bot, ticket: Ticket, tab: u64, start: &SkuaStart, approved: &
     let mut rights = Rights::of(&[Right::Packets, Right::Login]);
     if start.may_trade {
         rights = rights.with(Right::Shop).with(Right::Trade).with(Right::Bank);
+    }
+    for right in Right::ALL {
+        if start.hold_back.has(right) {
+            rights = rights.without(right);
+        }
     }
     Permit::issue(Issue {
         ticket,
@@ -1003,7 +1089,11 @@ impl SkuaLauncher for HelperLauncher {
     }
 
     fn start_from(&self, bot: &Arc<Bot>, start: &SkuaStart, origin: RunOrigin) -> Result<String, String> {
-        let result = self.launch(bot, start, origin);
+        self.start_wanted(bot, start, origin, &|| true)
+    }
+
+    fn start_wanted(&self, bot: &Arc<Bot>, start: &SkuaStart, origin: RunOrigin, still: &dyn Fn() -> bool) -> Result<String, String> {
+        let result = self.launch(bot, start, origin, still);
         if let Err(e) = &result {
             bot.logs.push_script(format!("[C#] {e}"));
             bot.runner.refuse_start(bot, cs_run_start(bot, origin, start, &self.config), e.clone());
@@ -1075,6 +1165,7 @@ impl Drop for HelperLauncher {
 /// The folder in the data folder where the helper caches compiled scripts.
 /// The app-owned compile caches, one folder per approval key, under the base folder.
 const HELPER_CACHE_ROOT: &str = "cache";
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
 const HELPER_CACHE_DIR: &str = "cache";
 
 /// The helper's folders: `options` (by library path), `data`, `home` and `work` of its own per script
@@ -1119,13 +1210,18 @@ impl HelperDirs {
         }
         // The helper's own compile cache in its data folder: a script could have written it, so
         // it is never kept for the next run (and the sandbox stops writes to it during a run).
-        let cache = dirs.data.join(HELPER_CACHE_DIR);
-        match std::fs::symlink_metadata(&cache) {
-            Ok(m) if m.is_dir() => std::fs::remove_dir_all(&cache),
-            Ok(_) => std::fs::remove_file(&cache),
-            Err(_) => Ok(()),
+        // Linux keeps the cache elsewhere and never reads this folder, so there a script's own folder
+        // of that name is left alone: one that cannot be deleted would stop every later start.
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        {
+            let cache = dirs.data.join(HELPER_CACHE_DIR);
+            match std::fs::symlink_metadata(&cache) {
+                Ok(m) if m.is_dir() => std::fs::remove_dir_all(&cache),
+                Ok(_) => std::fs::remove_file(&cache),
+                Err(_) => Ok(()),
+            }
+            .map_err(|e| format!("could not clear {}: {e}", cache.shown()))?;
         }
-        .map_err(|e| format!("could not clear {}: {e}", cache.shown()))?;
         private_dir(&base.join("options"))?;
         private_dir(&dirs.options)?;
         options::migrate(&dirs.data, &dirs.options)?;
@@ -1195,8 +1291,7 @@ pub(crate) fn private_dir(dir: &Path) -> Result<(), String> {
         .map_err(|e| format!("could not protect {}: {e}", dir.shown()))
 }
 
-/// Process listing (macOS `libproc`). Elsewhere C# scripts are never started (no sandbox), so
-/// these find nothing.
+/// Process listing (macOS `libproc`). Linux denies creating child processes.
 mod proc {
     /// The ids of `parent`'s children.
     #[cfg(target_os = "macos")]
@@ -1473,6 +1568,9 @@ pub fn describe_exit(status: Option<ExitStatus>, killed: bool, stop_reason: Opti
         Some(5) => format!("Stopped{why}."),
         Some(6) => format!("Stopped{why}: the script did not end on its own, so the helper ended it."),
         Some(7) => "Ended: the script tried to connect somewhere other than BeastQuest, and the helper's network guard stopped it.".into(),
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        Some(8) => "The Linux safety checks failed, so the C# script did not start.".into(),
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
         Some(8) => "Not run: the helper found itself outside the macOS sandbox, so it did not start the script.".into(),
         Some(c) => format!("The helper ended with an unknown exit code {c}."),
         None => "The helper ended; its exit status could not be read.".into(),

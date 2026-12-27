@@ -552,11 +552,10 @@ impl Lexer<'_> {
     fn skip_hole(&mut self) {
         let mut depth = 1;
         while let Some(ch) = self.at(0) {
-            if ch == '"' || ((ch == '$' || ch == '@') && matches!(self.at(1), Some('"' | '$' | '@'))) {
-                if self.string().is_some() {
+            if (ch == '"' || ((ch == '$' || ch == '@') && matches!(self.at(1), Some('"' | '$' | '@'))))
+                && self.string().is_some() {
                     continue;
                 }
-            }
             if ch == '\'' {
                 self.char_literal();
                 continue;
@@ -1735,6 +1734,8 @@ impl<'t> Reader<'t> {
 
     /// The included files that could be read, and how many could not. One that can't be read, or
     /// that goes over a limit, is left out; the rest still count.
+    // The type is written out once, where it is used; an alias would only move it.
+    #[allow(clippy::type_complexity)]
     fn includes(&mut self, rel: &str, text: &str) -> Option<(Vec<(String, Rc<Signatures>)>, u32)> {
         let mut out = Vec::new();
         let mut queue = IncludeQueue::new();

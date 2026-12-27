@@ -155,7 +155,9 @@ impl ThemeController {
         Ok(scheme_to_theme(scheme))
     }
 
+    // Async like the Linux one, so the one caller can await either.
     #[cfg(not(target_os = "linux"))]
+    #[allow(clippy::unused_async)]
     pub async fn get_system_theme(&self) -> Result<Theme, Box<dyn Error>> {
         #[derive(thiserror::Error, Debug)]
         #[error("Unsupported operation")]

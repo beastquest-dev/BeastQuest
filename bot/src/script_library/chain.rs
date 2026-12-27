@@ -13,14 +13,26 @@
 use super::ScriptFormat;
 use super::risk::{self, ScriptReport};
 use crate::drop_filter::DropFilter;
+use crate::engine::chain_act::ChainAction;
 use crate::gbot::{BotCommand, BotConfig, IntOp, StatementKind};
 use crate::progress::{PlanEntry, RunPlan, Section, Verify};
 use serde::{Deserialize, Serialize};
 
 /// Value of the `format` field.
 pub const CHAIN_FORMAT: &str = "beastquest-chain";
-/// The only chain version this build reads.
+/// The first chain version; hunts and quests only.
 pub const CHAIN_VERSION: u32 = 1;
+/// The version a chain needs once a line has an `action` or a `rank`.
+pub const CHAIN_STEPS_VERSION: u32 = 2;
+/// The version a chain needs once a line has a `click`. The newest version this build reads.
+pub const CHAIN_CLICKS_VERSION: u32 = 3;
+/// The most of one item a click line can ask for.
+const MAX_CLICK_COUNT: u32 = 100;
+/// Clicks tried beyond the wanted count before the line gives up.
+const SPARE_CLICKS: u32 = 4;
+/// The most items one merge line can use up.
+const MAX_PARTS: usize = 50;
+const MAX_RANK: u32 = 10;
 /// File extension for quest chains (no dot).
 pub const CHAIN_EXTENSION: &str = "bqchain";
 /// Upper bounds so a broken file cannot build a giant script.
@@ -103,14 +115,22 @@ fn is_default_pad(s: &str) -> bool {
     s == "Spawn"
 }
 
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde hands the field by reference
 fn is_one(n: &u32) -> bool {
     *n == 1
 }
 
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde hands the field by reference
 fn is_zero(n: &i32) -> bool {
     *n == 0
 }
 
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde hands the field by reference
+fn is_zero_rank(n: &u32) -> bool {
+    *n == 0
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde hands the field by reference
 fn is_false(b: &bool) -> bool {
     !*b
 }
@@ -122,6 +142,8 @@ pub struct ChainStep {
     /// Quest ID; 0 or absent for a plain hunt with no quest.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub quest: i32,
+    /// May be left out on a bank or wear line.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub map: String,
     #[serde(default = "default_cell", skip_serializing_if = "is_default_cell")]
     pub cell: String,
@@ -139,9 +161,20 @@ pub struct ChainStep {
     /// The item is a temporary (quest) item.
     #[serde(default, skip_serializing_if = "is_false")]
     pub temp: bool,
+    /// The map item to click for the item, by its ID on that map. No monsters on such a line.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub click: i32,
     /// Reward item ID to pick, for quests that offer a choice.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub reward: i32,
+    /// Buy, merge, bank or wear instead of a quest or hunt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<ChainAction>,
+    /// On a farm hunt line: keep hunting until the worn class is this rank.
+    #[serde(default, skip_serializing_if = "is_zero_rank")]
+    pub rank: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<crate::maker::Until>,
     /// Free text for the owner; ignored by the engine.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub note: String,
@@ -158,7 +191,11 @@ impl ChainStep {
             item: String::new(),
             count: 1,
             temp: false,
+            click: 0,
             reward: 0,
+            action: None,
+            rank: 0,
+            until: None,
             note: String::new(),
         }
     }
@@ -190,6 +227,8 @@ pub struct QuestChain {
     #[serde(deserialize_with = "read_drops")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub drops: Option<DropFilter>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings: Option<crate::maker::Settings>,
     /// The approval key of the file text this chain was read from (`parse`): its SHA-256, marked
     /// as a quest chain's. `None` for a chain built in memory and not saved yet; such a chain cannot run.
     #[serde(skip)]
@@ -206,6 +245,7 @@ impl QuestChain {
             steps: Vec::new(),
             farm: None,
             drops: None,
+            settings: None,
             source_sha256: None,
         }
     }
@@ -232,10 +272,10 @@ impl QuestChain {
             ));
         }
         match head.version {
-            Some(CHAIN_VERSION) => {}
+            Some(CHAIN_VERSION..=CHAIN_CLICKS_VERSION) => {}
             Some(v) => {
                 return Err(format!(
-                    "This quest chain is version {v}; this BeastQuest reads version {CHAIN_VERSION}."
+                    "This quest chain is version {v}; this BeastQuest reads versions {CHAIN_VERSION} to {CHAIN_CLICKS_VERSION}."
                 ));
             }
             None => return Err("The quest chain has no \"version\".".into()),
@@ -275,6 +315,27 @@ impl QuestChain {
         }
         for (i, s) in farm_steps.iter().enumerate() {
             check_line(s, "Farm", i + 1)?;
+        }
+        if let Some((i, _)) = self.steps.iter().enumerate().find(|(_, s)| s.rank > 0) {
+            return Err(format!("Story line {}: a rank goes on a farm line.", i + 1));
+        }
+        if self.version < CHAIN_STEPS_VERSION
+            && self
+                .steps
+                .iter()
+                .chain(farm_steps)
+                .any(|s| s.action.is_some() || s.rank > 0)
+        {
+            return Err(format!(
+                "Lines with an action or a rank need \"version\": {CHAIN_STEPS_VERSION} at the top of the chain."
+            ));
+        }
+        if self.version < CHAIN_CLICKS_VERSION
+            && self.steps.iter().chain(farm_steps).any(|s| s.click != 0)
+        {
+            return Err(format!(
+                "Lines with a click need \"version\": {CHAIN_CLICKS_VERSION} at the top of the chain."
+            ));
         }
         check_groups(&self.steps, "Story")?;
         check_groups(farm_steps, "Farm")?;
@@ -321,6 +382,11 @@ impl QuestChain {
 
         let mut drops: Vec<String> = Vec::new();
         for s in self.steps.iter().chain(farm_steps) {
+            if let Some(crate::maker::Until::Reward(name, _)) = &s.until
+                && !drops.iter().any(|d| d.eq_ignore_ascii_case(name))
+            {
+                drops.push(name.clone());
+            }
             let item = s.item.trim();
             if !item.is_empty() && !s.temp && !drops.iter().any(|d| d.eq_ignore_ascii_case(item)) {
                 drops.push(item.to_string());
@@ -339,7 +405,7 @@ impl QuestChain {
             }
             _ => None,
         };
-        let config = BotConfig {
+        let mut config = BotConfig {
             author: "Quest chain".into(),
             description: self.description.clone(),
             commands: b.commands,
@@ -348,11 +414,15 @@ impl QuestChain {
             drop_filter,
             ..BotConfig::default()
         };
+        if let Some(settings) = &self.settings {
+            settings.apply(&mut config)?;
+        }
         let plan = RunPlan {
             name: self.name.trim().to_string(),
             story_lines: self.steps.len(),
             farm_lines: farm_steps.len(),
             passes,
+            ac_allowance: 0,
             entries: b.entries,
             pass_start: b.pass_start,
         };
@@ -392,7 +462,27 @@ impl QuestChain {
                     "A quest line name can use at most {MAX_FIELD_BYTES} bytes."
                 ));
             }
-            let slots = LINE_COMMANDS + line.monsters.len();
+            if let Some(action) = &line.action {
+                let parts = match action {
+                    ChainAction::Merge { eats, .. } => eats.as_slice(),
+                    _ => &[],
+                };
+                if parts.len() > MAX_PARTS {
+                    return Err(format!("A merge can use at most {MAX_PARTS} items."));
+                }
+                let mut names =
+                    std::iter::once(action.item()).chain(parts.iter().map(|p| p.item.as_str()));
+                if names.clone().any(|s| s.len() > MAX_FIELD_BYTES) {
+                    return Err(format!(
+                        "A quest line name can use at most {MAX_FIELD_BYTES} bytes."
+                    ));
+                }
+                bytes += names
+                    .try_fold(0, |sum: usize, s| sum.checked_add(s.len()))
+                    .unwrap_or(usize::MAX / 2);
+            }
+            let clicks = if line.click != 0 { CLICK_COMMANDS } else { 0 };
+            let slots = LINE_COMMANDS + line.monsters.len() + clicks + if line.until.is_some() { 5 } else { 0 };
             commands += slots;
             if commands > MAX_COMMANDS {
                 return Err(format!(
@@ -430,17 +520,34 @@ pub struct CompiledChain {
 impl CompiledChain {
     /// The same `.gbot` text the steps would be as a file.
     pub fn to_gbot_json(&self) -> String {
-        self.config.to_gbot_json().unwrap_or_default()
+        self.config.to_hash_json().unwrap_or_default()
     }
 }
 
-const FARM_LABEL: &str = "bq-farm";
-const PASS_VAR: &str = "bq-pass";
+pub(crate) const FARM_LABEL: &str = "bq-farm";
+pub(crate) const PASS_VAR: &str = "bq-pass";
+/// Clicks made on the current click line.
+pub(crate) const CLICK_VAR: &str = "bq-clicks";
+
+/// Commands one click line adds: stand, counter, label, check, leave, click, count, compare, back,
+/// label and the last check.
+const CLICK_COMMANDS: usize = 11;
 
 fn check_line(s: &ChainStep, section: &str, n: usize) -> Result<(), String> {
     let at = format!("{section} line {n}");
     if s.quest < 0 {
         return Err(format!("{at}: the quest ID must be a positive number."));
+    }
+    if let Some(action) = &s.action {
+        return check_action(s, action, &at);
+    }
+    if s.rank > MAX_RANK {
+        return Err(format!("{at}: a rank is between 1 and {MAX_RANK}."));
+    }
+    if s.rank > 0 && (s.quest != 0 || s.monsters.is_empty() || !s.item.trim().is_empty()) {
+        return Err(format!(
+            "{at}: a rank goes on a hunt line with a monster, no quest and no item."
+        ));
     }
     if s.map.trim().is_empty() {
         return Err(format!("{at}: the map is missing."));
@@ -453,6 +560,9 @@ fn check_line(s: &ChainStep, section: &str, n: usize) -> Result<(), String> {
     }
     if s.monsters.iter().any(|m| m.trim().is_empty()) {
         return Err(format!("{at}: a monster name is empty."));
+    }
+    if s.click != 0 {
+        return check_click(s, &at);
     }
     if !s.item.trim().is_empty() && s.monsters.is_empty() {
         return Err(format!("{at}: name the monster that drops {}.", s.item.trim()));
@@ -472,6 +582,102 @@ fn check_line(s: &ChainStep, section: &str, n: usize) -> Result<(), String> {
     Ok(())
 }
 
+/// The part of a line's checks that only a click line has. Its map, cell and pad are checked.
+fn check_click(s: &ChainStep, at: &str) -> Result<(), String> {
+    if s.click < 0 {
+        return Err(format!("{at}: the click ID must be a positive number."));
+    }
+    if !s.monsters.is_empty() {
+        return Err(format!(
+            "{at}: a line clicks a map item or hunts a monster; put the hunt on its own line."
+        ));
+    }
+    let item = s.item.trim();
+    if item.is_empty() {
+        return Err(format!("{at}: name the item that click {} gives.", s.click));
+    }
+    if item.contains(',') {
+        return Err(format!("{at}: one item per line; put a second item on its own line."));
+    }
+    if s.count == 0 || s.count > MAX_CLICK_COUNT {
+        return Err(format!(
+            "{at}: the count on a click line must be between 1 and {MAX_CLICK_COUNT}."
+        ));
+    }
+    if s.quest == 0 && s.reward != 0 {
+        return Err(format!("{at}: a reward needs a quest."));
+    }
+    Ok(())
+}
+
+fn check_action(s: &ChainStep, action: &ChainAction, at: &str) -> Result<(), String> {
+    if s.quest != 0
+        || !s.monsters.is_empty()
+        || !s.item.is_empty()
+        || s.count != 1
+        || s.temp
+        || s.click != 0
+        || s.reward != 0
+        || s.rank != 0
+    {
+        return Err(format!(
+            "{at}: an action line has only the action and the map it happens in."
+        ));
+    }
+    if s.map.contains(char::is_whitespace) {
+        return Err(format!(
+            "{at}: a map name has no spaces (\"{}\").",
+            s.map.trim()
+        ));
+    }
+    if s.cell.trim().is_empty() || s.pad.trim().is_empty() {
+        return Err(format!("{at}: the cell and pad cannot be empty."));
+    }
+    if matches!(action, ChainAction::RankAgain { .. }) {
+        return Err(format!("{at}: write \"rank\" on a hunt line instead."));
+    }
+    if action.is_internal() {
+        return Err(format!(
+            "{at}: this action is not one a chain can write. For a map item, use a \"click\" line."
+        ));
+    }
+    if action.item().trim().is_empty() {
+        return Err(format!("{at}: the item is missing."));
+    }
+    let in_range = |n: u32| (1..=MAX_COUNT).contains(&n);
+    let counts_ok = match action {
+        ChainAction::Buy { count, .. } => in_range(*count),
+        ChainAction::Merge { count, eats, .. } => {
+            if eats.is_empty() || eats.iter().any(|p| p.item.trim().is_empty()) {
+                return Err(format!("{at}: a merge names every item it uses up."));
+            }
+            in_range(*count) && eats.iter().all(|p| in_range(p.count))
+        }
+        ChainAction::BankIn { count, .. } | ChainAction::BankOut { count, .. } => {
+            count.is_none_or(in_range)
+        }
+        ChainAction::Wear { .. }
+        | ChainAction::RankAgain { .. }
+        | ChainAction::Need { .. }
+        | ChainAction::Click { .. }
+        | ChainAction::Stand { .. } => true,
+    };
+    if !counts_ok {
+        return Err(format!(
+            "{at}: the count must be between 1 and {MAX_COUNT}."
+        ));
+    }
+    if let Some(shop) = action.shop() {
+        if shop <= 0 {
+            return Err(format!("{at}: the shop ID must be a positive number."));
+        }
+        if s.map.trim().is_empty() {
+            return Err(format!("{at}: name the map the shop is opened from."));
+        }
+    }
+    Ok(())
+}
+
 /// Within lines that share a quest, a line that only hunts (no item) runs until the quest is
 /// ready, so it must come last or the lines after it would never run.
 fn check_groups(lines: &[ChainStep], section: &str) -> Result<(), String> {
@@ -479,6 +685,14 @@ fn check_groups(lines: &[ChainStep], section: &str) -> Result<(), String> {
         let last = g.end - 1;
         for i in g.clone() {
             let s = &lines[i];
+            if let Some(target) = &s.until {
+                if section != "Farm" || i != g.start || s.action.is_some() || s.rank > 0
+                    || (s.quest == 0 && (!s.item.is_empty() || s.monsters.is_empty()))
+                {
+                    return Err("Put a target on the first hunt of a farm goal.".into());
+                }
+                target.check()?;
+            }
             if s.quest > 0 && s.item.trim().is_empty() && !s.monsters.is_empty() && i != last {
                 return Err(format!(
                     "{section} line {}: a line that hunts with no item runs until quest {} is ready, so it must be the last line of that quest.",
@@ -534,6 +748,63 @@ impl Builder {
         self.entries.push(Some(entry));
     }
 
+    /// Clicks the line's map item until the wanted number is there, or the tries run out.
+    /// The item is looked for before each click, so a line that is already done clicks nothing.
+    fn click(&mut self, s: &ChainStep, label: &str, entry: &PlanEntry) {
+        let again = format!("{label}-click");
+        let have = format!("{label}-have");
+        let count_clicks = |value, op| BotCommand::Int {
+            name: CLICK_VAR.into(),
+            value,
+            op,
+        };
+        for cmd in [
+            // The join does not look at the pads: a room without this one gets the player onto
+            // a pad it has.
+            BotCommand::ChainAct {
+                action: ChainAction::Stand {
+                    cell: s.cell.trim().to_string(),
+                    pad: s.pad.trim().to_string(),
+                },
+            },
+            count_clicks(0, IntOp::Set),
+            BotCommand::Label { name: again.clone() },
+            BotCommand::Statement {
+                kind: if s.temp { StatementKind::InTemp } else { StatementKind::InInventory },
+                value1: s.item.trim().to_string(),
+                value2: s.count.to_string(),
+            },
+            BotCommand::GotoLabel { name: have.clone() },
+            // Waits for the game's answer, so a slow one does not cost another click.
+            BotCommand::ChainAct {
+                action: ChainAction::Click {
+                    id: s.click,
+                    item: s.item.trim().to_string(),
+                    temp: s.temp,
+                },
+            },
+            count_clicks(1, IntOp::Add),
+            BotCommand::Statement {
+                kind: StatementKind::IntLessThan,
+                value1: CLICK_VAR.into(),
+                value2: (s.count + SPARE_CLICKS).to_string(),
+            },
+            BotCommand::GotoLabel { name: again },
+            BotCommand::Label { name: have },
+            // Out of tries or done: the run goes on only when the item really arrived.
+            BotCommand::ChainAct {
+                action: ChainAction::Need {
+                    item: s.item.trim().to_string(),
+                    count: s.count,
+                    temp: s.temp,
+                    map: s.map.trim().to_string(),
+                },
+            },
+        ] {
+            self.push_for(cmd, entry.clone());
+        }
+    }
+
     fn section(&mut self, section: Section, lines: &[ChainStep], skip_done: bool) {
         let tag = match section {
             Section::Story => "story",
@@ -559,6 +830,13 @@ impl Builder {
                     verify,
                 }
             };
+            let repeat = format!("bq-{tag}-{}-target", g.start + 1);
+            if let Some(target) = &first.until {
+                let entry = entry_for(g.start, None);
+                self.push_for(BotCommand::Label { name: repeat.clone() }, entry.clone());
+                self.push_for(target.check().expect("checked by check_groups"), entry.clone());
+                self.push_for(BotCommand::GotoLabel { name: done_label.clone() }, entry);
+            }
             if skip_done && quest > 0 {
                 self.push_for(
                     BotCommand::Statement {
@@ -579,14 +857,25 @@ impl Builder {
                 let s = &lines[i];
                 let map = s.map.trim().to_string();
                 let base = map.split('-').next().unwrap_or(&map).to_string();
-                self.push_for(
-                    BotCommand::Join {
-                        map,
-                        cell: s.cell.trim().to_string(),
-                        pad: s.pad.trim().to_string(),
-                    },
-                    entry_for(i, Some(Verify::Arrived(base))),
-                );
+                if !map.is_empty() {
+                    self.push_for(
+                        BotCommand::Join {
+                            map,
+                            cell: s.cell.trim().to_string(),
+                            pad: s.pad.trim().to_string(),
+                        },
+                        entry_for(i, Some(Verify::Arrived(base))),
+                    );
+                }
+                if let Some(action) = &s.action {
+                    self.push_for(
+                        BotCommand::ChainAct {
+                            action: action.clone(),
+                        },
+                        entry_for(i, None),
+                    );
+                    continue;
+                }
                 if i == g.start && quest > 0 {
                     self.push_for(
                         BotCommand::AcceptQuest { quest_id: quest },
@@ -594,7 +883,9 @@ impl Builder {
                     );
                 }
                 let item = s.item.trim();
-                if !item.is_empty() {
+                if s.click != 0 {
+                    self.click(s, &format!("bq-{tag}-{}", i + 1), &entry_for(i, None));
+                } else if !item.is_empty() {
                     for m in &s.monsters {
                         self.push_for(
                             BotCommand::KillFor {
@@ -603,6 +894,7 @@ impl Builder {
                                 quantity: s.count.to_string(),
                                 is_temp: s.temp,
                                 hunt: true,
+                                quest_id: 0,
                             },
                             entry_for(i, None),
                         );
@@ -635,6 +927,15 @@ impl Builder {
                     );
                     self.push_for(BotCommand::GotoLabel { name: loop_label }, entry_for(i, None));
                 } else {
+                    let again = format!("bq-{tag}-{}-rank", i + 1);
+                    if s.rank > 0 {
+                        self.push_for(
+                            BotCommand::Label {
+                                name: again.clone(),
+                            },
+                            entry_for(i, None),
+                        );
+                    }
                     for m in &s.monsters {
                         self.push_for(
                             BotCommand::Kill {
@@ -643,6 +944,13 @@ impl Builder {
                             },
                             entry_for(i, None),
                         );
+                    }
+                    if s.rank > 0 {
+                        let action = ChainAction::RankAgain {
+                            rank: s.rank,
+                            label: again,
+                        };
+                        self.push_for(BotCommand::ChainAct { action }, entry_for(i, None));
                     }
                 }
                 if i == g.end - 1 && quest > 0 {
@@ -657,7 +965,10 @@ impl Builder {
                     );
                 }
             }
-            if skip_done && quest > 0 {
+            if first.until.is_some() {
+                self.push_for(BotCommand::GotoLabel { name: repeat }, entry_for(g.end - 1, None));
+            }
+            if first.until.is_some() || (skip_done && quest > 0) {
                 self.push_for(BotCommand::Label { name: done_label }, entry_for(g.end - 1, None));
             }
         }
@@ -682,11 +993,16 @@ pub fn says_it_is_a_chain(raw: &str) -> bool {
 /// Preview and risk flags for chain text, the same way a `.gbot` is checked.
 pub fn analyze_chain_text(raw: &str) -> ScriptReport {
     match QuestChain::parse(raw).and_then(|c| c.compile()) {
-        Ok(compiled) => {
-            let mut report = risk::analyze_gbot_text(&compiled.to_gbot_json());
-            report.approval_key = approval_key(raw);
-            report
-        }
+        Ok(compiled) => match risk::analyze_config(&compiled.config, None) {
+            Ok(mut report) => {
+                report.approval_key = approval_key(raw);
+                report
+            }
+            Err(e) => ScriptReport {
+                parse_error: Some(format!("BeastQuest cannot read this quest chain: {e}")),
+                ..ScriptReport::default()
+            },
+        },
         Err(e) => ScriptReport {
             parse_error: Some(e),
             ..ScriptReport::default()

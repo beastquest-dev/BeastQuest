@@ -1,7 +1,9 @@
 //! Reference data for the activity templates: quests, items, monsters by map, drops seen in
-//! community scripts, and shops seen in them. Read from CSV files in
-//! `~/Documents/BeastQuest/Data/` that `scripts/import-reference-data.ts` copies there. Nothing
-//! here asks the game server for anything.
+//! community scripts, and shops seen in them. Read from the owner's CSV files in
+//! `~/Documents/BeastQuest/Data/` when there are any (`scripts/import-reference-data.ts` copies
+//! them there), else from the lists inside the app (`scripts/aqw-wiki/lists.ts` makes those from the
+//! AQW Wiki, CC BY-SA 3.0; see `bot/data/aio/CREDITS.md`). Nothing here asks the game server for
+//! anything.
 
 use crate::home_path::HomeDisplay;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -14,6 +16,49 @@ pub const MONSTERS_CSV: &str = "monsters-by-map.csv";
 pub const DROPS_CSV: &str = "drops-from-scripts.csv";
 pub const SHOPS_CSV: &str = "shops.csv";
 const MAX_CSV_BYTES: u64 = 32 * 1024 * 1024;
+const ALL_CSV: [&str; 5] = [QUESTS_CSV, ITEMS_CSV, MONSTERS_CSV, DROPS_CSV, SHOPS_CSV];
+
+/// The lists inside the app: "=name" lines, each followed by that list.
+static SHIPPED: &[u8] = include_bytes!("../../data/lists.gz");
+
+/// One of the lists inside the app.
+fn shipped(name: &str) -> Result<String, String> {
+    use std::io::Read;
+    let mut text = String::new();
+    flate2::read::GzDecoder::new(SHIPPED)
+        .take(MAX_CSV_BYTES)
+        .read_to_string(&mut text)
+        .map_err(|e| format!("the lists in the app could not be read ({e})"))?;
+    let body = text
+        .strip_prefix(&format!("={name}\n"))
+        .or_else(|| text.split_once(&format!("\n={name}\n")).map(|(_, rest)| rest))
+        .ok_or_else(|| format!("the app has no list {name}"))?;
+    Ok(body.split_once("\n=").map_or(body, |(list, _)| list).to_owned())
+}
+
+/// Whether `dir` holds any of the lists.
+fn has_lists(dir: &Path) -> bool {
+    ALL_CSV.iter().any(|f| dir.join(f).symlink_metadata().is_ok())
+}
+
+/// The text of one list: the owner's file in `dir`, or the app's own when `dir` holds none of
+/// the lists. The two are never mixed, so a file missing beside others is still an error.
+pub(crate) fn list_text(dir: &Path, name: &str) -> Result<String, String> {
+    if !has_lists(dir) {
+        return shipped(name);
+    }
+    let path = dir.join(name);
+    let meta = std::fs::metadata(&path).map_err(|_| {
+        format!(
+            "{name} is missing from {}. Remove the other lists there to use the ones in the app.",
+            dir.shown()
+        )
+    })?;
+    if meta.len() > MAX_CSV_BYTES {
+        return Err(format!("{name} is larger than 32 MB; refused"));
+    }
+    super::files::read_text_limited(&path, MAX_CSV_BYTES).map_err(|e| format!("{name}: {e}"))
+}
 
 /// `~/Documents/BeastQuest/Data`, next to the Scripts library.
 pub fn default_data_dir() -> PathBuf {
@@ -104,19 +149,37 @@ impl ShopRow {
 /// All reference data, indexed for the templates.
 #[derive(Clone, Debug, Default)]
 pub struct RefData {
+    /// Where the lists came from; empty for the ones in the app.
     pub dir: PathBuf,
     pub quests: BTreeMap<i32, QuestRow>,
     pub items: Vec<ItemRow>,
     items_by_name: HashMap<String, usize>,
     /// Max stack by item name; `None` where rows with that name disagree or one has none.
     stack_by_name: HashMap<String, Option<u32>>,
+    /// Names that two or more items carry and two or more quests ask for.
+    shared_names: HashSet<String>,
     pub monsters_by_map: BTreeMap<String, Vec<String>>,
     pub drops: Vec<DropRow>,
     pub shops: Vec<ShopRow>,
 }
 
-fn key(s: &str) -> String {
+pub(super) fn key(s: &str) -> String {
     s.trim().to_lowercase()
+}
+
+fn shared_names(quests: &BTreeMap<i32, QuestRow>, items: &[ItemRow]) -> HashSet<String> {
+    let mut ids: HashMap<String, HashSet<i64>> = HashMap::new();
+    for i in items {
+        ids.entry(key(&i.name)).or_default().insert(i.id);
+    }
+    let mut asking: HashMap<String, u32> = HashMap::new();
+    for q in quests.values() {
+        for name in q.requirements.iter().map(|r| key(&r.name)).collect::<HashSet<_>>() {
+            *asking.entry(name).or_default() += 1;
+        }
+    }
+    asking.retain(|name, quests| *quests > 1 && ids.get(name).is_some_and(|i| i.len() > 1));
+    asking.into_keys().collect()
 }
 
 /// Keep the first spelling in display order with one membership lookup per name.
@@ -129,23 +192,10 @@ pub(super) fn distinct_by<'a, K: Eq + std::hash::Hash>(
 }
 
 impl RefData {
-    /// Reads every file in `dir`. Missing files are an error that says how to get them.
+    /// Reads every list in `dir`, or the ones in the app when it holds none (see [`list_text`]).
     pub fn load(dir: &Path) -> Result<Self, String> {
         let read = |name: &str| -> Result<Vec<Vec<String>>, String> {
-            let path = dir.join(name);
-            let meta = std::fs::metadata(&path).map_err(|_| {
-                format!(
-                    "{} is missing from {}. Run `bun scripts/import-reference-data.ts` to copy the reference data.",
-                    name,
-                    dir.shown()
-                )
-            })?;
-            if meta.len() > MAX_CSV_BYTES {
-                return Err(format!("{name} is larger than 32 MB; refused"));
-            }
-            let text = super::files::read_text_limited(&path, MAX_CSV_BYTES)
-                .map_err(|e| format!("{name}: {e}"))?;
-            parse_csv(&text).map_err(|e| format!("{name}: {e}"))
+            parse_csv(&list_text(dir, name)?).map_err(|e| format!("{name}: {e}"))
         };
         let mut data = Self::from_tables(
             read(QUESTS_CSV)?,
@@ -154,7 +204,9 @@ impl RefData {
             read(DROPS_CSV)?,
             read(SHOPS_CSV)?,
         )?;
-        data.dir = dir.to_path_buf();
+        if has_lists(dir) {
+            data.dir = dir.to_path_buf();
+        }
         Ok(data)
     }
 
@@ -213,6 +265,7 @@ impl RefData {
             data.items_by_name.entry(key(&row.name)).or_insert(data.items.len());
             data.items.push(row);
         }
+        data.shared_names = shared_names(&data.quests, &data.items);
         let m = Table::new("monsters-by-map.csv", monsters, &["map", "monster"])?;
         let mut by_map: HashMap<String, Vec<&str>> = HashMap::new();
         for r in m.rows() {
@@ -262,6 +315,12 @@ impl RefData {
         self.stack_by_name.get(&key(name)).copied().flatten()
     }
 
+    /// Whether several items carry this name and several quests ask for it. A drop place recorded
+    /// under such a name alone does not say which quest it is about.
+    pub fn shared_name(&self, item: &str) -> bool {
+        self.shared_names.contains(&key(item))
+    }
+
     pub fn item_by_id(&self, id: i64) -> Option<&ItemRow> {
         self.items.iter().find(|i| i.id == id)
     }
@@ -278,10 +337,11 @@ impl RefData {
             .unwrap_or(&[])
     }
 
-    /// Where an item was farmed in community scripts: (map, monster) pairs.
+    /// Where an item drops: the player's own table, or the shipped story drops when it says nothing.
     pub fn drop_sources(&self, item: &str) -> Vec<&DropRow> {
         let k = key(item);
-        self.drops.iter().filter(|d| key(&d.item) == k).collect()
+        let own: Vec<&DropRow> = self.drops.iter().filter(|d| key(&d.item) == k).collect();
+        if own.is_empty() { super::story_drops::sources(item).iter().collect() } else { own }
     }
 
     /// Items seen dropping from a monster on a map.
@@ -523,6 +583,18 @@ mod tests {
         assert_eq!(d.search_quests("tooth", 5)[0].id, 3);
         assert_eq!(d.merge_shops().len(), 1);
         assert!(d.shop(55).unwrap().label().contains("ShadowMerge"));
+    }
+
+    #[test]
+    fn the_players_own_drops_win_over_the_shipped_story_drops() {
+        let item = "Abel's Test Passed";
+        let mut d = sample();
+        let shipped = d.drop_sources(item);
+        assert_eq!((shipped[0].map.as_str(), shipped[0].monster.as_str()), ("icedungeon", "Abel"));
+        d.drops.push(DropRow { map: "farm".into(), monster: "Slime".into(), item: item.into() });
+        let own = d.drop_sources(item);
+        assert_eq!(own.len(), 1);
+        assert_eq!(own[0].map, "farm");
     }
 
     #[test]

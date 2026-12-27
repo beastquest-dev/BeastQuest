@@ -38,7 +38,7 @@ public static class Harness
 #else
         "Release",
 #endif
-        "net11.0", "skua-runner.dll");
+        $"net{Environment.Version.Major}.0", "skua-runner.dll");
 
     public static string ScriptsRoot { get; } = Environment.GetEnvironmentVariable("SKUA_SCRIPTS_ROOT")
         ?? Path.Combine(Environment.GetEnvironmentVariable("HOME") ?? "/", "Projects", "aqw-mac-ref", "Scripts");

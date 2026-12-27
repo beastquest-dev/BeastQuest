@@ -375,6 +375,24 @@ fn refresh_keeps_unchanged_rows_rereads_changed_ones_and_drops_gone_ones() {
 }
 
 #[test]
+fn an_index_from_before_story_quests_is_built_again_once() {
+    let t = Lib::new();
+    t.script("A.cs", &farm("Alpha Shard", 5));
+    t.index_json();
+    refresh(&t.root, None).unwrap().unwrap();
+    let path = t.root.join(ITEM_INDEX_FILE);
+    let new = std::fs::read_to_string(&path).unwrap();
+    let before = new.replace("  \"has_story_quests\": true,\n", "");
+    assert_ne!(before, new);
+    std::fs::write(&path, before).unwrap();
+    let data = data_dir_for(&t.root);
+    assert!(with_story_quests(&t.root, &data).unwrap().unwrap().has_story_quests);
+    let mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
+    with_story_quests(&t.root, &data).unwrap().unwrap();
+    assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), mtime, "only once");
+}
+
+#[test]
 fn load_never_replaces_an_index_it_cannot_read_and_refreshes_an_old_one() {
     let t = Lib::new();
     t.script("A.cs", &farm("Alpha Shard", 5));

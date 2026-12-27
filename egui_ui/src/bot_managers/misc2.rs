@@ -140,14 +140,12 @@ impl BotManagerWindow {
                 .into_iter()
                 .filter(|m| m.category == self.stmt_category)
                 .collect();
-            if self.stmt_category != prev_cat || !filtered.iter().any(|m| m.kind == self.stmt_kind)
-            {
-                if let Some(first) = filtered.first() {
+            if (self.stmt_category != prev_cat || !filtered.iter().any(|m| m.kind == self.stmt_kind))
+                && let Some(first) = filtered.first() {
                     self.stmt_kind = first.kind.clone();
                     self.stmt_v1.clear();
                     self.stmt_v2 = first.default_v2.to_string();
                 }
-            }
 
             ui.add_space(crate::theme::Space::XS);
             // Statement dropdown filtered by category

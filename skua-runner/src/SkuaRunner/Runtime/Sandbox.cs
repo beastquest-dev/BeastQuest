@@ -129,6 +129,20 @@ internal static class Sandbox
     {
         bool hostSays = Environment.GetEnvironmentVariable(HostVariable) == "1";
         bool marked = Environment.GetEnvironmentVariable(MarkerVariable) == "1";
+        if (OperatingSystem.IsLinux())
+        {
+            if (!hostSays || RuntimeInformation.ProcessArchitecture != Architecture.X64
+                || prctl(39, 0, 0, 0, 0) != 1 || prctl(21, 0, 0, 0, 0) != 2
+                || open("/", ORdOnly) != -1 || Marshal.GetLastPInvokeError() != Eacces
+                || socket(AfInet, SockStream, 0) != -1 || Marshal.GetLastPInvokeError() != Eperm)
+                throw new SandboxException("The Linux safety box could not be verified.");
+            DropExtraVariables();
+            // The kill on the app's death belongs to this process as the app started it. A script that could
+            // start a program again from another thread would lose it and outlive the app.
+            if (LinuxDeathSignal(2, out int signal, 0, 0, 0) != 0 || signal != 9 || !StopStartingPrograms())
+                throw new SandboxException("The Linux safety box could not be completed.");
+            return State = SandboxState.Host;
+        }
         if (IsConfined())
         {
             if (!hostSays && !marked)
@@ -264,6 +278,9 @@ internal static class Sandbox
         }
     }
 
+    [DllImport("libc")]
+    private static extern int prctl(int option, nuint a, nuint b, nuint c, nuint d);
+
     private const int AfInet = 2;
     private const int AfInet6 = 30;
     private const int SockStream = 1;
@@ -293,6 +310,55 @@ internal static class Sandbox
         a[23] = 1;
         return a;
     }
+
+    /// <summary>
+    /// Adds a last Linux system-call filter on every thread of this process: no program can be started from
+    /// here on, not even the runner itself. Filters only ever add up, so the box from BeastQuest stays.
+    /// </summary>
+    private static bool StopStartingPrograms()
+    {
+        // The box's own filter already ends the process for any other way of calling the kernel (32-bit, x32).
+        ulong[] code =
+        {
+            Bpf(0x20, 0, 0, 0),              // load the call number
+            Bpf(0x15, 1, 0, 59),             // execve: refuse
+            Bpf(0x15, 0, 1, 322),            // execveat: refuse
+            Bpf(0x06, 0, 0, 0x00050000 | 1), // EPERM
+            Bpf(0x06, 0, 0, 0x7fff0000),     // everything else: as the box says
+        };
+        GCHandle pinned = GCHandle.Alloc(code, GCHandleType.Pinned);
+        try
+        {
+            FilterProgram program = new() { Length = (ushort)code.Length, Code = pinned.AddrOfPinnedObject() };
+            // seccomp(SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC): all threads or none.
+            if (seccomp(317, 1, 1, ref program) != 0)
+                return false;
+        }
+        finally
+        {
+            pinned.Free();
+        }
+        string?[] none = { null };
+        return execve("/nowhere", none, none) == -1 && Marshal.GetLastPInvokeError() == Eperm;
+    }
+
+    /// <summary>One struct sock_filter: code (16 bits), jump if true, jump if false (8 each), value (32).</summary>
+    private static ulong Bpf(ushort code, byte yes, byte no, uint value)
+        => code | (ulong)yes << 16 | (ulong)no << 24 | (ulong)value << 32;
+
+    /// <summary>struct sock_fprog.</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    private struct FilterProgram
+    {
+        public ushort Length;
+        public IntPtr Code;
+    }
+
+    [DllImport("libc", EntryPoint = "syscall", SetLastError = true)]
+    private static extern nint seccomp(nint number, nuint operation, nuint flags, ref FilterProgram program);
+
+    [DllImport("libc", EntryPoint = "prctl", SetLastError = true)]
+    private static extern int LinuxDeathSignal(int option, out int signal, nuint b, nuint c, nuint d);
 
     /// <summary>
     /// BeastQuest clears the helper's environment (launcher.rs helper_env). Should anything else still be

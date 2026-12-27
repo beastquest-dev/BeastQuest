@@ -683,8 +683,12 @@ impl BotManagerWindow {
             }
         };
         // Mirror Grimlite-Li: also serialize selected items as .gbot JSON to the OS clipboard
-        if let Ok(json) = partial.to_gbot_json() {
-            ctx.copy_text(json);
+        match partial.to_gbot_json() {
+            Ok(json) => ctx.copy_text(json),
+            Err(e) => self
+                .bot
+                .logs
+                .push_script(format!("Not copied to the system clipboard. {e}")),
         }
     }
 
@@ -850,6 +854,7 @@ fn command_color(cmd: &BotCommand) -> Color32 {
         // Misc
         BotCommand::Delay { .. } => rgb(0xFAF1DD),
         BotCommand::Label { .. } => rgb(0x87A8CF),
+        BotCommand::ChainAct { .. } => rgb(0x87A8CF),
         BotCommand::GotoLabel { .. } => rgb(0xBDD0E6),
         BotCommand::Index { .. } => rgb(0xD9EECB),
         BotCommand::Packet { .. } => rgb(0xADEB9F),

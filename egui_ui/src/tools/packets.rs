@@ -1039,11 +1039,13 @@ mod tests {
         let mut tamperer_heights = Vec::new();
 
         for _ in 0..12 {
-            let mut input = egui::RawInput::default();
-            input.screen_rect = Some(egui::Rect::from_min_size(
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
                 egui::vec2(1280.0, 800.0),
-            ));
+            )),
+                ..Default::default()
+            };
             let mut out = ctx.run_ui(input, |ui| {
                 pw.show(ui.ctx());
             });
@@ -1103,11 +1105,13 @@ mod tests {
         let mut tamperer_heights = Vec::new();
 
         for _ in 0..12 {
-            let mut input = egui::RawInput::default();
-            input.screen_rect = Some(egui::Rect::from_min_size(
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
                 egui::vec2(800.0, 360.0),
-            ));
+            )),
+                ..Default::default()
+            };
             let mut out = ctx.run_ui(input, |ui| {
                 pw.show(ui.ctx());
             });

@@ -253,6 +253,12 @@ impl Shot {
             Err(e) => return Some(format!("{name}: could not render: {e}")),
         };
         if !self.has_font {
+            if name.starts_with("tools/bot-maker-") && std::env::var_os("UPDATE_SNAPSHOTS").is_some() {
+                let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../target/bot-maker-snapshots");
+                let path = dir.join(format!("{}.png", name.trim_start_matches("tools/")));
+                if let Err(e) = std::fs::create_dir_all(dir) { return Some(e.to_string()); }
+                if let Err(e) = image.save(path) { return Some(e.to_string()); }
+            }
             return None;
         }
         let opts = SnapshotOptions::new()
@@ -502,6 +508,62 @@ mod tests {
     }
 
     #[test]
+    fn snapshots_bot_maker() {
+        use crate::tools::scripts::{ScriptsWindow, farm};
+        if no_pictures("snapshots_bot_maker") {
+            return;
+        }
+        let _g = lock();
+        let mut failures = Vec::new();
+        for (size, mode) in [(NORMAL, "normal"), (MINIMUM, "min"), (NORMAL, "popped")] {
+            for page in [
+                "start",
+                "ready",
+                "folders",
+                "question",
+                "plan",
+                "review",
+                "edit",
+                "options",
+                "share",
+                "running",
+                "report",
+                "files-passed",
+                "files-refused",
+                "files-shared",
+            ] {
+                reset_layout();
+                let dir = farm::tests::library("maker-pictures");
+                if mode == "popped" {
+                    crate::shell::dock::set_floating(farm::WINDOW_ID, true);
+                }
+                if mode == "min" {
+                    layout::store().update(|s| {
+                        s.dock_widths.insert(farm::WINDOW_ID.into(), 360.);
+                    });
+                }
+                let mine = dir
+                    .join(grimlite_bot::script_library::MY_SCRIPTS_DIR)
+                    .join("Items");
+                std::fs::create_dir_all(&mine).unwrap();
+                std::fs::write(mine.join("Bone Dust.gbot"), r#"{"Commands":[]}"#).unwrap();
+                let mut f = Fixture::new(true);
+                let mut scripts =
+                    ScriptsWindow::with_paths(f.bot.clone(), dir.clone(), dir.join("state.json"));
+                scripts.farm.test_store = Some(dir.join("runs"));
+                scripts.fixture_farm(None, false);
+                scripts.fixture_maker(page);
+                f.ui.tools.scripts = scripts;
+                f.ui.set_tool_open("grimlite_bot_manager", true);
+                failures.extend(Shot::new(f, size).snap(&format!("tools/bot-maker-{page}-{mode}")));
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+        reset_layout();
+        report(&failures);
+    }
+
+    #[test]
     fn snapshots_tool_windows() {
         if no_pictures("snapshots_tool_windows") {
             return;
@@ -537,7 +599,7 @@ mod tests {
         let mut s = Shot::new(f, NORMAL);
         failures.extend(s.snap("tools/farm-library-bundled-normal"));
         reset_layout();
-        // Farm's pages over a made-up library: home, a goal, a failed run, Make my own, the steps.
+        // Farm's pages over a made-up library: home, a goal, a failed run, Bot Maker, the steps.
         for size in [NORMAL, MINIMUM] {
             use crate::tools::scripts::{ScriptsWindow, farm};
             for page in ["home", "more", "goal", "all", "failed", "make", "make2", "make3", "steps"] {

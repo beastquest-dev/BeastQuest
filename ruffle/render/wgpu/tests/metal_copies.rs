@@ -1,9 +1,9 @@
-//! AQW build: texture copies on Metal, drawn (`wgpu_hal::metal::copy`) and as blits. Both
-//! settings of the switch must give the same bytes as the same copy done on the CPU.
+//! AQW build: drawn, blitted and mixed texture copies must match the CPU byte for byte.
 
 #![cfg(target_os = "macos")]
 
 use futures::executor::block_on;
+use wgpu::hal::metal::{aqw_draw_texture_copies, aqw_set_draw_texture_copies};
 use wgpu::{TextureFormat as F, util::DeviceExt};
 
 /// Level 0 of the textures; the copies also use level 1, half of it.
@@ -138,22 +138,42 @@ fn read(device: &wgpu::Device, queue: &wgpu::Queue, texture: &wgpu::Texture) -> 
 
 #[test]
 fn texture_copies_match_the_cpu() {
-    // A process per setting: the switches are read once per adapter, and nothing else counts.
+    const SWITCH: &str = "RUFFLE_METAL_DRAW_TEXTURE_COPIES";
+    // A process per setting: the override and counters are process-wide.
     if std::env::var_os("AQW_COPY_TEST_CHILD").is_none() {
-        for (copies, uploads) in [("1", "0"), ("0", "0"), ("1", "1")] {
-            let status = std::process::Command::new(std::env::current_exe().unwrap())
+        for (copies, uploads) in [
+            (Some("1"), "0"),
+            (Some("0"), "0"),
+            (Some("1"), "1"),
+            (None, "0"),
+        ] {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            if let Some(value) = copies {
+                child.env(SWITCH, value);
+            } else {
+                child.env_remove(SWITCH);
+            }
+            let status = child
                 .args(["--exact", "texture_copies_match_the_cpu", "--nocapture"])
                 .env("AQW_COPY_TEST_CHILD", "1")
-                .env("RUFFLE_METAL_DRAW_TEXTURE_COPIES", copies)
                 .env("RUFFLE_METAL_BLIT_TEXTURES", uploads)
                 .status()
                 .unwrap();
-            assert!(status.success(), "drawn copies {copies}, uploads {uploads}");
+            assert!(
+                status.success(),
+                "drawn copies {copies:?}, uploads {uploads}"
+            );
         }
         return;
     }
-    let is_on = |name| std::env::var(name).unwrap() == "1";
-    let on = is_on("RUFFLE_METAL_DRAW_TEXTURE_COPIES") && !is_on("RUFFLE_METAL_BLIT_TEXTURES");
+    let forced = std::env::var(SWITCH).ok().map(|v| v == "1");
+    assert_eq!(aqw_draw_texture_copies(), forced.unwrap_or(true));
+    for draw in [true, false, true] {
+        aqw_set_draw_texture_copies(draw);
+        assert_eq!(aqw_draw_texture_copies(), forced.unwrap_or(draw));
+    }
+    let on =
+        aqw_draw_texture_copies() && std::env::var("RUFFLE_METAL_BLIT_TEXTURES").unwrap() == "0";
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
         backends: wgpu::Backends::METAL,
         ..wgpu::InstanceDescriptor::new_without_display_handle()
@@ -188,11 +208,69 @@ fn texture_copies_match_the_cpu() {
                 (from_format, src_layers),
                 (to_format, dst_layers),
                 drawn && from_format != F::Rgba8Snorm,
+                forced.is_none(),
                 &mut seed,
             );
         }
     }
+    aqw_set_draw_texture_copies(true);
     check_fallbacks(&device, &queue, drawn, &mut seed);
+    check_runs(&device, &queue, &mut seed);
+    // SAFETY: reads only cached adapter state and process counters.
+    let report = unsafe { adapter.as_hal::<wgpu_core::api::Metal>() }
+        .unwrap()
+        .aqw_texture_copy_report();
+    if drawn {
+        assert!(report.contains("mode draw"), "{report}");
+        // Four Snorm layer combinations, plus the two cases in check_fallbacks.
+        let snorm = if forced.is_none() {
+            4 * 3
+        } else {
+            3 * 9 + 8 + LAYERS
+        };
+        assert!(
+            report.contains(&format!("{} blit fallbacks,", snorm + 2)),
+            "{report}"
+        );
+        assert!(
+            report.contains(&format!("no upload target {snorm},")),
+            "{report}"
+        );
+        assert!(report.contains("no ShaderRead 1"), "{report}");
+        assert!(report.contains("same texture 1"), "{report}");
+    } else if forced == Some(false) {
+        assert!(report.ends_with(", 0 blit fallbacks"), "{report}");
+    }
+}
+
+/// The switch between drawing and blitting counts runs of copies, the same way for both.
+fn check_runs(device: &wgpu::Device, queue: &wgpu::Queue, seed: &mut u32) {
+    let binding = wgpu::TextureUsages::TEXTURE_BINDING;
+    let pixels = Pixels::random(1, seed);
+    let [src, dst] = [(); 2].map(|()| texture(device, queue, F::Rgba8Unorm, 1, binding, &pixels));
+    for draw in [true, false] {
+        aqw_set_draw_texture_copies(draw);
+        let before = wgpu::hal::metal::aqw_texture_copy_runs();
+        let mut encoder = device.create_command_encoder(&Default::default());
+        for copies in [1, 4, 2] {
+            encoder.begin_compute_pass(&Default::default());
+            for _ in 0..copies {
+                encoder.copy_texture_to_texture(
+                    info(&src, (0, 0, 0, 0)),
+                    info(&dst, (0, 0, 0, 0)),
+                    wgpu::Extent3d {
+                        width: 4,
+                        height: 4,
+                        depth_or_array_layers: 1,
+                    },
+                );
+            }
+        }
+        queue.submit([encoder.finish()]);
+        let runs = wgpu::hal::metal::aqw_texture_copy_runs() - before;
+        assert_eq!(runs, 3, "drawing asked for: {draw}");
+    }
+    aqw_set_draw_texture_copies(true);
 }
 
 fn check(
@@ -201,6 +279,7 @@ fn check(
     from: (F, u32),
     to: (F, u32),
     drawn: bool,
+    switching: bool,
     seed: &mut u32,
 ) {
     let binding = wgpu::TextureUsages::TEXTURE_BINDING;
@@ -226,7 +305,15 @@ fn check(
     let draws = wgpu_core::aqw_metal_copy_draws();
     let blits = wgpu_core::aqw_metal_blit_causes()[0];
     let mut encoder = device.create_command_encoder(&Default::default());
-    for (at, onto, size) in copies {
+    for (i, (at, onto, size)) in copies.into_iter().enumerate() {
+        if switching && i % 3 == 0 {
+            // wgpu can defer encoding. Finish and submit each group before changing mode.
+            if i != 0 {
+                queue.submit([encoder.finish()]);
+                encoder = device.create_command_encoder(&Default::default());
+            }
+            aqw_set_draw_texture_copies(i == 3);
+        }
         encoder.copy_texture_to_texture(
             info(&src, at),
             info(&dst, onto),
@@ -239,7 +326,11 @@ fn check(
         copy_on_cpu(&src_pixels, &mut expected, at, onto, size);
     }
     queue.submit([encoder.finish()]);
-    let regions = 8 + u64::from(from.1.min(to.1));
+    let regions = if switching {
+        3
+    } else {
+        8 + u64::from(from.1.min(to.1))
+    };
     assert_eq!(
         wgpu_core::aqw_metal_copy_draws() - draws,
         if drawn { regions } else { 0 },
@@ -247,7 +338,7 @@ fn check(
     );
     assert_eq!(
         wgpu_core::aqw_metal_blit_causes()[0] > blits,
-        !drawn,
+        switching || !drawn,
         "{from:?} to {to:?}"
     );
     let got = read(device, queue, &dst);

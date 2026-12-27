@@ -34,6 +34,7 @@ mod container;
 mod edit_text;
 pub(crate) mod graphic;
 mod interactive;
+mod kept_bounds;
 pub mod interp;
 mod loader_display;
 mod morph_shape;
@@ -234,6 +235,25 @@ const AUTO_BLEND_MAX_REDRAW_STREAK: u8 = 4;
 const AUTO_BLEND_COOLDOWN_FRAMES: u8 = 30;
 /// Turu: maximum width/height (pixels) eligible for auto blend caching.
 const AUTO_BLEND_MAX_DIM: f64 = 1024.0;
+
+#[derive(Debug, PartialEq, Eq)]
+enum AutoBlendDecision {
+    KeepWalking,
+    Cache,
+    TooLargeOrEmpty,
+}
+
+fn auto_blend_decision(settled: bool, dimensions: impl FnOnce() -> (f64, f64)) -> AutoBlendDecision {
+    if !settled {
+        return AutoBlendDecision::KeepWalking;
+    }
+    let (width, height) = dimensions();
+    if (1.0..=AUTO_BLEND_MAX_DIM).contains(&width) && (1.0..=AUTO_BLEND_MAX_DIM).contains(&height) {
+        AutoBlendDecision::Cache
+    } else {
+        AutoBlendDecision::TooLargeOrEmpty
+    }
+}
 
 /// Turu: auto blend caching is on by default unless `RUFFLE_NO_AUTO_BLEND_CACHE` is set.
 fn auto_blend_cache_enabled() -> bool {
@@ -637,6 +657,10 @@ pub struct DisplayObjectBase<'gc> {
     /// AQW build: for lean render (see `replay::lean_render`).
     #[collect(require_static)]
     render_note: replay::Note,
+
+    /// AQW build: see `kept_bounds`.
+    #[collect(require_static)]
+    kept_bounds: kept_bounds::KeptBounds,
 }
 
 #[derive(Clone)]
@@ -689,7 +713,18 @@ impl Default for DisplayObjectBase<'_> {
             settled: Default::default(),
             interp: Default::default(),
             render_note: Default::default(),
+            kept_bounds: Default::default(),
         }
+    }
+}
+
+/// AQW build: `DisplayObjectBase::drop_bounds` on `from` and what is above it.
+pub(crate) fn drop_bounds_from(mut from: Option<DisplayObject<'_>>) {
+    while let Some(object) = from {
+        if !object.base().forget_bounds() {
+            break;
+        }
+        from = object.parent();
     }
 }
 
@@ -707,8 +742,45 @@ impl<'gc> DisplayObjectBase<'gc> {
 
     /// Reset all properties that would be adjusted by a movie load.
     fn reset_for_movie_load(&self) {
+        self.drop_bounds();
         let flags_to_keep = self.flags.get() & DisplayObjectFlags::LOCK_ROOT;
         self.flags.set(flags_to_keep | DisplayObjectFlags::VISIBLE);
+    }
+
+    pub(crate) fn kept_bounds(&self) -> &kept_bounds::KeptBounds {
+        &self.kept_bounds
+    }
+
+    pub(crate) fn was_walked(&self) -> bool {
+        self.contains_flag(DisplayObjectFlags::BOUNDS_WALKED)
+    }
+
+    /// AQW build: a bounds walk is visiting this object (see `kept_bounds`). (Not
+    /// `set_flag`: nothing visible changes.)
+    fn note_walked(&self) {
+        self.flags
+            .set(self.flags.get() | DisplayObjectFlags::BOUNDS_WALKED);
+    }
+
+    /// AQW build: forget what was kept of this object's bounds. False if nothing was walked
+    /// or kept here, and so nothing above depends on it.
+    fn forget_bounds(&self) -> bool {
+        let walked = self.was_walked();
+        if !walked && !self.kept_bounds.is_set() {
+            return false;
+        }
+        self.flags
+            .set(self.flags.get() - DisplayObjectFlags::BOUNDS_WALKED);
+        self.kept_bounds.clear();
+        true
+    }
+
+    /// AQW build: this object's bounds may have changed, and with them those of every object
+    /// above it (see `kept_bounds`).
+    pub(crate) fn drop_bounds(&self) {
+        if self.forget_bounds() {
+            drop_bounds_from(self.parent());
+        }
     }
 
     fn depth(&self) -> Depth {
@@ -717,7 +789,7 @@ impl<'gc> DisplayObjectBase<'gc> {
 
     fn set_depth(&self, depth: Depth) {
         replay::changed();
-        replay::mark_dirty(self);
+        replay::mark_moved(self);
         self.depth.set(depth);
     }
 
@@ -748,7 +820,7 @@ impl<'gc> DisplayObjectBase<'gc> {
 
     pub fn set_matrix(&self, matrix: Matrix) {
         replay::changed();
-        replay::mark_dirty(self);
+        replay::mark_moved(self);
         self.matrix.set(matrix);
         self.set_scale_rotation_cached(false);
         self.pick_moved();
@@ -766,7 +838,7 @@ impl<'gc> DisplayObjectBase<'gc> {
 
     pub fn set_color_transform(&self, color_transform: ColorTransform) {
         replay::changed();
-        replay::mark_dirty(self);
+        replay::mark_moved(self);
         self.color_transform.set(color_transform);
     }
 
@@ -779,7 +851,7 @@ impl<'gc> DisplayObjectBase<'gc> {
         perspective_projection: Option<PerspectiveProjection>,
     ) -> bool {
         replay::changed();
-        replay::mark_dirty(self);
+        replay::mark_moved(self);
         let old = self.perspective_projection.replace(perspective_projection);
         perspective_projection != old
     }
@@ -790,7 +862,7 @@ impl<'gc> DisplayObjectBase<'gc> {
 
     fn set_x(&self, x: Twips) -> bool {
         replay::changed();
-        replay::mark_dirty(self);
+        replay::mark_moved(self);
         let mut matrix = self.matrix.get();
         let changed = matrix.tx != x;
         matrix.tx = x;
@@ -806,7 +878,7 @@ impl<'gc> DisplayObjectBase<'gc> {
 
     fn set_y(&self, y: Twips) -> bool {
         replay::changed();
-        replay::mark_dirty(self);
+        replay::mark_moved(self);
         let mut matrix = self.matrix.get();
         let changed = matrix.ty != y;
         matrix.ty = y;
@@ -822,7 +894,7 @@ impl<'gc> DisplayObjectBase<'gc> {
 
     fn set_z(&self, tz: f64) -> bool {
         replay::changed();
-        replay::mark_dirty(self);
+        replay::mark_moved(self);
         let changed = self.tz.get() != tz;
         self.set_transformed_by_script(true);
         self.tz.set(tz);
@@ -872,7 +944,7 @@ impl<'gc> DisplayObjectBase<'gc> {
 
     fn set_rotation(&self, degrees: Degrees) -> bool {
         replay::changed();
-        replay::mark_dirty(self);
+        replay::mark_moved(self);
         self.set_transformed_by_script(true);
         self.cache_scale_rotation();
         let changed = self.rotation.get() != degrees;
@@ -916,7 +988,7 @@ impl<'gc> DisplayObjectBase<'gc> {
 
     fn set_scale_x(&self, mut value: Percent) -> bool {
         replay::changed();
-        replay::mark_dirty(self);
+        replay::mark_moved(self);
         let changed = self.scale_x.get() != value;
         self.set_transformed_by_script(true);
         self.cache_scale_rotation();
@@ -954,7 +1026,7 @@ impl<'gc> DisplayObjectBase<'gc> {
 
     fn set_scale_y(&self, mut value: Percent) -> bool {
         replay::changed();
-        replay::mark_dirty(self);
+        replay::mark_moved(self);
         let changed = self.scale_y.get() != value;
         self.set_transformed_by_script(true);
         self.cache_scale_rotation();
@@ -1017,7 +1089,7 @@ impl<'gc> DisplayObjectBase<'gc> {
 
     fn set_alpha(&self, value: f64) -> bool {
         replay::changed();
-        replay::mark_dirty(self);
+        replay::mark_moved(self);
         self.set_transformed_by_script(true);
         let value = Fixed8::from_f64(value);
         let mut tf = self.color_transform.get();
@@ -1033,7 +1105,7 @@ impl<'gc> DisplayObjectBase<'gc> {
 
     fn set_clip_depth(&self, depth: Depth) {
         replay::changed();
-        replay::mark_dirty(self);
+        replay::mark_moved(self);
         self.clip_depth.set(depth);
     }
 
@@ -1049,7 +1121,7 @@ impl<'gc> DisplayObjectBase<'gc> {
         pick_notes::mark_from(this.parent.get());
         pick_notes::mark_from(parent);
         // (And for lean render: itself, the ancestors it had and those it gets.)
-        replay::mark_dirty(this);
+        replay::mark_moved(this);
         replay::mark_dirty_from(parent);
         unlock!(this, Self, parent).set(parent)
     }
@@ -1109,7 +1181,7 @@ impl<'gc> DisplayObjectBase<'gc> {
 
     fn set_visible(&self, value: bool) -> bool {
         replay::changed();
-        replay::mark_dirty(self);
+        replay::mark_moved(self);
         let changed = self.visible() != value;
         self.set_flag(DisplayObjectFlags::VISIBLE, value);
         changed
@@ -1121,7 +1193,7 @@ impl<'gc> DisplayObjectBase<'gc> {
 
     fn set_blend_mode(&self, value: ExtendedBlendMode) -> bool {
         replay::changed();
-        replay::mark_dirty(self);
+        replay::mark_moved(self);
         self.blend_mode.replace(value) != value
     }
 
@@ -1131,7 +1203,7 @@ impl<'gc> DisplayObjectBase<'gc> {
 
     fn set_blend_shader(&self, value: Option<PixelBenderShaderHandle>) {
         replay::changed();
-        replay::mark_dirty(self);
+        replay::mark_moved(self);
         self.cell.borrow_mut().blend_shader = value;
     }
 
@@ -1147,7 +1219,7 @@ impl<'gc> DisplayObjectBase<'gc> {
     /// is ignored.
     fn set_opaque_background(&self, value: Option<Color>) -> bool {
         replay::changed();
-        replay::mark_dirty(self);
+        replay::mark_moved(self);
         let value = value.map(|mut color| {
             color.a = 255;
             color
@@ -1245,6 +1317,7 @@ impl<'gc> DisplayObjectBase<'gc> {
     fn invalidate_cached_bitmap(&self) -> bool {
         replay::changed();
         replay::mark_invalidated(self);
+        self.drop_bounds();
         if self.contains_flag(DisplayObjectFlags::CACHE_INVALIDATED) {
             return false;
         }
@@ -1475,9 +1548,9 @@ pub fn render_base<'gc>(
         let bounds: Rectangle<Twips> = if bypass_auto {
             Default::default()
         } else {
-            this.render_bounds_with_transform(
+            kept_bounds::render_bounds(
+                this,
                 &base_transform.matrix,
-                false, // we want to do the filter growth for this object ourselves, to know the offsets
                 &context.stage.view_matrix(),
             )
         };
@@ -1773,43 +1846,32 @@ pub fn render_base<'gc>(
             } else if !already_cached {
                 let (complex_count, has_base) =
                     analyze_auto_blend_commands(&context.commands.commands[cmd_start..]);
-                let eligible = if complex_count >= AUTO_BLEND_LIMB_THRESHOLD && has_base {
-                    let bounds = this.render_bounds_with_transform(
-                        &cur_transform.matrix,
-                        false,
-                        &context.stage.view_matrix(),
-                    );
-                    let width = bounds.width().to_pixels().ceil();
-                    let height = bounds.height().to_pixels().ceil();
-                    (1.0..=AUTO_BLEND_MAX_DIM).contains(&width)
-                        && (1.0..=AUTO_BLEND_MAX_DIM).contains(&height)
-                } else {
-                    false
-                };
-                let base = this.base();
-                let mut cell = base.cell.borrow_mut();
-                if eligible {
+                if complex_count >= AUTO_BLEND_LIMB_THRESHOLD && has_base {
                     let m = cur_transform.matrix;
                     let lin = [m.a, m.b, m.c, m.d];
-                    if cell
-                        .auto_blend
-                        .record_eligible(swf_frame, lin, complex_count)
-                    {
-                        cell.cache = Some(BitmapCache {
+                    // record_eligible resets the streak on settlement, even if the size
+                    // then rules out caching. Release the borrow before walking children.
+                    let settled = this.base().cell.borrow_mut().auto_blend
+                        .record_eligible(swf_frame, lin, complex_count);
+                    let decision = auto_blend_decision(settled, || {
+                        let bounds = this.render_bounds_with_transform(
+                            &m,
+                            false,
+                            &context.stage.view_matrix(),
+                        );
+                        (bounds.width().to_pixels().ceil(), bounds.height().to_pixels().ceil())
+                    });
+                    if decision == AutoBlendDecision::Cache {
+                        this.base().cell.borrow_mut().cache = Some(BitmapCache {
                             auto_blend: true,
                             auto_last_frame: u64::MAX,
                             ..Default::default()
                         });
                         needs_replay_changed = true;
-                        needs_replay_dirty = true;
-                    } else {
-                        // Walk once more on the next SWF frame (even under lean render) so
-                        // settling advances — including when cooldown exited on this same SWF
-                        // frame and deferred the first settle step.
-                        needs_replay_dirty = true;
                     }
+                    needs_replay_dirty = decision != AutoBlendDecision::TooLargeOrEmpty;
                 } else {
-                    cell.auto_blend.reset_settle();
+                    this.base().cell.borrow_mut().auto_blend.reset_settle();
                 }
             }
             if needs_replay_changed {
@@ -2167,6 +2229,7 @@ pub trait TDisplayObject<'gc>:
         include_own_filters: bool,
         view_matrix: &Matrix,
     ) -> Rectangle<Twips> {
+        self.base().note_walked();
         let mut bounds = *matrix * self.self_bounds(BoundsMode::Engine);
 
         if let Some(ctr) = self.as_container() {
@@ -3863,6 +3926,10 @@ bitflags! {
         /// events before removing it. Removing it again with these methods in
         /// the meantime throws an error.
         const BEING_REMOVED_BY_AVM2   = 1 << 17;
+
+        /// AQW build: a bounds walk visited this object since something in it last
+        /// changed (see `kept_bounds`).
+        const BOUNDS_WALKED           = 1 << 18;
     }
 }
 
@@ -4297,17 +4364,35 @@ pub mod settle {
         });
     }
 
-    /// (Only counted where a lean walk or the check is on.)
+    #[inline]
+    fn count_walks() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| lean_verify() || std::env::var_os("RUFFLE_LEAN_STATS").is_some())
+    }
+
+    #[inline]
     pub fn visited(walk: usize) {
-        if keeps_marks() || tracks_idle() {
+        if count_walks() {
             stats(|s| s.visited[walk] += 1);
         }
     }
 
+    #[inline]
     pub fn skipped(walk: usize) {
-        if keeps_marks() || tracks_idle() {
+        if count_walks() {
             stats(|s| s.skipped[walk] += 1);
         }
+    }
+
+    #[test]
+    fn walk_counters_follow_stats_and_verify_switches() {
+        let expected = u64::from(lean_verify() || std::env::var_os("RUFFLE_LEAN_STATS").is_some());
+        let before = STATS.with(Cell::get);
+        visited(ENTER);
+        skipped(CONSTRUCT);
+        let after = STATS.with(Cell::get);
+        assert_eq!(after.visited[ENTER] - before.visited[ENTER], expected);
+        assert_eq!(after.skipped[CONSTRUCT] - before.skipped[CONSTRUCT], expected);
     }
 
     /// A walk did something for a clip: built its object, ran a frame script or a queued
@@ -4353,19 +4438,23 @@ pub mod settle {
             stats
         });
         if stats.frames >= 150 {
-            let per = |n: u64| n as f64 / stats.frames as f64;
+            let counts = if count_walks() {
+                let per = |n: u64| n as f64 / stats.frames as f64;
+                format!(
+                    "per frame, clips visited / branches skipped: enter_frame {:.0} / {:.0}, construct_frame {:.0} / {:.0}, frame scripts {:.0} / {:.0}",
+                    per(stats.visited[ENTER]), per(stats.skipped[ENTER]),
+                    per(stats.visited[CONSTRUCT]), per(stats.skipped[CONSTRUCT]),
+                    per(stats.visited[SCRIPTS]), per(stats.skipped[SCRIPTS]),
+                )
+            } else {
+                "visited / skipped counts off".to_owned()
+            };
             tracing::info!(
                 target: "ruffle_aqw_perf",
-                "lean walks (scripts {}, frames {}, check {}): per frame, clips visited / branches skipped: enter_frame {:.0} / {:.0}, construct_frame {:.0} / {:.0}, frame scripts {:.0} / {:.0}; check: {} found in all",
+                "lean walks (scripts {}, frames {}, check {}): {counts}; check: {} found in all",
                 if lean_scripts() { "on" } else { "off" },
                 if lean_frames() { "on" } else { "off" },
                 if lean_verify() { "on" } else { "off" },
-                per(stats.visited[ENTER]),
-                per(stats.skipped[ENTER]),
-                per(stats.visited[CONSTRUCT]),
-                per(stats.skipped[CONSTRUCT]),
-                per(stats.visited[SCRIPTS]),
-                per(stats.skipped[SCRIPTS]),
                 stats.violations,
             );
             STATS.with(|s| {
@@ -4782,6 +4871,20 @@ mod auto_blend_cache_tests {
             },
         ];
         assert_eq!(analyze_auto_blend_commands(&in_alpha_mask), (0, false));
+    }
+
+    #[test]
+    fn bounds_only_run_at_settlement_and_rejection_ends_the_walk() {
+        let mut state = AutoBlendState::default();
+        let id = [1.0, 0.0, 0.0, 1.0];
+        for frame in [1, 1, 2, 3] {
+            let settled = state.record_eligible(frame, id, AUTO_BLEND_LIMB_THRESHOLD);
+            assert_eq!(auto_blend_decision(settled, || panic!()), AutoBlendDecision::KeepWalking);
+        }
+        let settled = state.record_eligible(4, id, AUTO_BLEND_LIMB_THRESHOLD);
+        assert_eq!(auto_blend_decision(settled, || (1025.0, 1.0)), AutoBlendDecision::TooLargeOrEmpty);
+        assert_eq!(state.settle, 0);
+        assert_eq!(auto_blend_decision(true, || (1.0, 1024.0)), AutoBlendDecision::Cache);
     }
 
     #[test]

@@ -12,6 +12,7 @@ use std::collections::BTreeSet;
 
 mod goal;
 mod home;
+mod maker;
 mod run;
 
 pub(crate) const WINDOW_ID: &str = "grimlite_bot_manager";
@@ -68,6 +69,7 @@ pub(crate) enum Page {
     /// The library tools: every filter, collections, suggestions near you, updates.
     Library,
     Make,
+    Maker,
     /// The step editor.
     Steps,
 }
@@ -119,6 +121,7 @@ const COLUMN: f32 = 460.0;
 const RUNS_READ: usize = 300;
 
 pub(crate) struct Farm {
+    maker: maker::Maker,
     page: Page,
     back: Vec<Page>,
     reading: Reading,
@@ -134,7 +137,7 @@ pub(crate) struct Farm {
     show_log: bool,
     /// The last script started from this window, for Run again.
     pub(super) started: Option<(String, PathBuf, ScriptFormat)>,
-    /// The last chain saved from Make my own, so pressing Start twice makes one file.
+    /// The last chain saved from Templates, so pressing Start twice makes one file.
     made: Option<(String, PathBuf)>,
     pub(super) link: Option<Link>,
     /// Tests give a folder and ratings; without them a test reads nothing from this Mac.
@@ -146,6 +149,7 @@ impl Default for Farm {
     fn default() -> Self {
         Self {
             page: Page::Home,
+            maker: maker::Maker::default(),
             back: Vec::new(),
             reading: Reading::Wanted,
             evidence: Evidence::default(),
@@ -206,6 +210,8 @@ impl ScriptsWindow {
         let mut toggle = false;
         let (size, min, max_w) = if compact {
             ([275.0, 385.0], Some([240.0, 260.0]), Some(360.0))
+        } else if self.farm.page == Page::Maker && !crate::shell::dock::wants(ctx, WINDOW_ID) {
+            ([640.0, 560.0], Some([360.0, 380.0]), None)
         } else {
             ([380.0, 560.0], Some([360.0, 380.0]), None)
         };
@@ -241,7 +247,7 @@ impl ScriptsWindow {
     fn farm_body(&mut self, ui: &mut Ui, editor: &mut BotManagerWindow) {
         crate::theme::comfortable(ui);
         let page = self.farm.page;
-        let wide = matches!(page, Page::Library | Page::Steps);
+        let wide = matches!(page, Page::Library | Page::Steps | Page::Maker);
         let mut area = ui.available_rect_before_wrap();
         if !wide {
             let spare = (area.width() - COLUMN).max(0.0);
@@ -257,7 +263,7 @@ impl ScriptsWindow {
         if page != Page::Home {
             self.title_row(ui, page);
         }
-        self.run_bar(ui);
+        if page != Page::Maker || !self.farm.maker.follows_run() { self.run_bar(ui); }
         self.failure_box(ui);
         self.question(ui);
         self.status_line(ui);
@@ -268,6 +274,7 @@ impl ScriptsWindow {
             Page::List(scope) => self.list_page(ui, scope),
             Page::Details => self.preview_scroll(ui),
             Page::Library => self.library_page(ui),
+            Page::Maker => self.maker_page(ui),
             Page::Make => self.make_page(ui),
             Page::Steps => editor.page(ui),
         }
@@ -282,7 +289,8 @@ impl ScriptsWindow {
             Page::List(Scope::Mine) => ("My files", None),
             Page::Details => ("Details", None),
             Page::Library => ("Library tools", None),
-            Page::Make => ("Make my own", Some(self.templates.step_line())),
+            Page::Maker => ("Bot Maker", None),
+            Page::Make => ("Templates", Some(self.templates.step_line())),
             Page::Steps => ("Step editor", Some(self.bot.runner.loaded_name()).filter(|n| !n.is_empty())),
         };
         ui.horizontal(|ui| {
@@ -298,6 +306,7 @@ impl ScriptsWindow {
 
     fn step_back(&mut self) {
         let from = self.farm.page;
+        if from == Page::Maker && self.farm.maker.back() { return; }
         if from == Page::Make && self.templates.step_back() {
             return;
         }
@@ -465,7 +474,7 @@ fn thousands(n: i64) -> String {
     let digits = n.unsigned_abs().to_string();
     let mut out = String::new();
     for (i, c) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i) % 3 == 0 {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
             out.push(',');
         }
         out.push(c);

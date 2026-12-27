@@ -22,6 +22,7 @@
 //! control or invisible format characters, capped at [`MAX_NAME_CHARS`], and lists are capped.
 
 pub mod lexical;
+mod runs;
 
 use super::data::RefData;
 use crate::home_path::HomeDisplay;
@@ -249,6 +250,9 @@ pub struct ScriptFacts {
     pub merge_shops: Vec<i64>,
     #[serde(default)]
     pub includes: Vec<String>,
+    /// Quests run through the included story file, worked out again by every build.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub story_quests: Vec<i64>,
     #[serde(default)]
     pub quantities: Vec<QuantityFact>,
     /// Arguments in an item, quantity, map, monster, quest or shop place whose value is not
@@ -261,6 +265,7 @@ pub struct ScriptFacts {
     pub incomplete: u32,
 }
 
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde hands the field by reference
 fn is_zero(n: &u32) -> bool {
     *n == 0
 }
@@ -313,6 +318,8 @@ pub struct ItemIndex {
     by_sha: HashMap<String, usize>,
     by_file: HashMap<String, usize>,
     over_budget: bool,
+    /// Written by a build that records `story_quests`. Without it, empty lists mean nothing.
+    has_story_quests: bool,
 }
 
 /// A library entry's row in the item index.
@@ -427,6 +434,7 @@ impl ScriptFacts {
             shops: f.shops,
             merge_shops: f.merge_shops,
             includes: f.includes,
+            story_quests: Vec::new(),
             quantities: f
                 .quantities
                 .into_iter()
@@ -488,6 +496,7 @@ impl lexical::Tables for DataTables<'_> {
 #[derive(Serialize)]
 struct Written<'a> {
     version: u32,
+    has_story_quests: bool,
     generator: &'a str,
     generated: &'a str,
     scripts_root: &'a str,
@@ -505,6 +514,8 @@ impl ItemIndex {
         }
         #[derive(Deserialize)]
         struct Raw {
+            #[serde(default)]
+            has_story_quests: bool,
             #[serde(default)]
             generated: String,
             #[serde(default)]
@@ -533,6 +544,7 @@ impl ItemIndex {
             scripts_root: if root.is_empty() || root.contains(['/', '\\']) || root == ".." { default_scripts_root() } else { root },
             tables: raw.tables,
             counts: raw.counts,
+            has_story_quests: raw.has_story_quests,
             ..ItemIndex::default()
         };
         for s in raw.scripts {
@@ -631,6 +643,7 @@ impl ItemIndex {
         let have = TablesUsed { quests: data.is_some(), items: data.is_some(), shops: data.is_some() };
         let previous = previous.filter(|p| p.tables.covers(have));
         let mut reader = lexical::Reader::new(scripts_root, lookup);
+        let mut story_files = runs::StoryFiles::default();
         let mut files = reader.files();
         files.truncate(MAX_FILES);
         let mut index = ItemIndex {
@@ -657,7 +670,7 @@ impl ItemIndex {
             let kept = previous
                 .and_then(|p| p.by_file.get(rel.as_str()).map(|&i| &p.scripts[i]))
                 .filter(|row| row.sha256 == sha && row.incomplete == 0);
-            let row = match kept {
+            let mut row = match kept {
                 Some(row) => {
                     report.kept += 1;
                     row.clone()
@@ -667,7 +680,9 @@ impl ItemIndex {
                     ScriptFacts::from_lexical(rel.clone(), sha, reader.read(rel, &bytes))
                 }
             };
+            row.story_quests = story_files.quests(&reader, &bytes, &row.includes);
             let facts = row.items.len()
+                + row.story_quests.len()
                 + row.maps.len()
                 + row.monsters.len()
                 + row.quests.len()
@@ -693,6 +708,7 @@ impl ItemIndex {
         }
         index.counts = counts;
         index.tables = have;
+        index.has_story_quests = true;
         index.generator = match previous {
             Some(p) if report.kept > 0 && !p.generator.is_empty() && p.generator != LEXICAL_GENERATOR => {
                 plain_name(&format!("{LEXICAL_GENERATOR}, keeping unchanged rows from {}", p.generator), MAX_NAME_CHARS)
@@ -717,6 +733,7 @@ impl ItemIndex {
         }
         let w = Written {
             version: ITEM_INDEX_VERSION,
+            has_story_quests: self.has_story_quests,
             generator: &self.generator,
             generated: &self.generated,
             scripts_root: &self.scripts_root,
@@ -852,6 +869,17 @@ pub fn data_dir_for(library_root: &Path) -> PathBuf {
 pub fn refresh(library_root: &Path, data_dir: Option<&Path>) -> Result<Option<BuildReport>, String> {
     let previous = ItemIndex::load(library_root);
     refresh_from(library_root, data_dir, previous)
+}
+
+/// The item index with every script's story quests. One written before they were recorded is
+/// built again first. `Ok(None)` when the library has no C# scripts.
+pub fn with_story_quests(library_root: &Path, data_dir: &Path) -> Result<Option<ItemIndex>, String> {
+    let index = ItemIndex::load(library_root)?;
+    if index.as_ref().is_some_and(|index| index.has_story_quests) {
+        return Ok(index);
+    }
+    refresh_from(library_root, Some(data_dir), Ok(index))?;
+    ItemIndex::load(library_root)
 }
 
 fn refresh_from(

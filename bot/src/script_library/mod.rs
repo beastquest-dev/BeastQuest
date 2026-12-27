@@ -19,12 +19,14 @@ pub mod gate;
 pub mod item_index;
 pub mod chain;
 pub mod data;
+mod dead_ends;
 pub mod discovery;
 pub mod files;
 pub mod risk;
 pub mod search;
 pub mod skua;
 pub mod state;
+mod story_drops;
 pub mod templates;
 pub mod update;
 
@@ -1180,6 +1182,8 @@ mod tests {
                 "--test-threads=1",
             ])
             .env("HOME", &home)
+            // Linux keeps the app folder here when it is set, outside the empty home.
+            .env_remove("XDG_CACHE_HOME")
             .env("BQ_FIRST_RUN_EXPECT", expected.to_string())
             .current_dir(&home)
             .output()

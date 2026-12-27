@@ -23,8 +23,17 @@ impl HelperDirs {
             command,
             read_only: vec![self.src.clone(), cache.to_owned()],
             read_write: vec![self.data.clone(), self.home.clone(), self.work.clone(), self.tmp.clone()],
+            #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
             no_write: vec![self.data.join(HELPER_CACHE_DIR)],
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            no_write: vec![],
         };
+        // Only the per-approval cache can be absent. A cold run needs
+        // no rule for it, and must never get access to its parent.
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        if !cache.try_exists().map_err(|_| "The compile cache could not be checked.")? {
+            spec.read_only.pop();
+        }
         if writable {
             spec.read_write.push(self.options.clone());
         } else {
@@ -159,7 +168,7 @@ impl HelperDirs {
         &self, launcher: &HelperLauncher, command: &HelperCommand, script: &Path, cache: &Path, set: Option<&skua::OptionValues>,
     ) -> Result<Command, String> {
         let profile = self.profile(command, cache, set.is_some())?;
-        let mut cmd = launcher.sandboxed(command, &profile, self);
+        let mut cmd = launcher.sandboxed(command, &profile, self)?;
         cmd.arg("--options").arg(script)
             .arg("--scripts-root").arg(&self.src)
             .arg("--data-dir").arg(&self.data)

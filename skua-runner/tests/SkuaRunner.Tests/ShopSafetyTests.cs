@@ -90,6 +90,17 @@ public sealed class ShopSafetyTests
 
     // The supplied host catalogue predates ID purchases and the optional favorite flag.
     // Use its world and the runner's real wire protocol with these two extensions.
+    [Fact]
+    public void The_CoreBots_buy_call_goes_through_shop_buy()
+    {
+        using ShopSession shop = new();
+        dynamic order = new System.Dynamic.ExpandoObject();
+        order.iSel = new { ItemID = 7, ShopItemID = 102 };
+        order.iQty = 3;
+        shop.Bot.Flash.CallGameFunction("world.sendBuyItemRequestWithQuantity", (System.Dynamic.ExpandoObject)order);
+        Assert.Contains("shop.buy", Assert.Single(shop.Trades));
+    }
+
     private sealed class ShopSession : IDisposable
     {
         private readonly FakeWorld _world = new();

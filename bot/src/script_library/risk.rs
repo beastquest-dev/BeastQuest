@@ -10,7 +10,9 @@
 //! SHA-256 when it starts no other script, otherwise a hash over it and every script it starts, so
 //! a change to any of them, or to which one runs where, needs a new approval.
 
-use crate::gbot::{BotCommand, BotConfig, ImportedCommand, IndexOp};
+use crate::engine::chain_act::Repeat;
+use crate::gbot::{BotCommand, BotConfig, ImportedCommand, IndexOp, StatementKind};
+use crate::script_library::dead_ends::{dead_ends, installed_data};
 use crate::script_library::sha256_hex;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
@@ -299,6 +301,7 @@ pub fn skipped_on_purpose(type_name: &str) -> Option<&'static str> {
 /// Why the engine cannot run a step type, for the types where the reason is specific.
 pub fn cannot_run_because(type_name: &str) -> Option<&'static str> {
     match type_name {
+        "ChainStep" => Some("is a quest chain step, which runs only from a .bqchain file"),
         "CmdEquipSet" => Some(
             "needs an equipment set file from the original client's own folder, and no script comes with one",
         ),
@@ -339,16 +342,30 @@ fn flag_shop(
 
 /// Checks `.gbot` text. `LoadBot` steps are listed but not followed (no folder to look in).
 pub fn analyze_gbot_text(raw: &str) -> ScriptReport {
-    analyze(raw, None)
+    analyze(raw, None, None)
 }
 
 /// Checks `.gbot` text that came from `path`; `LoadBot` steps are looked up from that folder the
 /// same way the runner does and checked too.
 pub fn analyze_gbot_from(raw: &str, path: &Path) -> ScriptReport {
-    analyze(raw, Some(path))
+    analyze(raw, Some(path), None)
 }
 
-fn analyze(raw: &str, path: Option<&Path>) -> ScriptReport {
+/// Checks steps already in memory. Unlike the text form this keeps quest chain steps, which a
+/// `.gbot` file cannot hold, so their buys and bank moves are listed and flagged.
+pub fn analyze_config(
+    config: &BotConfig,
+    path: Option<&Path>,
+) -> Result<ScriptReport, serde_json::Error> {
+    let raw = config.to_hash_json()?;
+    Ok(analyze(
+        &raw,
+        path,
+        config.has_chain_steps().then_some(config),
+    ))
+}
+
+fn analyze(raw: &str, path: Option<&Path>, exact: Option<&BotConfig>) -> ScriptReport {
     // The bot format ignores what it does not know, so a chain would read as a bot with no steps.
     if super::chain::says_it_is_a_chain(raw) {
         return ScriptReport {
@@ -357,7 +374,12 @@ fn analyze(raw: &str, path: Option<&Path>) -> ScriptReport {
         };
     }
     let cfg = match BotConfig::from_gbot_json(raw.trim_start_matches('\u{feff}')) {
-        Ok(cfg) => cfg,
+        Ok(mut cfg) => {
+            if let Some(exact) = exact {
+                cfg.commands.clone_from(&exact.commands);
+            }
+            cfg
+        }
         Err(e) => {
             return ScriptReport {
                 parse_error: Some(format!("BeastQuest cannot read this script: {e}")),
@@ -484,9 +506,19 @@ fn flag_config(
             reason: format!("{prefix}Turns on {}.", tweaks.join(", ")),
         });
     }
+    // How often the farm loop reaches a buy, merge or bank step.
+    let repeats: HashMap<usize, String> = crate::engine::chain_act::listing(&cfg.commands)
+        .into_iter()
+        .map(|(step, m)| (step, m.repeat))
+        .filter(|(_, r)| *r != Repeat::Once)
+        .map(|(step, r)| (step, r.note()))
+        .collect();
     for (i, cmd) in cfg.commands.iter().enumerate() {
         let step = Some(i + 1);
-        if let Some(t) = trade_of(cmd) {
+        if let Some(mut t) = trade_of(cmd) {
+            if let Some(note) = repeats.get(&(i + 1)) {
+                t.what.push_str(note);
+            }
             trades.push(TradeStep {
                 step,
                 script: script.to_string(),
@@ -502,6 +534,29 @@ fn flag_config(
             });
         };
         match cmd {
+            BotCommand::ChainAct { action } if action.is_move() => match action.shop() {
+                Some(shop) => {
+                    flag_shop(&shop.to_string(), None, &mut push);
+                    push(
+                        RiskLevel::High,
+                        RiskKind::Buy,
+                        format!(
+                            "{}{}. Spends gold, ACs or items.",
+                            action.describe(),
+                            repeats.get(&(i + 1)).map_or("", String::as_str)
+                        ),
+                    );
+                }
+                None => push(
+                    RiskLevel::Medium,
+                    RiskKind::Bank,
+                    format!(
+                        "{}{}.",
+                        action.describe(),
+                        repeats.get(&(i + 1)).map_or("", String::as_str)
+                    ),
+                ),
+            },
             BotCommand::LoadShop { shop_id } => flag_shop(&shop_id.to_string(), None, &mut push),
             BotCommand::BankTransfer { item_name, to_bank } => push(
                 RiskLevel::Medium,
@@ -585,6 +640,17 @@ fn flag_config(
             reason,
         });
     }
+    // A script that starts others, or was started by one, shares its variables and quests with them.
+    let alone = depth == 0 && !cfg.commands.iter().any(|c| matches!(c, BotCommand::LoadBot { .. }));
+    let notes = left_open(cfg, alone).into_iter().chain(dead_ends(cfg, alone, installed_data()));
+    for (steps, what) in notes {
+        walk.report.flags.push(RiskFlag {
+            step: steps.first().copied(),
+            level: RiskLevel::Medium,
+            kind: RiskKind::UnknownStep,
+            reason: format!("{prefix}{what} ({}).", step_list(&steps)),
+        });
+    }
     // `LoadBot` children are checked after the flags of this script.
     for cmd in &cfg.commands {
         if let BotCommand::LoadBot {
@@ -596,6 +662,65 @@ fn flag_config(
             check_child(bot_file_name, bot_file_path, base_dir, depth, walk);
         }
     }
+}
+
+/// What the author left for the player to fill in, and limits the script tests but never sets.
+/// Such a script runs, but waits for a player who doesn't exist or takes the wrong branch.
+fn left_open(cfg: &BotConfig, alone: bool) -> Vec<(Vec<usize>, String)> {
+    let mut found: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    let set: BTreeSet<&str> = cfg
+        .commands
+        .iter()
+        .filter_map(|c| match c {
+            BotCommand::SetVar { name, .. } | BotCommand::Int { name, .. } => Some(name.as_str()),
+            _ => None,
+        })
+        .collect();
+    for (i, cmd) in cfg.commands.iter().enumerate() {
+        let texts: [&str; 2] = match cmd {
+            BotCommand::GotoPlayer { player_name } => [player_name, ""],
+            BotCommand::Equip { item_name } => [item_name, ""],
+            BotCommand::SetVar { value, .. } => [value, ""],
+            BotCommand::Packet { packet, .. } => {
+                let to = packet.split_once("%goto%").and_then(|(_, rest)| rest.split('%').next());
+                [to.unwrap_or(""), ""]
+            }
+            BotCommand::Statement { value1, value2, .. } => [value1, value2],
+            _ => continue,
+        };
+        for text in texts.into_iter().filter(|t| is_blank_to_fill(t)) {
+            let text = shorten(text.trim(), 60);
+            let steps = found.entry(format!("Edit the script first: it still says \"{text}\"")).or_default();
+            if steps.last() != Some(&(i + 1)) {
+                steps.push(i + 1);
+            }
+        }
+        if let BotCommand::Statement {
+            kind:
+                StatementKind::IntIs | StatementKind::IntIsNot | StatementKind::IntGreaterThan | StatementKind::IntLessThan,
+            value2,
+            ..
+        } = cmd
+        {
+            let name = value2.trim().strip_prefix('[').and_then(|v| v.strip_suffix(']'));
+            if let Some(name) = name.filter(|n| alone && !n.contains(['[', ']']) && !set.contains(n)) {
+                let what = format!("Compares with [{name}], which the script never sets and so counts as 0");
+                found.entry(what).or_default().push(i + 1);
+            }
+        }
+    }
+    found.into_iter().map(|(what, steps)| (steps, what)).collect()
+}
+
+/// Whether a name is the author's stand-in: `<INSERT PLAYER NAME HERE>`, `PLAYERNAME`,
+/// `YOUR CLASS????`. `{PLAYERNAME}` is not: the run puts your own name there.
+fn is_blank_to_fill(text: &str) -> bool {
+    let text = text.trim();
+    let upper = text.to_ascii_uppercase();
+    matches!(text, "PLAYERNAME" | "PLAYER NAME")
+        || (text.starts_with('<') && text.ends_with('>') && upper.contains("PLAYER"))
+        || upper.starts_with("YOUR CLASS")
+        || (upper.starts_with("CHANGE YOUR ") && upper.ends_with(" HERE"))
 }
 
 /// `step 3`, `steps 3, 7 and 9`, `steps 3, 7, 9 and 40 more`.
@@ -632,6 +757,10 @@ pub fn trade_of(cmd: &BotCommand) -> Option<TradeStep> {
         if n.is_empty() { "an item".to_string() } else { n.to_string() }
     };
     match cmd {
+        BotCommand::ChainAct { action } if action.is_move() => {
+            let kind = if action.shop().is_some() { RiskKind::Buy } else { RiskKind::Bank };
+            t(kind, action.shop(), action.describe())
+        }
         BotCommand::LoadShop { shop_id } => t(RiskKind::ShopLoad, Some(*shop_id), "opens a shop".into()),
         BotCommand::Buy {
             shop_id,
@@ -1121,6 +1250,30 @@ mod tests {
         let reason = r.blocked_reason().expect("child blocks parent");
         assert!(reason.starts_with("In \"child.gbot\": "), "{reason}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn names_what_the_author_left_open() {
+        let step = |t: &str, rest: &str| format!(r#"{{"$type":"Grimoire.Botting.Commands.{t}, Grimoire",{rest}}}"#);
+        let goto = |to: &str| step("Map.CmdPacket", &format!(r#""Packet":"%xt%zm%cmd%1%goto%{to}%""#));
+        let test = |limit: &str| {
+            step("Misc.Statements.CmdIntGreaterThan", &format!(r#""Value1":"n","Value2":"{limit}""#))
+        };
+        let set = step("Misc.Statements.CmdSetVar", r#""Value1":"max","Value2":"5""#);
+        let notes = |steps: &[String]| -> Vec<String> {
+            let r = analyze_gbot_text(&gbot(&steps.join(",")));
+            assert_eq!(r.parse_error, None);
+            r.flags.into_iter().filter(|f| f.kind == RiskKind::UnknownStep).map(|f| f.reason).collect()
+        };
+        assert_eq!(
+            notes(&[goto("<INSERT PLAYER NAME HERE>"), goto("Someone"), goto("{PLAYERNAME}")]),
+            ["Edit the script first: it still says \"<INSERT PLAYER NAME HERE>\" (step 1)."]
+        );
+        assert_eq!(
+            notes(&[test("[max]"), test("5")]),
+            ["Compares with [max], which the script never sets and so counts as 0 (step 1)."]
+        );
+        assert_eq!(notes(&[set, test("[max]")]), [""; 0]);
     }
 
     #[test]

@@ -56,7 +56,7 @@ internal sealed partial class SkuaBot : IScriptInterface
         SelfImpl = new SelfAurasPart(this);
         TargetImpl = new TargetAurasPart(this);
         UltraBossHelperImpl = new UltraBossHelperPart(this);
-        AccountsImpl = new AccountsPart(() => PlayerImpl.Username, Path.Combine(Skua.Core.Models.ClientFileSources.SkuaDIR, "account-tags.json"));
+        AccountsImpl = new AccountsPart(() => PlayerImpl.Username, Path.Combine(Skua.Core.Models.ClientFileSources.SkuaDIR, "account-tags.json"), Log);
         CounterAttacks = new CounterAttackTracker();
         Router = new PacketRouter(this);
 

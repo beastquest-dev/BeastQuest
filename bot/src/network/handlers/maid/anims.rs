@@ -70,13 +70,12 @@ pub fn handle(bot: &Arc<Bot>, cfg: &MaidConfig, message: &MessageInfo) {
     {
         for act in actions {
             let cmd = act.get("cmd").and_then(Value::as_str).unwrap_or_default();
-            if cmd == "aura--" {
-                if let Some(name) = act.pointer("/aura/nam").and_then(Value::as_str)
+            if cmd == "aura--"
+                && let Some(name) = act.pointer("/aura/nam").and_then(Value::as_str)
                     && name.eq_ignore_ascii_case("Counter Attack")
                 {
                     bot.maid.clear_counter_pause(bot);
                 }
-            }
         }
     }
 }

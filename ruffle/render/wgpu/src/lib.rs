@@ -44,6 +44,7 @@ pub mod device_loss;
 mod globals;
 mod pipelines;
 mod pixel_bender;
+mod profiling;
 pub mod target;
 
 pub mod backend;
@@ -828,6 +829,107 @@ pub mod perf_counters {
         }
     }
 
+    /// Whether Metal draws texture copies or blits them. The driver keeps about 160 MB for blit
+    /// passes, and more for each run of copies that is drawn (`metal_copy_bench`). In the game
+    /// drawing still saved 170 to 190 MB in a crowded town with 175 runs a frame; past that only
+    /// the benchmark has been measured, and there blits win at 250.
+    #[cfg(target_os = "macos")]
+    pub(crate) mod metal_copies {
+        use std::sync::Mutex;
+        use std::time::{Duration, Instant};
+
+        /// Runs a frame, on average over a window.
+        const BLIT_ABOVE: u64 = 240;
+        const DRAW_UP_TO: u64 = 200;
+        const WINDOW: Duration = Duration::from_secs(1);
+        /// Windows in a row that must be light before drawing again.
+        const LIGHT_WINDOWS: u32 = 3;
+
+        struct Load {
+            draw: bool,
+            start: Option<Instant>,
+            frames: u64,
+            /// The count of runs when the window began.
+            runs: u64,
+            light: u32,
+        }
+
+        impl Load {
+            const fn new() -> Self {
+                Self {
+                    draw: true,
+                    start: None,
+                    frames: 0,
+                    runs: 0,
+                    light: 0,
+                }
+            }
+
+            /// Ends a frame. `total` is the count of runs since startup.
+            fn update(&mut self, now: Instant, total: u64) -> bool {
+                self.frames += 1;
+                if now.duration_since(*self.start.get_or_insert(now)) >= WINDOW {
+                    let runs = total - self.runs;
+                    if runs <= DRAW_UP_TO * self.frames {
+                        self.light += 1;
+                    } else {
+                        self.light = 0;
+                    }
+                    if runs > BLIT_ABOVE * self.frames {
+                        self.draw = false;
+                    } else if self.light >= LIGHT_WINDOWS {
+                        self.draw = true;
+                    }
+                    (self.start, self.frames, self.runs) = (Some(now), 0, total);
+                }
+                self.draw
+            }
+        }
+
+        pub(crate) fn end_frame() {
+            // Shared across tabs, as the driver's memory is.
+            static LOAD: Mutex<Load> = Mutex::new(Load::new());
+            let mut load = LOAD.lock().expect("copy load lock");
+            let runs = wgpu::hal::metal::aqw_texture_copy_runs();
+            wgpu::hal::metal::aqw_set_draw_texture_copies(load.update(Instant::now(), runs));
+        }
+
+        #[test]
+        fn blits_only_while_frames_stay_heavy() {
+            let mut load = Load::new();
+            let (mut now, mut total) = (Instant::now(), 0);
+            load.update(now, total);
+            // A second of 20 frames.
+            let mut second = |runs: [u64; 2]| {
+                for i in 0..20 {
+                    now += Duration::from_millis(50);
+                    total += runs[i % 2];
+                    load.update(now, total);
+                }
+                load.draw
+            };
+            assert!(second([0, 0]));
+            assert!(second([240, 240]));
+            // Single heavy frames don't count, their average does.
+            assert!(second([450, 10]));
+            assert!(second([220, 220]));
+            assert!(!second([300, 300]));
+            // Between the two limits it stays as it is.
+            for _ in 0..5 {
+                assert!(!second([220, 220]));
+            }
+            // Light seconds must come in a row.
+            assert!(!second([200, 200]));
+            assert!(!second([200, 200]));
+            assert!(!second([230, 230]));
+            assert!(!second([230, 230]));
+            assert!(!second([200, 200]));
+            assert!(!second([200, 200]));
+            assert!(second([200, 200]));
+            assert!(second([220, 220]));
+        }
+    }
+
     static LIVE_MESHES: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
     static LIVE_MESH_BYTES: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
     static LIVE_BITMAPS: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
@@ -1210,20 +1312,12 @@ pub fn device_lost() -> Option<String> {
 /// AQW build: runs `f` once on every thread of the worker pool the renderer uses (rayon's
 /// global one) and waits for all of them. For the allocator: a thread's freed memory can
 /// only be given back by that thread.
-pub fn on_every_worker(f: impl Fn() + Sync) {
+pub fn on_every_worker(f: impl Fn() + Send + Sync + 'static) {
     rayon::broadcast(|_| f());
-    if let Some(crew) = segments::crew() {
-        crew.broadcast(|_| f());
-    }
 }
 
 /// AQW build: the same, without waiting: each worker runs `f` when it is next free.
 pub fn on_every_worker_later(f: impl Fn() + Send + Sync + 'static) {
-    let f = std::sync::Arc::new(f);
-    if let Some(crew) = segments::crew() {
-        let f = f.clone();
-        crew.spawn_broadcast(move |_| f());
-    }
     rayon::spawn_broadcast(move |_| f());
 }
 

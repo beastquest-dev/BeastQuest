@@ -115,6 +115,8 @@ BeastQuest also uses standard open-source Rust crates including `tokio` (MIT), `
 
 - **Host movie** (`bot/assets/grimlite.swf`, built from `host/as3/`): came through Grimlite Ri, which is under GPL-3.0. Grimlite Ri rebuilt it on `Froztt13/grimlite-li-swf`. We found no licence on that project (checked 20261222). The BeastQuest contributors have changed it since.
 - **Alert sound** (`bot/assets/beep.wav`): made by the BeastQuest contributors with `scripts/make-beep.ts`.
+- **AIO Beast facts** (`bot/data/aio/classes.json`, `reputations.json` and `reputation-farms.json`): from the [AQW Wiki](http://aqwwiki.wikidot.com/) and its contributors, **[CC BY-SA 3.0](https://creativecommons.org/licenses/by-sa/3.0/)**. Reorganised into short values; each record names its page and the date it was read. These files are shared under the same licence.
+- **Quest and item lists, and the offline lookup** (`bot/data/lists.gz`, `bot/data/wiki.gzpack`): facts adapted from the [AQW Wiki](http://aqwwiki.wikidot.com/) and its contributors, **[CC BY-SA 3.0](https://creativecommons.org/licenses/by-sa/3.0/)**, joined with the game's own numbers and spelling, as recorded by the Skua project and in scripts players share. Shared under the same licence. Details: `bot/data/aio/CREDITS.md`.
 - **Menu translations** (`app/assets/texts/`): from Ruffle's desktop app, **MIT or Apache-2.0**, with a few files changed for BeastQuest.
 - **App icon and window icon**: drawn by the BeastQuest contributors. Grimlite Ri's own menu pictures are used by the Android build only and are not in the macOS app or its public source.
 - **Scripts and bots**: none are included. Those you download keep their authors' terms.

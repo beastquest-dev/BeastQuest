@@ -3,6 +3,7 @@ using Skua.Core.Interfaces;
 using Skua.Core.Models.Auras;
 using Skua.Core.Models.Servers;
 using Skua.Core.Utils;
+using SkuaRunner.Cli;
 using SkuaRunner.Compile;
 using SkuaRunner.FakeHost;
 using SkuaRunner.Protocol;
@@ -13,12 +14,12 @@ namespace SkuaRunner.Tests;
 // Exercise the real protocol from compiled tests, without starting a script process.
 public sealed class RuntimeBehaviorTests
 {
-    private static void WithBot(FakeWorld world, Action<SkuaBot> test)
+    private static void WithBot(FakeWorld world, Action<SkuaBot> test, int restBelow = 0)
     {
         using FakeHost.FakeHost host = new(world);
         using var connection = HostConnection.Connect(new HostEndpoint.InheritedFd(host.InheritedFd()),
             "test/1", TimeSpan.FromSeconds(5));
-        RuntimeSettings settings = new() { ScriptPath = "Test.cs", ScriptsRoot = ".", DataDir = ".", EchoLogs = false };
+        RuntimeSettings settings = new() { ScriptPath = "Test.cs", ScriptsRoot = ".", DataDir = ".", EchoLogs = false, RestBelow = restBelow };
         var runtime = new ScriptRuntime(settings, connection);
         var bot = new SkuaBot(runtime, "");
         connection.EventReceived += bot.Router.OnHostEvent;
@@ -222,6 +223,104 @@ public sealed class RuntimeBehaviorTests
         FakeWorld world = new() { DamagePerTick = 1000 };
         world.AddMap(new FakeMap("mine", ["Enter", "r1"], monsters));
         return world;
+    }
+
+    private static FakeWorld Frogs() => Mine(new FakeMonster(1, "Frogzard", "r1"));
+
+    [Theory]
+    [InlineData("hunt")]
+    [InlineData("hunt id")]
+    [InlineData("kill")]
+    [InlineData("kill id")]
+    public void A_low_character_rests_until_full_before_the_next_fight(string how)
+    {
+        FakeWorld world = Frogs();
+        int hpAtRest = 0, killsAtRest = -1, kills = 0;
+        WithBot(world, bot =>
+        {
+            bot.Events.MonsterKilled += _ => kills++;
+            bot.Map.Join("mine", "r1", "Left");
+            world.SetHp(1000);
+            world.OnRest = () => { hpAtRest = bot.Player.Health; killsAtRest = kills; world.SetHp(2500); };
+            Assert.True(SpinWait.SpinUntil(() => bot.Player.Health == 1000, 3000));
+            if (how == "hunt") bot.Hunt.Monster("Frogzard");
+            else if (how == "hunt id") bot.Hunt.Monster(1);
+            else if (how == "kill") bot.Kill.Monster("Frogzard");
+            else bot.Kill.Monster(1);
+            Assert.True(SpinWait.SpinUntil(() => kills == 1, 3000));
+        }, restBelow: 50);
+        Assert.Equal(1, world.Rests);
+        Assert.Equal((1000, 0), (hpAtRest, killsAtRest));
+    }
+
+    [Theory]
+    [InlineData(1000, 0, false)] // a script the player runs
+    [InlineData(1250, 50, false)] // half is not below half
+    [InlineData(1000, 50, true)] // something attacks
+    public void No_rest_when_it_was_not_asked_for_or_not_the_moment(int hp, int restBelow, bool fighting)
+    {
+        FakeWorld world = Frogs();
+        WithBot(world, bot =>
+        {
+            bot.Map.Join("mine", "r1", "Left");
+            world.SetHp(hp);
+            world.SetCombat(fighting);
+            Assert.True(SpinWait.SpinUntil(() => bot.Player.Health == hp && bot.Player.InCombat == fighting, 3000));
+            bot.Kill.Monster("Frogzard");
+        }, restBelow);
+        Assert.Equal(0, world.Rests);
+    }
+
+    [Fact]
+    public void An_attack_ends_the_rest_and_a_rest_that_gave_nothing_is_not_tried_again_at_once()
+    {
+        FakeWorld world = Frogs();
+        WithBot(world, bot =>
+        {
+            bot.Map.Join("mine", "r1", "Left");
+            world.SetHp(1000);
+            world.OnRest = () => world.SetCombat(true);
+            Assert.True(SpinWait.SpinUntil(() => bot.Player.Health == 1000, 3000));
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            bot.Kill.Monster("Frogzard");
+            Assert.True(clock.Elapsed < TimeSpan.FromSeconds(8), clock.Elapsed.ToString());
+            world.SetCombat(false);
+            Assert.True(SpinWait.SpinUntil(() => !bot.Player.InCombat, 3000));
+            bot.Kill.Monster("Frogzard");
+        }, restBelow: 50);
+        Assert.Equal(1, world.Rests);
+    }
+
+    [Fact]
+    public void A_stop_ends_a_rest_at_once()
+    {
+        FakeWorld world = Frogs();
+        WithBot(world, bot =>
+        {
+            bot.Map.Join("mine", "r1", "Left");
+            world.SetHp(1000);
+            Assert.True(SpinWait.SpinUntil(() => bot.Player.Health == 1000, 3000));
+            Thread script = new(() => { _ = Record.Exception(() => bot.Hunt.Monster("Frogzard")); }) { Name = ScriptRuntime.ScriptThreadName };
+            script.Start();
+            Assert.True(SpinWait.SpinUntil(() => world.Rests == 1, 3000));
+            Assert.False(script.Join(300)); // still resting
+            bot.Stop(false);
+            Assert.True(script.Join(TimeSpan.FromSeconds(1)));
+        }, restBelow: 50);
+    }
+
+    [Theory]
+    [InlineData("50", 50)]
+    [InlineData("1", 1)]
+    [InlineData("99", 99)]
+    [InlineData("0", 0)]
+    [InlineData("100", 0)]
+    [InlineData("-5", 0)]
+    [InlineData("half", 0)]
+    public void Rest_below_takes_1_to_99_and_ignores_the_rest(string value, int expected)
+    {
+        Assert.Equal(expected, CommandLine.Parse(["Test.cs", "--scripts-root", ".", "--fd", "3", "--rest-below", value]).RestBelow);
+        Assert.Equal(0, CommandLine.Parse(["Test.cs", "--scripts-root", ".", "--fd", "3"]).RestBelow);
     }
 
     private static List<string> ScriptLog(SkuaBot bot) => bot.Runtime.History("script");

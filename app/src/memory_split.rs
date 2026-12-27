@@ -11,10 +11,6 @@
 //! 1.9 GB of video memory, and the offline rooms do not show it: these numbers say which of
 //! the three it is.
 //!
-//! With a `heap-collect` file next to the exe (or `RUFFLE_HEAP_COLLECT`), the allocator is
-//! also asked to give back what it can after every memory line, and what that returned is
-//! logged: a test of whether the allocator's share can be returned, not a fix (it takes a
-//! few milliseconds of the main thread once a minute).
 
 /// One named count of mimalloc's own statistics (`"name": { "total": .., "peak": ..,
 /// "current": .. }`, one per line in its JSON): the current and the peak value.
@@ -63,11 +59,6 @@ pub fn allocator_json_line() -> String {
         .unwrap_or_else(|| "none".to_string())
 }
 
-/// Bytes the allocator has committed now, if it says.
-fn allocator_committed() -> Option<u64> {
-    count(&allocator_json()?, "committed").map(|(current, _)| current)
-}
-
 /// Committed bytes of the process's Windows heaps, and how many heaps there are: the player's
 /// own allocations are not in them (they are mimalloc's), so this is the graphics driver's
 /// and the system libraries' share.
@@ -82,9 +73,7 @@ fn windows_heaps() -> Option<(u64, usize)> {
         crate::mugetsu::exe_flag("memory-split")
             || crate::mugetsu::exe_flag("verbose-log")
             || crate::mugetsu::exe_flag("heap-census")
-            || crate::mugetsu::exe_flag("heap-collect")
             || std::env::var_os("RUFFLE_MEMORY_SPLIT").is_some()
-            || std::env::var_os("RUFFLE_HEAP_COLLECT").is_some()
     });
     if !enabled {
         return None;
@@ -142,51 +131,6 @@ pub fn report() -> String {
         return "allocator: no statistics".to_string();
     }
     parts.join("; ")
-}
-
-/// With the `heap-collect` switch: asks the allocator to give back what it can (the calling
-/// thread's heap and the shared arenas), and logs what the process and the allocator held
-/// before and after.
-pub fn collect_if_flagged(process_commit: impl Fn() -> u64) {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let on = *ON.get_or_init(|| {
-        crate::mugetsu::exe_flag("heap-collect")
-            || std::env::var_os("RUFFLE_HEAP_COLLECT").is_some()
-    });
-    if !on {
-        return;
-    }
-    const MB: u64 = 1 << 20;
-    let before = (process_commit(), allocator_committed().unwrap_or(0));
-    let started = std::time::Instant::now();
-    // With the value `all`, every worker thread collects its own heap first (a thread's
-    // freed pages can only be given back by that thread).
-    static ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let all = *ALL.get_or_init(|| {
-        std::env::var("RUFFLE_HEAP_COLLECT").is_ok_and(|value| value.eq_ignore_ascii_case("all"))
-    });
-    if all {
-        // SAFETY: as below, on each worker thread.
-        ruffle_render_wgpu::on_every_worker(|| unsafe { libmimalloc_sys::mi_collect(true) });
-    }
-    // SAFETY: a plain call into the allocator, from a thread that allocates with it.
-    unsafe { libmimalloc_sys::mi_collect(true) };
-    let took = started.elapsed();
-    let after = (process_commit(), allocator_committed().unwrap_or(0));
-    tracing::info!(
-        target: "ruffle_aqw_perf",
-        "heap collect (test switch): process commit {} -> {} MB, allocator committed {} -> {} MB, in {:.1} ms ({})",
-        before.0 / MB,
-        after.0 / MB,
-        before.1 / MB,
-        after.1 / MB,
-        took.as_secs_f64() * 1000.0,
-        if all {
-            "every worker thread's heap, the main thread's and the shared arenas"
-        } else {
-            "the main thread's heap and the shared arenas"
-        },
-    );
 }
 
 #[cfg(test)]

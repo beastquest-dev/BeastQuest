@@ -399,7 +399,7 @@ impl PluginManager {
         }
 
         let mut list: Vec<PluginListEntry> = by_id.into_values().collect();
-        list.sort_by(|a, b| a.id.to_lowercase().cmp(&b.id.to_lowercase()));
+        list.sort_by_key(|a| a.id.to_lowercase());
         list
     }
 
@@ -1381,7 +1381,7 @@ mod tests {
         assert!(refused.contains("not approved") && refused.contains("gated.lua"), "{refused}");
         assert_eq!(bot.plugins.loaded_meta("gated").unwrap().name, "one", "the approved copy keeps running");
         bot.plugins.unload_plugin("gated");
-        assert!(bot.plugins.load_plugin(bot.clone(), path.clone()).is_err(), "a changed file asks again");
+        assert!(bot.plugins.load_plugin(bot.clone(), path).is_err(), "a changed file asks again");
         assert!(bot.plugins.loaded_meta("gated").is_none());
 
         for (name, shipped) in DEFAULT_PLUGINS {

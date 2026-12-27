@@ -22,6 +22,14 @@
     {"name": "lucky", "label": "Lucky", "pattern": 9, "shop": 147, "shop_from_switch": 763, "awe_shop": 639}
   ],
 
+  "_homes_source": "Where a normal enhancement shop is opened from. Proven means the shop was seen to open and sell there in the live game: 141 (a purchase, 20261223), and 142, 144 and 145 (opened at level 20 with gold listings for every slot, nothing bought, 20261224).",
+  "homes": [
+    {"shop": 141, "map": "trainers", "proven": true},
+    {"shop": 142, "map": "trainers", "proven": true},
+    {"shop": 144, "map": "trainers", "proven": true},
+    {"shop": 145, "map": "trainers", "proven": true}
+  ],
+
   "_specials_source": "Weapon specials are read from ProcID: 2 to 6 are Awe, 7 to 15 Forge (Skua's item model documentation, ItemBase ProcID; auqw Scripts CoreAdvanced.cs, WeaponSpecial). Cape and helm specials are EnhPatternID values (CoreAdvanced.cs CapeSpecial and HelmSpecial; Depths 23 only in Skua's ItemBase documentation). Unlock quests from CoreAdvanced.cs (its unlock checks).",
   "_awe_reading_unconfirmed": "An Awe weapon is read as the normal type's EnhPatternID plus the Awe ProcID, as CoreAdvanced.cs checks it. Unconfirmed against the live game (RF design O-2 step 3 reads it).",
   "specials": [

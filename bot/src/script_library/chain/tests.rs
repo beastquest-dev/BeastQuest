@@ -95,8 +95,8 @@ fn parse_checks_format_and_version() {
     assert_eq!(c.steps[0].cell, "Enter");
     assert_eq!(c.steps[0].pad, "Spawn");
     assert_eq!(c.steps[0].count, 1);
-    let e = QuestChain::parse(r#"{"format":"beastquest-chain","version":2,"name":"x"}"#).unwrap_err();
-    assert!(e.contains("version 2"), "{e}");
+    let e = QuestChain::parse(r#"{"format":"beastquest-chain","version":4,"name":"x"}"#).unwrap_err();
+    assert!(e.contains("version 4") && e.contains("reads versions 1 to 3"), "{e}");
     let e = QuestChain::parse(r#"{"format":"other","version":1,"name":"x"}"#).unwrap_err();
     assert!(e.contains("not a quest chain"), "{e}");
     let e = QuestChain::parse(
@@ -135,6 +135,127 @@ fn compile_refuses_bad_lines_in_plain_words() {
     // A hunt-only line in the middle of its quest would block the lines after it.
     c.steps = vec![step(7, "map", "a", "", 1), step(7, "map", "b", "Gem", 1)];
     assert!(c.compile().unwrap_err().contains("must be the last line of that quest"));
+}
+
+fn click(quest: i32, map: &str, id: i32, item: &str, count: u32) -> ChainStep {
+    ChainStep {
+        click: id,
+        temp: true,
+        ..step(quest, map, "", item, count)
+    }
+}
+
+fn click_chain(steps: Vec<ChainStep>) -> QuestChain {
+    let mut c = QuestChain::new("Clicks");
+    c.version = CHAIN_CLICKS_VERSION;
+    c.steps = steps;
+    c
+}
+
+#[test]
+fn click_lines_need_version_three_and_survive_a_round_trip() {
+    let mut c = click_chain(vec![click(9, "crypt", 77, "Old Key", 2)]);
+    let mut again = QuestChain::parse(&c.to_json()).unwrap();
+    again.source_sha256 = None;
+    assert_eq!(again, c);
+    for old in [CHAIN_VERSION, CHAIN_STEPS_VERSION] {
+        c.version = old;
+        let e = c.compile().unwrap_err();
+        assert!(e.contains("\"version\": 3"), "{e}");
+    }
+    // A chain without a click never mentions the field.
+    assert!(!click_chain(vec![step(1, "a", "m", "i", 1)]).to_json().contains("click"));
+}
+
+#[test]
+fn bad_click_lines_are_refused_in_plain_words() {
+    let good = click(9, "crypt", 77, "Old Key", 2);
+    let refused = |s: ChainStep, words: &str| {
+        let e = click_chain(vec![s]).compile().unwrap_err();
+        assert!(e.starts_with("Story line 1:") && e.contains(words), "{e}");
+    };
+    refused(ChainStep { click: -1, ..good.clone() }, "positive number");
+    refused(ChainStep { item: " ".into(), ..good.clone() }, "name the item that click 77 gives");
+    refused(ChainStep { item: "Key, Rope".into(), ..good.clone() }, "one item per line");
+    refused(ChainStep { count: 0, ..good.clone() }, "between 1 and 100");
+    refused(ChainStep { count: 101, ..good.clone() }, "between 1 and 100");
+    refused(ChainStep { map: String::new(), ..good.clone() }, "the map is missing");
+    refused(ChainStep { monsters: vec!["Bat".into()], ..good.clone() }, "on its own line");
+    refused(ChainStep { quest: 0, reward: 5, ..good.clone() }, "a reward needs a quest");
+    refused(ChainStep { rank: 4, ..good }, "a rank goes on a hunt line");
+    let action = Some(ChainAction::Wear { item: "Old Class".into() });
+    refused(
+        ChainStep { click: 77, action, ..ChainStep::new(0, "crypt") },
+        "only the action and the map",
+    );
+}
+
+#[test]
+fn a_click_line_looks_before_it_clicks_and_has_a_last_try() {
+    let compiled = click_chain(vec![click(9, "crypt", 77, "Old Key", 2)]).compile().unwrap();
+    let cmds = &compiled.config.commands;
+    assert_eq!(compiled.plan.entries.len(), cmds.len());
+    let at = |want: &dyn Fn(&BotCommand) -> bool| cmds.iter().position(want).unwrap();
+    let look = at(&|c| {
+        matches!(c, BotCommand::Statement { kind: StatementKind::InTemp, value1, value2 }
+            if value1 == "Old Key" && value2 == "2")
+    });
+    let clicked = at(&|c| {
+        matches!(c, BotCommand::ChainAct { action: ChainAction::Click { id: 77, item, temp: true } }
+            if item == "Old Key")
+    });
+    let joined = at(&|c| matches!(c, BotCommand::Join { .. }));
+    let stood = at(&|c| {
+        matches!(c, BotCommand::ChainAct { action: ChainAction::Stand { cell, pad } }
+            if cell == "Enter" && pad == "Spawn")
+    });
+    let limit = at(&|c| {
+        matches!(c, BotCommand::Statement { kind: StatementKind::IntLessThan, value1, value2 }
+            if value1 == CLICK_VAR && value2 == "6")
+    });
+    let turn_in = at(&|c| matches!(c, BotCommand::CompleteQuest { quest_id: 9, .. }));
+    let arrived = at(&|c| {
+        matches!(c, BotCommand::ChainAct { action: ChainAction::Need { item, count: 2, temp: true, map } }
+            if item == "Old Key" && map == "crypt")
+    });
+    assert!(joined < stood && stood < look && look < clicked && clicked < limit && limit < arrived && arrived < turn_in);
+    // From the pad to the last check: what the size limit counts for one line.
+    assert_eq!(arrived + 1 - stood, super::CLICK_COMMANDS);
+    let clicks = cmds.iter().filter(|c| {
+        matches!(c, BotCommand::ChainAct { action: ChainAction::Click { .. } } | BotCommand::MapItem { .. })
+    });
+    assert_eq!(clicks.count(), 1);
+    // A quest item is not a drop; a bag item is looked for in the bag and picked up.
+    assert!(compiled.config.drops.is_empty());
+    let bag = ChainStep { temp: false, ..click(0, "crypt", 78, "Lantern", 1) };
+    let compiled = click_chain(vec![bag]).compile().unwrap();
+    assert_eq!(compiled.config.drops, vec!["Lantern".to_string()]);
+    assert!(compiled.config.commands.iter().any(|c| matches!(
+        c,
+        BotCommand::Statement { kind: StatementKind::InInventory, .. }
+    )));
+}
+
+#[test]
+fn click_lines_count_toward_the_command_limit() {
+    let lines = vec![click(0, "crypt", 77, "Old Key", 1); MAX_LINES];
+    let mut c = click_chain(lines.clone());
+    c.farm = Some(FarmSection { steps: lines, passes: 1 });
+    match c.compile() {
+        Ok(compiled) => assert!(compiled.config.commands.len() <= MAX_COMMANDS),
+        Err(e) => assert!(e.contains("exceed") || e.contains("too much memory"), "{e}"),
+    }
+}
+
+#[test]
+fn the_preview_lists_the_map_click() {
+    let c = click_chain(vec![click(9, "crypt", 77, "Old Key", 2)]);
+    let report = analyze_chain_text(&c.to_json());
+    assert!(report.blocked_reason().is_none(), "{:?}", report.blocked_reason());
+    let listed = c.compile().unwrap().config.commands.iter().map(ToString::to_string).collect::<Vec<_>>();
+    for line in ["Stand in Enter, Spawn", "Click map item 77 for Old Key"] {
+        assert!(listed.iter().any(|l| l == line), "{line}: {listed:?}");
+    }
 }
 
 #[test]
@@ -217,8 +338,18 @@ struct World {
     /// One-time quests: the game marks these completed once after a turn-in.
     once: HashSet<i32>,
     in_progress: HashSet<i32>,
+    /// What the game says of a quest it would not take back: "unlocked" or "daily_done".
+    values: HashMap<i32, serde_json::Value>,
     /// Quest -> items it needs.
     needs: HashMap<i32, Vec<(String, i32)>>,
+    /// Map item ID -> what a click gives, and how many clicks do nothing first.
+    clicks: HashMap<i32, (String, u32)>,
+    /// How long the game takes to answer a click.
+    slow: Duration,
+    /// Cell -> the pads it has. A cell that is not here tells nothing about its pads.
+    pads: HashMap<String, Vec<String>>,
+    /// Each move inside a map: cell and pad.
+    moves: Vec<(String, String)>,
     /// Monster -> item it drops (one per kill).
     drops: HashMap<String, String>,
     inventory: HashMap<String, i32>,
@@ -226,12 +357,12 @@ struct World {
 }
 
 struct GameHost {
-    w: Mutex<World>,
+    w: Arc<Mutex<World>>,
 }
 
 impl GameHost {
     fn new(w: World) -> Arc<Self> {
-        Arc::new(Self { w: Mutex::new(w) })
+        Arc::new(Self { w: Arc::new(Mutex::new(w)) })
     }
 
     fn events(&self) -> Vec<String> {
@@ -255,6 +386,22 @@ fn b(v: bool) -> Result<String, BotError> {
     Ok(if v { "true" } else { "false" }.into())
 }
 
+impl World {
+    /// Tells the bot what is in the bag, as the server's item messages do in the game.
+    fn tell_bag(&self) {
+        let Some(bot) = self.bot.as_ref().and_then(Weak::upgrade) else { return };
+        *bot.state.inventory.write() = (1..)
+            .zip(self.inventory.iter().filter(|(_, qty)| **qty > 0))
+            .map(|(id, (name, qty))| crate::game::state::SimpleItem {
+                id,
+                name: name.clone(),
+                qty: *qty,
+                ..Default::default()
+            })
+            .collect();
+    }
+}
+
 impl FlashHost for GameHost {
     fn call(&self, name: &str, args: &[FlashArg]) -> Result<String, BotError> {
         let mut w = self.w.lock();
@@ -267,18 +414,34 @@ impl FlashHost for GameHost {
                     let mut p = bot.state.player.write();
                     p.map = base;
                     p.cell = s(args, 1);
+                    p.pad = s(args, 2);
                 }
                 b(true)
             }
             "moveToCell" => {
+                w.moves.push((s(args, 0), s(args, 1)));
                 if let Some(bot) = w.bot.as_ref().and_then(Weak::upgrade) {
-                    bot.state.player.write().cell = s(args, 0);
+                    let mut p = bot.state.player.write();
+                    p.cell = s(args, 0);
+                    p.pad = s(args, 1);
                 }
                 b(true)
+            }
+            "isNull" => {
+                let cell = w.bot.as_ref().and_then(Weak::upgrade).map(|b| b.state.player.read().cell.clone());
+                let asked = s(args, 0);
+                match (cell.and_then(|c| w.pads.get(&c)), asked.strip_prefix("world.map.")) {
+                    (Some(pads), Some(pad)) => b(!pads.iter().any(|p| p == pad)),
+                    _ => Ok(String::new()),
+                }
             }
             "isQuestLoaded" | "isMapLoading" | "hasTarget" => b(name == "isQuestLoaded"),
             "isQuestCompletedOnce" => b(w.completed_once.contains(&n(args, 0))),
             "isQuestInProgress" => b(w.in_progress.contains(&n(args, 0))),
+            "getQuestValues" => {
+                let q = n(args, 0);
+                Ok(serde_json::json!({ q.to_string(): w.values.get(&q).cloned().unwrap_or_default() }).to_string())
+            }
             "acceptQuest" => {
                 let q = n(args, 0);
                 w.events.push(format!("accept:{q}"));
@@ -304,6 +467,34 @@ impl FlashHost for GameHost {
                 }
                 for (item, c) in w.needs.get(&q).cloned().unwrap_or_default() {
                     *w.inventory.entry(item).or_insert(0) -= c;
+                }
+                b(true)
+            }
+            "getMapItem" => {
+                let id = n(args, 0);
+                w.events.push(format!("click:{id}"));
+                let given = match w.clicks.get_mut(&id) {
+                    Some((item, 0)) => Some(item.clone()),
+                    Some((_, wait)) => {
+                        *wait -= 1;
+                        None
+                    }
+                    None => None,
+                };
+                if let Some(item) = given {
+                    let (world, slow) = (self.w.clone(), w.slow);
+                    let give = move |w: &mut World| {
+                        *w.inventory.entry(item).or_insert(0) += 1;
+                        w.tell_bag();
+                    };
+                    if slow.is_zero() {
+                        give(&mut w);
+                    } else {
+                        std::thread::spawn(move || {
+                            std::thread::sleep(slow);
+                            give(&mut world.lock());
+                        });
+                    }
                 }
                 b(true)
             }
@@ -344,6 +535,7 @@ fn game(w: World) -> (Arc<Bot>, Arc<GameHost>) {
         pad: "Spawn".into(),
         ..Default::default()
     });
+    host.w.lock().tell_bag();
     bot.set_host(host.clone());
     (bot, host)
 }
@@ -421,6 +613,79 @@ fn chain_skips_completed_quests_without_travelling_and_runs_the_rest_in_order() 
     let p = bot.progress.snapshot();
     assert_eq!(p.phase, Phase::Finished, "{p:?}");
     assert_eq!(p.failure, None);
+}
+
+#[test]
+fn a_click_line_clicks_until_the_items_are_there_then_turns_in() {
+    let mut w = World::default();
+    w.needs.insert(9, vec![("Old Key".into(), 2)]);
+    w.clicks.insert(77, ("Old Key".into(), 1));
+    let (bot, host) = game(w);
+    run(&bot, &click_chain(vec![click(9, "crypt", 77, "Old Key", 2)]), Duration::from_secs(40));
+    let ev = host.events();
+    assert_eq!(ev.iter().filter(|e| *e == "click:77").count(), 3, "{ev:?}");
+    let pos = |name: &str| ev.iter().position(|e| e == name).unwrap_or_else(|| panic!("{name} missing: {ev:?}"));
+    assert!(pos("join:crypt") < pos("accept:9") && pos("accept:9") < pos("click:77"));
+    assert!(ev.iter().rposition(|e| e == "click:77").unwrap() < pos("complete:9"));
+    let p = bot.progress.snapshot();
+    assert_eq!(p.phase, Phase::Finished, "{p:?}");
+}
+
+#[test]
+fn a_slow_answer_costs_one_click_only() {
+    let mut w = World::default();
+    w.needs.insert(9, vec![("Old Key".into(), 2)]);
+    w.clicks.insert(77, ("Old Key".into(), 0));
+    // Later than the pause after a map click.
+    w.slow = Duration::from_millis(2_500);
+    let (bot, host) = game(w);
+    run(&bot, &click_chain(vec![click(9, "crypt", 77, "Old Key", 2)]), Duration::from_secs(40));
+    let ev = host.events();
+    assert_eq!(ev.iter().filter(|e| *e == "click:77").count(), 2, "{ev:?}");
+    let p = bot.progress.snapshot();
+    assert_eq!(p.phase, Phase::Finished, "{p:?}");
+}
+
+#[test]
+fn a_click_line_stands_on_a_pad_the_room_has() {
+    let mut w = World::default();
+    w.needs.insert(9, vec![("Old Key".into(), 1)]);
+    w.clicks.insert(77, ("Old Key".into(), 0));
+    w.pads.insert("Enter".into(), vec!["Left".into()]);
+    let (bot, host) = game(w);
+    run(&bot, &click_chain(vec![click(9, "crypt", 77, "Old Key", 1)]), Duration::from_secs(40));
+    let moves = host.w.lock().moves.clone();
+    assert_eq!(moves, vec![("Enter".to_string(), "Left".to_string())]);
+    assert_eq!(host.events().iter().filter(|e| *e == "click:77").count(), 1);
+    assert_eq!(bot.progress.snapshot().phase, Phase::Finished);
+}
+
+#[test]
+fn a_click_that_never_gives_the_item_stops_the_run_and_says_why() {
+    let mut w = World::default();
+    w.needs.insert(9, vec![("Old Key".into(), 2)]);
+    let (bot, host) = game(w);
+    run(&bot, &click_chain(vec![click(9, "crypt", 77, "Old Key", 2)]), Duration::from_secs(60));
+    let ev = host.events();
+    // The wanted count and four spare tries, then nothing more.
+    assert_eq!(ev.iter().filter(|e| *e == "click:77").count(), 6, "{ev:?}");
+    assert!(!ev.iter().any(|e| e == "complete:9"), "{ev:?}");
+    let p = bot.progress.snapshot();
+    assert_eq!(p.phase, Phase::Failed, "{p:?}");
+    let why = p.failure.unwrap_or_default();
+    assert!(why.contains("Old Key") && why.contains("crypt"), "{why}");
+}
+
+#[test]
+fn a_click_line_that_is_already_done_clicks_nothing() {
+    let mut w = World::default();
+    w.needs.insert(9, vec![("Old Key".into(), 1)]);
+    w.inventory.insert("Old Key".into(), 1);
+    let (bot, host) = game(w);
+    run(&bot, &click_chain(vec![click(9, "crypt", 77, "Old Key", 1)]), Duration::from_secs(20));
+    let ev = host.events();
+    assert!(!ev.iter().any(|e| e.starts_with("click:")), "{ev:?}");
+    assert!(ev.iter().any(|e| e == "complete:9"), "{ev:?}");
 }
 
 #[test]
@@ -525,6 +790,27 @@ fn a_turn_in_that_does_not_take_fails_with_a_plain_reason() {
     assert!(!host.events().iter().any(|e| e == "join:swamp"), "the chain stopped there");
 }
 
+/// Live, 20261227: the game let the character take Mine Crafting, whose earlier quests were not
+/// done. The bot farmed 30 ore and then said an item was missing.
+#[test]
+fn a_quest_the_game_would_not_take_back_ends_the_run_before_the_hunt() {
+    for (values, said) in [
+        (serde_json::json!({"loaded": true, "unlocked": false, "daily_done": false}), "is still locked for this character"),
+        (serde_json::json!({"loaded": true, "unlocked": true, "daily_done": true}), "was done already"),
+    ] {
+        let mut w = world_with_quests();
+        w.values.insert(1, values);
+        let (bot, host) = game(w);
+        bot.progress.set_timeouts(PhaseTimeouts::all(Duration::from_millis(2000)));
+        let mut chain = QuestChain::new("Locked");
+        chain.steps = vec![step(1, "wolfden", "Wolf", "Fang", 1)];
+        run(&bot, &chain, Duration::from_secs(15));
+        let why = bot.progress.snapshot().failure.expect("a failure reason");
+        assert!(why.contains(said), "{why}");
+        assert!(!host.events().iter().any(|e| e.starts_with("kill:")), "{:?}", host.events());
+    }
+}
+
 /// The worked examples in `docs/QUEST-CHAINS.md` parse, compile and carry no shop steps.
 #[test]
 fn doc_examples_parse_and_compile() {
@@ -540,7 +826,7 @@ fn doc_examples_parse_and_compile() {
         assert!(report.flags.is_empty(), "{:?}", report.flags);
         found += 1;
     }
-    assert_eq!(found, 2, "the doc has two worked examples");
+    assert_eq!(found, 3, "the doc has three worked examples");
 }
 
 /// A chain file swapped on disk after it was read: the bytes that were read, hashed and approved

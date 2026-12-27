@@ -61,7 +61,7 @@ impl AppControl {
             view.risky_for_agents = false;
             view.cli_path = cli_path;
         });
-        let mut control = Self {
+        let control = Self {
             host,
             server,
             launcher,
@@ -99,7 +99,7 @@ impl AppControl {
         }
     }
 
-    fn set_enabled(&mut self, on: bool) {
+    fn set_enabled(&self, on: bool) {
         let saved = ControlSettings { enabled: on }.save(&self.settings_path);
         if on {
             self.open();
@@ -115,7 +115,7 @@ impl AppControl {
         }
     }
 
-    fn open(&mut self) {
+    fn open(&self) {
         if self.server.is_open() {
             return;
         }
@@ -170,8 +170,20 @@ impl Drop for AppControl {
     }
 }
 
-/// `beastquest-cli` next to the running app, when it is there.
+/// `beastquest-cli` next to the running app, when it is there. From an AppImage it is a link in
+/// the data folder, which still works in the AI's saved setup after the app is closed.
 fn cli_path() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    if let Some(file) = grimlite_bot::home_path::appimage() {
+        let folder = grimlite_bot::privacy::data_dir().join("bin");
+        return match grimlite_bot::home_path::appimage_cli_link(&file, &folder) {
+            Ok(link) => Some(link.display().to_string()),
+            Err(e) => {
+                tracing::warn!("no link to the command line tool: {e}");
+                None
+            }
+        };
+    }
     let exe = std::env::current_exe().ok()?;
     let cli = exe.parent()?.join("beastquest-cli");
     cli.is_file().then(|| cli.display().to_string())

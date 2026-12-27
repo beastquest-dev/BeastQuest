@@ -26,11 +26,22 @@ pub fn requests_invite() -> Option<&'static str> {
 
 /// Only an official invite address is ever opened.
 pub(super) fn is_invite(address: &str) -> bool {
-    ["https://discord.gg/", "https://discord.com/invite/"].iter().any(|start| {
-        address.strip_prefix(start).is_some_and(|code| {
-            (2..=64).contains(&code.len()) && code.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-        })
-    })
+    // Compared part by part: a comparison with a whole address leaves a cut-off piece of it in the
+    // Linux program ("https://discord."), which the release check rightly refuses.
+    let mut parts = address.split('/');
+    let mut next = || parts.next().unwrap_or_default();
+    let secure = next() == "https:" && next().is_empty();
+    let known = match next() {
+        "discord.gg" => true,
+        "discord.com" => next() == "invite",
+        _ => false,
+    };
+    let code = next();
+    secure
+        && known
+        && parts.next().is_none()
+        && (2..=64).contains(&code.len())
+        && code.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
 /// What someone typed in the "Request a script" window.

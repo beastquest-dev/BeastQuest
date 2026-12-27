@@ -18,6 +18,7 @@
 //! holds a window, so it is not refused for these. A test here fails for any source with a text
 //! field that can be shown unmasked, or that shows the pairing code, and never marks.
 
+use crate::system::this_computer;
 use egui::{Context, Id};
 
 /// A thing on screen that refuses a picture of the whole window.
@@ -63,7 +64,7 @@ impl ScreenSecret {
                 "the Proxy window is open and shows your proxy's address; close it and try again"
             }
             ScreenSecret::BlockedNotice => {
-                "the game is blocked and the notice on screen shows your proxy and this Mac's addresses"
+                this_computer!("the game is blocked and the notice on screen shows your proxy and ", "'s addresses")
             }
             ScreenSecret::MessageRows => {
                 "the Packet Log or Logs window shows full messages; close it and try again"

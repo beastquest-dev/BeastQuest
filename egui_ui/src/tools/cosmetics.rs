@@ -47,7 +47,7 @@ impl CosmeticsWindow {
         }
     }
 
-    fn trigger_sync(&mut self) {
+    fn trigger_sync(&self) {
         let bot = Arc::clone(&self.bot);
         let slot = Arc::clone(&self.pending_sync);
         let _ = std::thread::Builder::new()
@@ -88,7 +88,7 @@ impl CosmeticsWindow {
         let just_opened = !self.was_open;
         self.was_open = true;
         if snap.logged_in && (just_opened || snap.username != self.last_synced_user) {
-            self.last_synced_user = snap.username.clone();
+            self.last_synced_user = snap.username;
             self.mute_touched = false;
             self.gender_touched = false;
             self.trigger_sync();

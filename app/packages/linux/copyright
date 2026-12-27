@@ -1,0 +1,13 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: BeastQuest
+Source: https://github.com/beastquest-dev/BeastQuest
+
+Files: *
+Copyright: 2026 BeastQuest contributors
+           2026 Grimlite Ri contributors
+License: GPL-3.0+
+ BeastQuest is free software. You may use, study, share and change it under the
+ GNU General Public License, version 3 or (at your option) any later version.
+ .
+ The full licence is in licenses/LICENSE beside this file. The licences of every
+ package compiled into the programs are in the same folder.

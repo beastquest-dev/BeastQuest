@@ -347,4 +347,109 @@ impl BufferArena {
         }
         (count, reserved, used)
     }
+
+    #[cfg(target_os = "macos")]
+    pub fn geometry_stats(&self) -> (usize, u64, u64, String) {
+        let inner = self.inner.lock().expect("arena lock");
+        geometry_stats(
+            inner
+                .chunks
+                .iter()
+                .enumerate()
+                .filter_map(|(index, chunk)| {
+                    let chunk = chunk.as_ref()?;
+                    Some((index, chunk.used, chunk.buffer.size()))
+                }),
+        )
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn geometry_stats(chunks: impl Iterator<Item = (usize, u64, u64)>) -> (usize, u64, u64, String) {
+    use std::fmt::Write;
+    let mut detail = String::from("geometry bytes used/reserved");
+    let (mut count, mut reserved, mut used) = (0, 0, 0);
+    for (index, bytes, size) in chunks {
+        count += 1;
+        reserved += size;
+        used += bytes;
+        write!(detail, " {index}={bytes}/{size}").unwrap();
+    }
+    (count, reserved, used, detail)
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn geometry_log_keeps_slot_numbers_and_actual_buffer_sizes() {
+    let stats = geometry_stats([(0, 0, 2097152), (2, 1200000, 1200000)].into_iter());
+    assert_eq!((stats.0, stats.1, stats.2), (2, 3297152, 1200000));
+    assert_eq!(
+        stats.3,
+        "geometry bytes used/reserved 0=0/2097152 2=1200000/1200000"
+    );
+}
+
+/// AQW build: what shared chunks stay reserved after map changes. Prints MB per chunk size:
+/// `cargo test -p ruffle_render_wgpu --lib arena_after_map_changes -- --ignored --nocapture`.
+#[cfg(test)]
+#[test]
+#[ignore = "a measurement, needs a GPU"]
+fn arena_after_map_changes() {
+    let instance = wgpu::Instance::default();
+    let adapter = futures::executor::block_on(instance.request_adapter(&Default::default()))
+        .expect("a GPU adapter");
+    let (device, queue) = futures::executor::block_on(adapter.request_device(&Default::default()))
+        .expect("a GPU device");
+    for chunk_mb in [8u64, 4, 2, 1] {
+        let arena = BufferArena::new("test", wgpu::BufferUsages::VERTEX, 4, chunk_mb << 20);
+        let mut belt = wgpu::util::StagingBelt::new(device.clone(), 1 << 16);
+        // A fixed pseudo-random sequence (xorshift), the same for every chunk size.
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut random = move |below: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % below
+        };
+        let mut map: Vec<ArenaSlice> = Vec::new();
+        let mut kept: Vec<ArenaSlice> = Vec::new();
+        let mut peak = 0;
+        for _ in 0..8 {
+            let mut encoder = device.create_command_encoder(&Default::default());
+            let mut bytes = 0;
+            while bytes < 30 << 20 {
+                // Mostly small shapes, some of hundreds of KiB.
+                let shift = random(10);
+                let size = (512 << shift) + random(512 << shift);
+                let data = vec![0; size as usize];
+                let slice = arena
+                    .alloc(&device, &mut belt, &mut encoder, &data)
+                    .ok()
+                    .flatten()
+                    .expect("room");
+                bytes += size;
+                // One in 160 stays for good (avatars, interface): about the 4% of the reserved
+                // bytes the live game had in use.
+                if random(160) == 0 {
+                    kept.push(slice);
+                } else {
+                    map.push(slice);
+                }
+            }
+            belt.finish();
+            queue.submit([encoder.finish()]);
+            belt.recall();
+            peak = peak.max(arena.stats().1);
+            map.clear();
+            arena.release_all_pending();
+        }
+        let (chunks, reserved, used) = arena.stats();
+        let mb = |bytes: u64| bytes as f64 / (1 << 20) as f64;
+        println!(
+            "{chunk_mb} MiB chunks: peak {:.0} MB; after leaving {chunks} chunks, {:.0} MB reserved, {:.1} MB used",
+            mb(peak),
+            mb(reserved),
+            mb(used)
+        );
+    }
 }

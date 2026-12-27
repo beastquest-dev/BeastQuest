@@ -767,6 +767,7 @@ mod tests {
         }
     }
 
+    /// Mac only: Linux reads `/proc` as text and has no libproc structures to line up with.
     #[cfg(target_os = "macos")]
     #[test]
     fn the_libproc_layout_matches_the_sdk() {

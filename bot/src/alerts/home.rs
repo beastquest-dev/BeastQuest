@@ -1,5 +1,5 @@
 //! What the app holds for alerts: the sender, the owner's saved choices and the kept address.
-//! The Keychain may ask the owner something and wait, so it is only used on a thread of its own.
+//! The Keychain or keyring may ask the owner something and wait, so it is only used on a thread of its own.
 
 use std::path::PathBuf;
 use std::sync::{Arc, Weak};
@@ -8,7 +8,7 @@ use std::time::Duration;
 use parking_lot::Mutex;
 
 use super::saved;
-use super::vault::{Vault, system_vault};
+use super::vault::{STORE, Vault, system_vault};
 use super::{AlertSettings, Alerts, Identity, NOT_A_WEBHOOK, TabId, View, Webhook};
 use crate::Bot;
 
@@ -127,10 +127,15 @@ impl Home {
                     home.alerts.set_webhook(Some(hook));
                     Kept::Saved
                 }
-                Ok(Some(Err(_))) => Kept::Failed("what the Keychain holds is not a webhook address".into()),
+                Ok(Some(Err(_))) => Kept::Failed(format!("what the {STORE} holds is not a webhook address")),
                 Err(why) => Kept::Failed(why),
             };
         });
+    }
+
+    /// What the owner calls the place the address is kept in.
+    pub fn store(&self) -> &'static str {
+        STORE
     }
 
     /// Uses the address the owner typed, and keeps it.

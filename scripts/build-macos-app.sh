@@ -138,6 +138,14 @@ cp "$CLI_PATH" "$MACOS_DIR/$CLI_NAME.new"
 chmod +x "$MACOS_DIR/$CLI_NAME.new"
 mv -f "$MACOS_DIR/$CLI_NAME.new" "$MACOS_DIR/$CLI_NAME"
 cp "$ROOT_DIR/app/packages/macOS/Contents/Info.plist" "$CONTENTS_DIR/Info.plist"
+# Finder, the zip and the dmg name the version in Info.plist, the app itself the one in Cargo.toml.
+CARGO_VERSION="$(sed -n 's/^version = "\(.*\)"$/\1/p' "$ROOT_DIR/Cargo.toml" | head -1)"
+for key in CFBundleShortVersionString CFBundleVersion; do
+    if [[ "$(/usr/libexec/PlistBuddy -c "Print :$key" "$CONTENTS_DIR/Info.plist")" != "$CARGO_VERSION" ]]; then
+        echo "Error: $key in app/packages/macOS/Contents/Info.plist is not $CARGO_VERSION, the version in Cargo.toml" >&2
+        exit 1
+    fi
+done
 printf 'APPL????' > "$CONTENTS_DIR/PkgInfo"
 
 # Copy pre-generated .icns icon (fast, no regeneration needed on every debug build)

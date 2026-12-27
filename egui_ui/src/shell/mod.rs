@@ -174,6 +174,13 @@ pub(crate) const TOOLS: &[ToolSpec] = &[
         section: Section::Play,
     },
     ToolSpec {
+        window_id: "beastquest_aio",
+        label: "AIO Beast",
+        hint: "Set your goals and see what is left and what to do first",
+        icon: Icon::Paw,
+        section: Section::Play,
+    },
+    ToolSpec {
         window_id: "beastquest_sense",
         label: "Beast Sense",
         hint: "How the run is going, what just happened, and what your quests still need",
@@ -511,6 +518,7 @@ impl GrimliteUi {
             "grimlite_logs" => self.tools.logs.open,
             "grimlite_cosmetics" => self.tools.cosmetics.open,
             "beastquest_gear_picker" => self.tools.gear_picker.open,
+            "beastquest_aio" => self.tools.aio.open,
             "beastquest_sense" => self.tools.sense.open,
             "beastquest_tips" => self.tools.tips.open,
             "drop_filter_window" => self.tools.scripts.drop_filter.open,
@@ -544,6 +552,7 @@ impl GrimliteUi {
             "grimlite_logs" => &mut self.tools.logs.open,
             "grimlite_cosmetics" => &mut self.tools.cosmetics.open,
             "beastquest_gear_picker" => &mut self.tools.gear_picker.open,
+            "beastquest_aio" => &mut self.tools.aio.open,
             "beastquest_sense" => &mut self.tools.sense.open,
             "beastquest_tips" if spec_for_window(id).is_some() => &mut self.tools.tips.open,
             "drop_filter_window" => &mut self.tools.scripts.drop_filter.open,
@@ -768,11 +777,11 @@ impl GrimliteUi {
                     edge_fade(ui.painter(), view, fade, true);
                 }
                 let mut scroll_to = None;
-                if more_below && scroll_chip(&mut ui, view, false, collapsed).clicked() {
+                if more_below && scroll_chip(&ui, view, false, collapsed).clicked() {
                     let page = offset + view.height() - ROW_H;
                     scroll_to = Some(page.min(content_h - view.height()));
                 }
-                if more_above && scroll_chip(&mut ui, view, true, collapsed).clicked() {
+                if more_above && scroll_chip(&ui, view, true, collapsed).clicked() {
                     scroll_to = Some(0.0);
                 }
                 if let Some(y) = scroll_to {
@@ -881,7 +890,7 @@ impl GrimliteUi {
                         onboarding::entry_points(ui);
                         if ui
                             .button("Report a problem")
-                            .on_hover_text("Make a short report to post on GitHub. Asks before it collects anything")
+                            .on_hover_text("Make a short report to post on our Discord or GitHub. Asks before it collects anything")
                             .clicked()
                         {
                             crate::tools::report::request(ctx);
@@ -1021,7 +1030,7 @@ fn top_bar_divider(ui: &mut Ui) {
 
 /// The chip at the bottom (or top) edge of a sidebar list that scrolls: says there is more and
 /// scrolls a page when clicked.
-fn scroll_chip(ui: &mut Ui, view: Rect, top: bool, collapsed: bool) -> Response {
+fn scroll_chip(ui: &Ui, view: Rect, top: bool, collapsed: bool) -> Response {
     let (text, icon) = if top {
         ("Back to top", Icon::ChevronUp)
     } else {

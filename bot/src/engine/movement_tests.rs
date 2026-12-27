@@ -67,6 +67,8 @@ struct FakeGame {
     stuck: Vec<&'static str>,
     sent: Mutex<Vec<Sent>>,
     on_send: Mutex<Option<Hook>>,
+    /// The room the hunted monster is in.
+    hunt: Mutex<&'static str>,
 }
 
 impl FakeGame {
@@ -124,6 +126,7 @@ impl FlashHost for FakeGame {
                 let has = self.pads.get(&cell).is_some_and(|ps| ps.contains(pad));
                 Ok((!has).to_string())
             }
+            "findHuntCell" => Ok((*self.hunt.lock()).to_string()),
             _ => Ok(String::new()),
         }
     }
@@ -148,6 +151,7 @@ fn setup_with(clock: Arc<dyn MoveClock>, stuck: &[&'static str], at: (&str, &str
         stuck: stuck.to_vec(),
         sent: Mutex::new(Vec::new()),
         on_send: Mutex::new(None),
+        hunt: Mutex::new(""),
     });
     bot.set_host(game.clone());
     bot.state.update_player(PlayerSnapshot {
@@ -667,6 +671,39 @@ fn the_gbot_move_to_cell_step_uses_the_one_jump() {
     running.store(false, Ordering::Release);
     run_step(&bot, &running, &step("r1", "Left"));
     assert_eq!(game.moves().len(), 3);
+}
+
+/// Live, 20261223: a hunt went to a room without a Spawn pad, the game put the player at the
+/// middle of the stage off the walkable area, and a Warrior stood there without ever hitting.
+#[test]
+fn a_hunt_lands_on_a_pad_the_room_has() {
+    let (bot, game) = setup();
+    let running = AtomicBool::new(true);
+    let hunt = |room: &'static str| {
+        *game.hunt.lock() = room;
+        run_step(&bot, &running, &BotCommand::Kill { monster: "Shard".into(), hunt: true });
+    };
+    hunt("r2");
+    assert_eq!(game.moves(), vec![pair("r2", "Spawn"), pair("r2", "Left")]);
+    // The room has a Spawn pad: one jump. Already in the room: none.
+    hunt("r3");
+    hunt("r3");
+    assert_eq!(game.moves()[2..], [pair("r3", "Spawn")]);
+}
+
+/// The same for a click line, which stands somewhere before it clicks.
+#[test]
+fn a_stand_step_moves_off_a_pad_the_room_lacks_and_then_stays() {
+    let (bot, game) = setup();
+    let running = AtomicBool::new(true);
+    let stand = || {
+        let action = crate::engine::chain_act::ChainAction::Stand { cell: "r2".into(), pad: "Spawn".into() };
+        run_step(&bot, &running, &BotCommand::ChainAct { action });
+    };
+    stand();
+    assert_eq!(game.moves(), vec![pair("r2", "Spawn"), pair("r2", "Left")]);
+    stand();
+    assert_eq!(game.moves().len(), 2);
 }
 
 /// Calls `map.jump` on `bot` the way an agent does, through the control executor.

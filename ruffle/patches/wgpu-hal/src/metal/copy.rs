@@ -1,11 +1,6 @@
-//! AQW build: copy textures to textures in a render pass, as `upload` does for uploads. Off
-//! unless `RUFFLE_METAL_DRAW_TEXTURE_COPIES=1`, because it loses to blit passes in a fight.
-//!
-//! Drawing them lets go of the driver's blit scratch memory (160 MB, see `transfer`), but the
-//! driver also keeps about 1.85 MB for every render pass of a frame. Past some 86 copies a
-//! frame that costs more than it saves, and a fight makes about 230. On an M3 Max, 270 copies
-//! took 10% longer to encode and 9 to 18% longer on the GPU, and the process grew by about
-//! 370 MB (`render/wgpu/tests/metal_copy_bench.rs`).
+//! AQW build: draw texture copies, so the driver needn't keep memory for blit passes. A run
+//! of copies between two passes costs more memory drawn than blitted, so Ruffle turns drawing
+//! off while frames have very many runs. RUFFLE_METAL_DRAW_TEXTURE_COPIES overrides the choice.
 //!
 //! A destination made for drawn uploads (see `upload`) is already a render target with a
 //! linear view, so a copy is one triangle that reads the source texel under each pixel. Even
@@ -13,7 +8,11 @@
 //! before the Apple7 family, other formats), and when shaders can't read the source.
 
 use alloc::string::String;
-use core::{ptr::NonNull, sync::atomic::Ordering};
+use core::{
+    ptr::NonNull,
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+};
+use std::sync::OnceLock;
 
 use objc2::{
     rc::{autoreleasepool, Retained},
@@ -26,6 +25,112 @@ use objc2_metal::{
     MTLRenderPipelineDescriptor, MTLRenderPipelineState, MTLScissorRect, MTLStoreAction,
     MTLTexture, MTLTextureType, MTLTextureUsage,
 };
+
+static DRAW: AtomicBool = AtomicBool::new(true);
+static RUNS: AtomicU64 = AtomicU64::new(0);
+
+fn forced() -> Option<bool> {
+    static FORCE: OnceLock<Option<bool>> = OnceLock::new();
+    *FORCE.get_or_init(|| {
+        std::env::var("RUFFLE_METAL_DRAW_TEXTURE_COPIES")
+            .ok()
+            .map(|v| !v.is_empty() && v != "0")
+    })
+}
+
+/// Ruffle's choice for all adapters and recording threads.
+pub fn aqw_set_draw_texture_copies(draw: bool) {
+    DRAW.store(draw, Ordering::Relaxed);
+}
+
+/// Runs of texture copies with no pass in between, drawn or blitted, since startup.
+pub fn aqw_texture_copy_runs() -> u64 {
+    RUNS.load(Ordering::Relaxed)
+}
+
+pub(super) fn count_run() {
+    RUNS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Whether to try drawing eligible copies.
+pub fn aqw_draw_texture_copies() -> bool {
+    forced().unwrap_or_else(|| DRAW.load(Ordering::Relaxed))
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Fallback {
+    NoTarget,
+    SameTexture,
+    Format,
+    NoShaderRead,
+    NoLinearView,
+    Pipeline,
+    SourceType,
+    TimerQuery,
+    Region,
+    Encoder,
+}
+
+const REASONS: [&str; 10] = [
+    "no upload target",
+    "same texture",
+    "different formats",
+    "no ShaderRead",
+    "no linear source view",
+    "pipeline",
+    "source type",
+    "timer query",
+    "region",
+    "encoder",
+];
+static FALLBACKS: [AtomicU64; REASONS.len()] = [const { AtomicU64::new(0) }; REASONS.len()];
+
+impl Fallback {
+    pub(super) fn count(self) {
+        FALLBACKS[self as usize].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+impl super::Adapter {
+    /// Counts regions, including those that joined an already open blit pass.
+    pub fn aqw_texture_copy_report(&self) -> String {
+        let mode = if !aqw_draw_texture_copies() {
+            "blit"
+        } else if !self.aqw_apple7_or_later() {
+            "blit (pre-Apple7)"
+        } else if matches!(self.shared.upload_pipelines.get(), Some(None)) {
+            "blit (uploads disabled or unavailable)"
+        } else if matches!(self.shared.copy_pipelines.get(), Some(None)) {
+            "blit (copy pipeline unavailable)"
+        } else {
+            "draw"
+        };
+        let policy = match forced() {
+            Some(true) => "forced draw",
+            Some(false) => "forced blit",
+            None => "auto",
+        };
+        format!(
+            "texture copy mode {mode} ({policy}), {} copy runs, {}",
+            aqw_texture_copy_runs(),
+            fallback_report()
+        )
+    }
+}
+
+fn fallback_report() -> String {
+    use core::fmt::Write;
+    let mut reasons = String::new();
+    let mut total = 0;
+    for (name, counter) in REASONS.iter().zip(&FALLBACKS) {
+        let count = counter.load(Ordering::Relaxed);
+        if count != 0 {
+            total += count;
+            write!(reasons, ", {name} {count}").unwrap();
+        }
+    }
+    format!("{total} blit fallbacks{reasons}")
+}
 
 const SOURCE: &str = r"
 #include <metal_stdlib>
@@ -73,9 +178,7 @@ pub(super) struct Pipelines {
 impl Pipelines {
     /// The pipelines, or `None` when texture copies stay on blit passes.
     pub(super) fn build(device: &ProtocolObject<dyn MTLDevice>) -> Option<Self> {
-        if !std::env::var("RUFFLE_METAL_DRAW_TEXTURE_COPIES")
-            .is_ok_and(|v| !v.is_empty() && v != "0")
-        {
+        if forced() == Some(false) {
             return None;
         }
         Self::compile(device)
@@ -178,27 +281,29 @@ pub(super) struct Copier<'a> {
 }
 
 impl<'a> Copier<'a> {
-    /// `None` when copies between these textures go to blit passes.
     pub(super) fn new(
         shared: &'a super::AdapterShared,
         src: &'a super::Texture,
         dst: &'a super::Texture,
-    ) -> Option<Self> {
-        let target = dst.upload.as_ref()?;
+    ) -> Result<Self, Fallback> {
+        let target = dst.upload.as_ref().ok_or(Fallback::NoTarget)?;
         // A pass can't read the texture it draws on.
-        if Retained::as_ptr(&src.raw) == Retained::as_ptr(&dst.raw)
-            || src.format.remove_srgb_suffix() != dst.format.remove_srgb_suffix()
-            || !src.raw.usage().contains(MTLTextureUsage::ShaderRead)
-        {
-            return None;
+        if Retained::as_ptr(&src.raw) == Retained::as_ptr(&dst.raw) {
+            return Err(Fallback::SameTexture);
+        }
+        if src.format.remove_srgb_suffix() != dst.format.remove_srgb_suffix() {
+            return Err(Fallback::Format);
+        }
+        if !src.raw.usage().contains(MTLTextureUsage::ShaderRead) {
+            return Err(Fallback::NoShaderRead);
         }
         // Reading through an sRGB view would decode the bytes.
         let source: &ProtocolObject<dyn MTLTexture> = if src.format.is_srgb() {
-            src.upload.as_ref()?.linear()
+            src.upload.as_ref().ok_or(Fallback::NoLinearView)?.linear()
         } else {
             &src.raw
         };
-        let pipelines = shared.copy_pipelines()?;
+        let pipelines = shared.copy_pipelines().ok_or(Fallback::Pipeline)?;
         let pair = if target.is_bgra() {
             &pipelines.bgra
         } else {
@@ -207,9 +312,9 @@ impl<'a> Copier<'a> {
         let pipeline = match src.raw_type {
             MTLTextureType::Type2D => &pair.single,
             MTLTextureType::Type2DArray => &pair.array,
-            _ => return None,
+            _ => return Err(Fallback::SourceType),
         };
-        Some(Self {
+        Ok(Self {
             source,
             target: target.linear(),
             pipeline,
@@ -286,6 +391,19 @@ impl<'a> Copier<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fallback_totals_count_regions_by_reason() {
+        assert_eq!(fallback_report(), "0 blit fallbacks");
+        Fallback::NoTarget.count();
+        Fallback::NoShaderRead.count();
+        Fallback::Format.count();
+        Fallback::NoShaderRead.count();
+        assert_eq!(
+            fallback_report(),
+            "4 blit fallbacks, no upload target 1, different formats 1, no ShaderRead 2"
+        );
+    }
 
     const SRC: Shape = Shape {
         size: crate::CopyExtent {

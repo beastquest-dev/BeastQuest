@@ -230,7 +230,7 @@ fn report_snapshot(snapshot: &[(usize, Stack)]) {
         total as f64 / MB,
         rows.len()
     );
-    let mut resolver = Resolver::new();
+    let resolver = Resolver::new();
     for (stack, (bytes, count)) in rows.iter().take(TOP) {
         tracing::info!(
             target: "ruffle_aqw_perf",
@@ -442,7 +442,7 @@ impl Resolver {
         Self
     }
 
-    fn describe(&mut self, _stack: &Stack) -> Vec<String> {
+    fn describe(&self, _stack: &Stack) -> Vec<String> {
         vec!["(stacks are only resolved on Windows)".to_string()]
     }
 }

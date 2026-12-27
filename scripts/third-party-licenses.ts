@@ -535,7 +535,7 @@ function main(argv: readonly string[]): number {
     if (!wanted.has(key)) continue;
     unmatched.delete(key);
     const dir = dirname(pkg.manifest_path);
-    const inTree = (pkg.manifest_path.startsWith(ROOT + sep));
+    const inTree = pkg.source === null && pkg.manifest_path.startsWith(ROOT + sep);
     const origin: Origin = !inTree || dir.startsWith(patchesDir)
       ? "third-party"
       : dir.startsWith(ruffleDir) ? "ruffle" : "beastquest";

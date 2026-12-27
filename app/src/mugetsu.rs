@@ -98,7 +98,7 @@ pub const SWITCHES: &[Switch] = &[
     Switch { name: "pick-stats", hint: "Check: mouse pick cost and counts (log)" },
     Switch { name: "layer-cache-check", hint: "Check: cached layers compared with fresh ones" },
     Switch { name: "memory-split", hint: "Check: where memory goes, in the log" },
-    Switch { name: "heap-collect", hint: "Check: memory reclaimed by force, in the log" },
+    Switch { name: "no-heap-cleanup", hint: "Free memory is not given back every minute" },
     Switch { name: "heap-census", hint: "Check: what is in memory and what grew, in the log" },
 ];
 
@@ -551,7 +551,11 @@ const RESTARTED_FROM: &str = "GRIMLITE_RESTARTED_FROM";
 /// from DirectX 12 crashed in D3D12Core.dll in what's left of the shutdown, before the restart.
 /// The new process waits for this one to end before it starts (see `wait_for_restarted_from`).
 pub fn start_again_now() {
-    let Ok(exe) = std::env::current_exe() else {
+    #[cfg(target_os = "linux")]
+    let appimage = grimlite_bot::home_path::appimage();
+    #[cfg(not(target_os = "linux"))]
+    let appimage = None;
+    let Some(exe) = appimage.or_else(|| std::env::current_exe().ok()) else {
         return;
     };
     let mut command = std::process::Command::new(exe);

@@ -618,7 +618,7 @@ fn only_the_installed_scripts_folder_counts_as_the_library() {
 }
 
 fn refused(lib: &Lib, rel: &str) -> String {
-    skua::cs_approval(&lib.repo.join(rel), &lib.root).err().expect("refused")
+    skua::cs_approval(&lib.repo.join(rel), &lib.root).expect_err("refused")
 }
 
 #[test]

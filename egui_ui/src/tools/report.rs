@@ -1,6 +1,6 @@
 //! "Report a problem" (About, and Help in the Settings menu): says what a report holds, collects
-//! it only after a yes, shows all of it, then copies it and opens the public issue page. The app
-//! sends nothing: the player pastes the text. What may be in it is decided in
+//! it only after a yes, shows all of it, then copies it and opens our Discord or the public issue
+//! page. The app sends nothing: the player pastes the text, and what is copied is what is shown. What may be in it is decided in
 //! `grimlite_bot::report`.
 
 use crate::perf::{PerfView, memory_label};
@@ -8,6 +8,7 @@ use crate::theme::{self, Palette, Space};
 use crate::{show_detached_window_sized, system};
 use egui::{Context, Id, OpenUrl, RichText, ScrollArea, TextEdit, Ui};
 use grimlite_bot::Bot;
+use grimlite_bot::alerts;
 use grimlite_bot::report::{self, Facts, on_off};
 use grimlite_bot::script_library::skua;
 use std::sync::Arc;
@@ -16,15 +17,24 @@ use std::sync::Arc;
 pub const NEW_ISSUE_URL: &str = "https://github.com/beastquest-dev/BeastQuest/issues/new";
 
 const COLLECTED: &[&str] = &[
-    "App version, macOS version, chip and memory size",
+    if cfg!(target_os = "linux") {
+        "App version, Linux version, processor and memory size"
+    } else {
+        "App version, macOS version, chip and memory size"
+    },
     "How much memory BeastQuest uses, and how many tabs are open",
     "Game options and performance settings",
     "Whether the C# helper and AI Control are on",
     "The last errors and warnings, with the details taken out",
 ];
 
-const NEVER: &str = "Never in it: account, character, guild or player names, passwords, chat, \
-                     server addresses, or folder names from your Mac.";
+const NEVER: &str = if cfg!(target_os = "linux") {
+    "Never in it: account, character, guild or player names, passwords, chat, \
+     server addresses, or folder names from your computer."
+} else {
+    "Never in it: account, character, guild or player names, passwords, chat, \
+     server addresses, or folder names from your Mac."
+};
 
 pub struct ReportWindow {
     bot: Arc<Bot>,
@@ -32,11 +42,16 @@ pub struct ReportWindow {
     /// The collected text; `None` until the player says yes.
     report: Option<String>,
     copied: bool,
+    /// Our Discord's invite; without one only GitHub is offered.
+    invite: Option<&'static str>,
     /// Facts to show instead of this Mac's (pictures and tests).
     #[cfg(test)]
     pub(crate) fixture: Option<Facts>,
     #[cfg(test)]
     collect_now: bool,
+    /// Opens at the smallest size (pictures and tests).
+    #[cfg(test)]
+    smallest: bool,
 }
 
 fn request_id() -> Id {
@@ -65,10 +80,13 @@ impl ReportWindow {
             open: false,
             report: None,
             copied: false,
+            invite: alerts::invite(),
             #[cfg(test)]
             fixture: None,
             #[cfg(test)]
             collect_now: false,
+            #[cfg(test)]
+            smallest: false,
         }
     }
 
@@ -95,16 +113,19 @@ impl ReportWindow {
         let mut open = true;
         let mut collect = false;
         let mut cancel = false;
+        let size = [400.0, 400.0];
+        #[cfg(test)]
+        let size = if self.smallest { [1.0, 1.0] } else { size };
         show_detached_window_sized(
             ctx,
             "beastquest_report",
             "Report a problem",
-            [400.0, 400.0],
+            size,
             Some([340.0, 300.0]),
             &mut open,
             |ui| match &self.report {
                 None => ask(ui, &mut collect, &mut cancel),
-                Some(text) => ready(ui, text, &mut self.copied, &mut collect),
+                Some(text) => ready(ui, text, self.invite, &mut self.copied, &mut collect),
             },
         );
         #[cfg(test)]
@@ -178,11 +199,18 @@ fn ask(ui: &mut Ui, collect: &mut bool, cancel: &mut bool) {
     });
 }
 
-fn ready(ui: &mut Ui, text: &str, copied: &mut bool, again: &mut bool) {
+/// Copies the report as shown, then opens `url` for the player to paste it.
+fn copy_and_open(ui: &Ui, text: &str, url: &str, copied: &mut bool) {
+    ui.ctx().copy_text(text.to_owned());
+    ui.ctx().open_url(OpenUrl::new_tab(url));
+    *copied = true;
+}
+
+fn ready(ui: &mut Ui, text: &str, invite: Option<&str>, copied: &mut bool, again: &mut bool) {
     ui.label("This is the whole report. Nothing has been sent.");
     ui.add_space(Space::XS);
-    // Room for the lines and buttons below the text.
-    let text_h = (ui.available_height() - 96.0).max(110.0);
+    // Room for the line below the text, and three rows of buttons when the window is narrow.
+    let text_h = (ui.available_height() - 116.0).max(110.0);
     ScrollArea::vertical()
         .id_salt("beastquest_report_text")
         .max_height(text_h)
@@ -194,16 +222,31 @@ fn ready(ui: &mut Ui, text: &str, copied: &mut bool, again: &mut bool) {
             ui.add(TextEdit::multiline(&mut shown).code_editor().desired_width(f32::INFINITY));
         });
     ui.add_space(Space::XS);
-    ui.label("You need a GitHub account. Paste the report into the new issue there.");
+    ui.label(match invite {
+        Some(_) => "Paste it in #bug-reports. Take out any names first.",
+        None => "You need a GitHub account. Paste the report into the new issue there.",
+    });
     ui.add_space(Space::XS);
-    ui.horizontal(|ui| {
-        if theme::primary_button(ui, "Copy report and open GitHub", [210.0, Space::CONTROL_H])
+    ui.horizontal_wrapped(|ui| {
+        if let Some(invite) = invite {
+            if theme::primary_button(ui, "Copy report and open Discord", [210.0, Space::CONTROL_H])
+                .on_hover_text("Copies the text above and opens our Discord in your browser")
+                .clicked()
+            {
+                copy_and_open(ui, text, invite, copied);
+            }
+            if ui
+                .button("Open GitHub instead")
+                .on_hover_text("Copies the text above and opens the new issue page. You need a GitHub account")
+                .clicked()
+            {
+                copy_and_open(ui, text, NEW_ISSUE_URL, copied);
+            }
+        } else if theme::primary_button(ui, "Copy report and open GitHub", [210.0, Space::CONTROL_H])
             .on_hover_text("Copies the text above and opens the new issue page in your browser")
             .clicked()
         {
-            ui.ctx().copy_text(text.to_owned());
-            ui.ctx().open_url(OpenUrl::new_tab(NEW_ISSUE_URL));
-            *copied = true;
+            copy_and_open(ui, text, NEW_ISSUE_URL, copied);
         }
         *again |= ui.button("Collect again").on_hover_text("Replaces the text with a fresh report").clicked();
         if *copied {
@@ -215,7 +258,60 @@ fn ready(ui: &mut Ui, text: &str, copied: &mut bool, again: &mut bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shell::snapshots::{Fixture, MINIMUM, NORMAL, Shot, drawn_text, lock, reset_layout};
+    use crate::shell::snapshots::{Fixture, MINIMUM, NORMAL, Shot, drawn_text, left_out, lock, reset_layout};
+
+    const ISSUES: &str = "https://github.com/beastquest-dev/BeastQuest/issues/new";
+
+    /// What a click copied, and the addresses it opened.
+    fn copied_and_opened(out: &egui::PlatformOutput) -> (Option<String>, Vec<String>) {
+        let mut copied = None;
+        let mut opened = Vec::new();
+        for command in &out.commands {
+            match command {
+                egui::OutputCommand::CopyText(t) => copied = Some(t.clone()),
+                egui::OutputCommand::OpenUrl(o) => opened.push(o.url.clone()),
+                _ => {}
+            }
+        }
+        (copied, opened)
+    }
+
+    fn made_up_facts() -> Facts {
+        Facts {
+            app_version: "1.0.0".into(),
+            app_build: Some("1.0.0".into()),
+            macos_version: Some("27.0".into()),
+            chip: Some("Apple M1".into()),
+            memory_bytes: Some(8 << 30),
+            app_memory_bytes: Some(812 << 20),
+            open_tabs: Some(1),
+            game_options: report::game_options(&grimlite_bot::options::BotOptions::default()),
+            performance: performance_rows(&PerfView::default()),
+            helper_ready: false,
+            helper_running: false,
+            ai_control: Some(false),
+        }
+    }
+
+    /// A report whose log is too long to show whole, with fixed times.
+    fn long_report() -> String {
+        let log: Vec<String> = (0..report::MAX_LOG_LINES)
+            .map(|i| format!("[12:34:{i:02}] [Quest] Failed to accept {}: quest not loaded", 4000 + i))
+            .collect();
+        report::build(&made_up_facts(), &log)
+    }
+
+    /// The window on its second page, showing `text`.
+    fn showing(text: &str, smallest: bool, invite: Option<&'static str>) -> Shot {
+        let mut s = Shot::new(Fixture::new(true), NORMAL);
+        s.fixture.ui.tools.report.smallest = smallest;
+        s.fixture.ui.tools.report.invite = invite;
+        request(&s.ctx);
+        s.passes(2);
+        s.fixture.ui.tools.report.report = Some(text.to_owned());
+        s.passes(4);
+        s
+    }
 
     fn click(s: &mut Shot, label: &str) -> egui::PlatformOutput {
         let at = s
@@ -246,7 +342,7 @@ mod tests {
     }
 
     #[test]
-    fn it_asks_then_shows_then_copies_and_opens_the_bare_issue_page() {
+    fn it_asks_then_shows_then_copies_and_opens_discord_or_github() {
         let _g = lock();
         reset_layout();
         let mut s = Shot::new(Fixture::new(true), NORMAL);
@@ -259,7 +355,8 @@ mod tests {
         assert!(s.fixture.ui.tools.report.report.is_none(), "collected before the yes");
 
         click(&mut s, "Yes, make the report");
-        assert!(says(&s, "You need a GitHub account"));
+        assert!(says(&s, "Paste it in #bug-reports. Take out any names first."));
+        assert!(!says(&s, "Copied"), "before any press");
         let text = s.fixture.ui.tools.report.report.clone().expect("collected after the yes");
         assert!(says(&s, &text), "the window shows the whole report");
         assert!(!text.contains("Testhero"), "{text}");
@@ -267,19 +364,91 @@ mod tests {
             assert!(text.contains(row), "missing {row:?} in {text}");
         }
 
-        let out = click(&mut s, "Copy report and open GitHub");
-        let mut copied = None;
-        let mut opened = None;
-        for command in &out.commands {
-            match command {
-                egui::OutputCommand::CopyText(t) => copied = Some(t.clone()),
-                egui::OutputCommand::OpenUrl(o) => opened = Some(o.url.clone()),
-                _ => {}
-            }
+        let invite = alerts::invite().expect("the app has an invite");
+        for (label, url) in [("Copy report and open Discord", invite), ("Open GitHub instead", ISSUES)] {
+            let out = click(&mut s, label);
+            assert_eq!(copied_and_opened(&out), (Some(text.clone()), vec![url.to_owned()]), "{label}");
+            assert!(says(&s, "Copied"));
         }
-        assert_eq!(copied.as_deref(), Some(text.as_str()));
-        assert_eq!(opened.as_deref(), Some("https://github.com/beastquest-dev/BeastQuest/issues/new"));
+        // Collecting again opens and copies nothing.
+        let out = click(&mut s, "Collect again");
+        assert_eq!(copied_and_opened(&out), (None, vec![]));
+        assert!(!says(&s, "Copied"), "the fresh report is not the copied one");
         reset_layout();
+    }
+
+    #[test]
+    fn without_an_invite_only_github_is_offered() {
+        let _g = lock();
+        reset_layout();
+        let mut s = showing("BeastQuest problem report", false, None);
+        assert!(!says(&s, "Discord") && !says(&s, "#bug-reports") && !says(&s, "Open GitHub instead"));
+        assert!(says(&s, "You need a GitHub account"));
+        let out = click(&mut s, "Copy report and open GitHub");
+        let text = "BeastQuest problem report".to_owned();
+        assert_eq!(copied_and_opened(&out), (Some(text), vec![ISSUES.to_owned()]));
+        reset_layout();
+    }
+
+    #[test]
+    fn a_long_report_is_copied_as_shown_and_every_button_fits_the_smallest_window() {
+        let _g = lock();
+        reset_layout();
+        let text = long_report();
+        assert!(text.contains("Older lines left out to keep this short: "), "{text}");
+        assert!(text.encode_utf16().count() <= report::MAX_LEN);
+        let mut s = showing(&text, true, alerts::invite());
+        assert!(says(&s, &text), "the window shows the whole report");
+        for label in ["Copy report and open Discord", "Open GitHub instead"] {
+            let out = click(&mut s, label);
+            assert_eq!(copied_and_opened(&out).0.as_deref(), Some(text.as_str()), "{label}");
+        }
+        // With "Copied" showing too, nothing is cut off by the window's edge.
+        for label in ["Copy report and open Discord", "Open GitHub instead", "Collect again", "Copied"] {
+            let (rect, clip) = s
+                .last_output()
+                .shapes
+                .iter()
+                .find_map(|c| match &c.shape {
+                    egui::Shape::Text(t) if t.galley.text() == label => Some((t.visual_bounding_rect(), c.clip_rect)),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("no {label:?}"));
+            assert!(clip.contains_rect(rect), "{label:?} at {rect:?} is cut off by {clip:?}");
+        }
+        reset_layout();
+    }
+
+    /// The report page at its smallest, and with a log too long to show whole.
+    #[test]
+    fn pictures_of_the_smallest_window_and_a_long_report() {
+        let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../docs/screenshots/design");
+        if std::env::var_os("UPDATE_SNAPSHOTS").is_none() && left_out("report pictures", &folder, "docs/screenshots/design folder") {
+            return;
+        }
+        let _g = lock();
+        let mut failures = Vec::new();
+        for (name, text, smallest) in [
+            ("tools/report-problem-ready-smallest", report::build(&made_up_facts(), &[]), true),
+            ("tools/report-problem-ready-long", long_report(), false),
+        ] {
+            reset_layout();
+            let mut s = showing(&text, smallest, alerts::invite());
+            if !smallest {
+                // Down to the end of the text, where the count is.
+                s.pass(vec![egui::Event::PointerMoved(egui::pos2(260.0, 240.0))]);
+                s.pass(vec![egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0.0, -290.0),
+                    phase: egui::TouchPhase::Move,
+                    modifiers: egui::Modifiers::NONE,
+                }]);
+                s.passes(30);
+            }
+            failures.extend(s.snap(name));
+        }
+        reset_layout();
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
     #[test]

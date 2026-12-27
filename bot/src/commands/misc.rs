@@ -79,7 +79,7 @@ pub fn execute(ctx: &mut CommandContext<'_>, cmd: &BotCommand) -> usize {
             } else {
                 ctx.bot
                     .logs
-                    .push_script(&format!("The script stopped itself: {short}{more}"));
+                    .push_script(format!("The script stopped itself: {short}{more}"));
             }
             ctx.running.store(false, Ordering::Release);
             return ctx.idx;
@@ -96,7 +96,7 @@ pub fn execute(ctx: &mut CommandContext<'_>, cmd: &BotCommand) -> usize {
                 Err(_) => ctx
                     .bot
                     .logs
-                    .push_script(&format!("Skipped: bot delay \"{text}\" is not a number.")),
+                    .push_script(format!("Skipped: bot delay \"{text}\" is not a number.")),
             }
         }
         BotCommand::Provoke { enabled } => {
@@ -309,7 +309,7 @@ pub fn execute(ctx: &mut CommandContext<'_>, cmd: &BotCommand) -> usize {
                     .sync_active_sub_bot(
                         restored_name.clone(),
                         ctx.config.clone(),
-                        frame.grant.clone(),
+                        frame.grant,
                         !ctx.call_stack.is_empty(),
                         ctx.running,
                     );
@@ -371,7 +371,7 @@ pub fn execute(ctx: &mut CommandContext<'_>, cmd: &BotCommand) -> usize {
             }
             let type_name = cmd.unsupported_type().unwrap_or_default();
             if let Some(what) = crate::script_library::risk::skipped_on_purpose(type_name) {
-                ctx.bot.logs.push_script(&format!(
+                ctx.bot.logs.push_script(format!(
                     "Skipped step {} on purpose: {type_name} only {what}. The rest of the script runs as written.",
                     ctx.idx + 1
                 ));
@@ -380,7 +380,7 @@ pub fn execute(ctx: &mut CommandContext<'_>, cmd: &BotCommand) -> usize {
             let why = crate::script_library::risk::cannot_run_because(type_name)
                 .map(|w| format!(" It {w}."))
                 .unwrap_or_default();
-            ctx.bot.logs.push_script(&format!(
+            ctx.bot.logs.push_script(format!(
                 "Skipped step {}: BeastQuest cannot run {type_name}.{why}",
                 ctx.idx + 1
             ));
@@ -476,7 +476,7 @@ const ALERT_BEEP_WAV: &[u8] = include_bytes!("../../assets/beep.wav");
 /// Plays the embedded `beep.wav` alert sound cross-platform (macOS, Windows, Linux, Android)
 /// via `cpal`, falling back to terminal bell `\x07` if no audio output device is available.
 fn play_alert_sound() {
-    std::thread::Builder::new()
+    crate::clock::Builder::new()
         .name("grimlite-beep".into())
         .spawn(|| {
             if !play_wav_cpal(ALERT_BEEP_WAV) {
@@ -496,7 +496,9 @@ fn parse_pcm16_mono_wav(bytes: &[u8]) -> Option<(u32, Vec<f32>)> {
         return None;
     }
     let samples = bytes[44..]
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0)
         .collect();
     Some((sample_rate, samples))
@@ -608,7 +610,7 @@ fn play_wav_cpal(wav_bytes: &[u8]) -> bool {
     }
 
     let duration_ms = ((samples.len() as u64 * 1000) / src_rate as u64).max(50) + 40;
-    std::thread::sleep(std::time::Duration::from_millis(duration_ms));
+    crate::clock::sleep(std::time::Duration::from_millis(duration_ms));
     true
 }
 
@@ -769,7 +771,7 @@ fn pop_return_frame(call_stack: &mut Vec<BotCallFrame>) -> Option<BotCallFrame> 
 
 /// Stops the run at a step whose script may not start, saying why.
 fn refuse_child(ctx: &CommandContext, why: String) -> usize {
-    ctx.bot.logs.push_script(&format!("Stopped: {why}"));
+    ctx.bot.logs.push_script(format!("Stopped: {why}"));
     ctx.bot.logs.push_debug(format!("[Bot] Stopped: {why}"));
     ctx.bot.publish_progress(&ctx.bot.progress.fail(why));
     ctx.running.store(false, Ordering::Release);
@@ -842,21 +844,25 @@ mod tests {
 
     #[test]
     fn merge_sub_bot_preserves_drops_and_optional_skills() {
-        let mut caller = BotConfig::default();
-        caller.drops = vec!["Treasure Potion".into(), "Gold Voucher".into()];
-        caller.skills = vec![SkillEntry {
-            text: "1".into(),
-            index: "1".into(),
+        let caller = BotConfig {
+            drops: vec!["Treasure Potion".into(), "Gold Voucher".into()],
+            skills: vec![SkillEntry {
+                text: "1".into(),
+                index: "1".into(),
+                ..Default::default()
+            }],
             ..Default::default()
-        }];
+        };
 
-        let mut sub = BotConfig::default();
-        sub.drops = vec!["gold voucher".into(), "Unidentified 13".into()];
-        sub.skills = vec![SkillEntry {
-            text: "2".into(),
-            index: "2".into(),
+        let sub = BotConfig {
+            drops: vec!["gold voucher".into(), "Unidentified 13".into()],
+            skills: vec![SkillEntry {
+                text: "2".into(),
+                index: "2".into(),
+                ..Default::default()
+            }],
             ..Default::default()
-        }];
+        };
 
         let merged_keep_drops = merge_sub_bot_config(&caller, sub.clone(), true, false);
         assert_eq!(merged_keep_drops.drops.len(), 3);

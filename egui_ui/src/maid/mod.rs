@@ -482,7 +482,7 @@ impl MaidWindow {
         dirty
     }
 
-    fn show_combat_tab(&mut self, ui: &mut Ui, cfg: &mut MaidConfig) -> bool {
+    fn show_combat_tab(&self, ui: &mut Ui, cfg: &mut MaidConfig) -> bool {
         let mut dirty = false;
 
         theme::card(ui, "Skills", |ui| {

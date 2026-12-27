@@ -1,0 +1,851 @@
+{
+ "slots": {
+  "0": {
+   "name": "Noobshire",
+   "page": "http://aqwwiki.wikidot.com/rolith-s-quests",
+   "checked": "20261223",
+   "season": "",
+   "months": [],
+   "closed": ""
+  },
+  "20": {
+   "name": "Frostval: Talk to the Knights",
+   "page": "http://aqwwiki.wikidot.com/robina-s-quests",
+   "checked": "20261223",
+   "season": "",
+   "months": [],
+   "closed": ""
+  },
+  "21": {
+   "name": "Chiral Valley",
+   "page": "http://aqwwiki.wikidot.com/renn-and-zio-s-quests",
+   "checked": "20261223",
+   "season": "",
+   "months": [],
+   "closed": ""
+  },
+  "24": {
+   "name": "Battleunder: Shatter It Just a Little Bit",
+   "page": "http://aqwwiki.wikidot.com/yara-s-quests",
+   "checked": "20261223",
+   "season": "",
+   "months": [],
+   "closed": ""
+  },
+  "25": {
+   "name": "Yokai Isle: Turtle Power",
+   "page": "http://aqwwiki.wikidot.com/ai-no-miko-s-quests",
+   "checked": "20261223",
+   "season": "",
+   "months": [],
+   "closed": ""
+  },
+  "29": {
+   "name": "Giant Tale",
+   "page": "http://aqwwiki.wikidot.com/jack-s-quests",
+   "checked": "20261223",
+   "season": "",
+   "months": [],
+   "closed": ""
+  },
+  "35": {
+   "name": "Newyear: Is the Area as Big Inside as Outside?",
+   "page": "http://aqwwiki.wikidot.com/lim-s-quests",
+   "checked": "20261223",
+   "season": "Newyear",
+   "months": [
+    12,
+    1
+   ],
+   "closed": ""
+  },
+  "36": {
+   "name": "Sandsea: Sandport and Starboard",
+   "page": "http://aqwwiki.wikidot.com/zhoom-s-quests",
+   "checked": "20261223",
+   "season": "",
+   "months": [],
+   "closed": ""
+  },
+  "37": {
+   "name": "Gamehaven",
+   "page": "http://aqwwiki.wikidot.com/ethan-s-quests",
+   "checked": "20261223",
+   "season": "",
+   "months": [],
+   "closed": ""
+  },
+  "42": {
+   "name": "Undead Invasion: Enter the Crypt",
+   "page": "http://aqwwiki.wikidot.com/king-alteon-s-quests",
+   "checked": "20261223",
+   "season": "",
+   "months": [],
+   "closed": ""
+  },
+  "45": {
+   "name": "Voltaire's Quests: Deady's Return",
+   "page": "http://aqwwiki.wikidot.com/voltaire-s-quests",
+   "checked": "20261223",
+   "season": "",
+   "months": [],
+   "closed": ""
+  },
+  "46": {
+   "name": "Alina's Quests: Hard Water",
+   "page": "http://aqwwiki.wikidot.com/alina-s-quests",
+   "checked": "20261223",
+   "season": "",
+   "months": [],
+   "closed": ""
+  },
+  "49": {
+   "name": "Xan",
+   "page": "http://aqwwiki.wikidot.com/volcano-s-quests",
+   "checked": "20261223",
+   "season": "",
+   "months": [],
+   "closed": ""
+  },
+  "50": {
+   "name": "Arc Attack",
+   "page": "http://aqwwiki.wikidot.com/joe-s-quests",
+   "checked": "20261223",
+   "season": "",
+   "months": [],
+   "closed": ""
+  },
+  "53": {
+   "name": "The Span: Level 1",
+   "page": "http://aqwwiki.wikidot.com/warlic-s-quests",
+   "checked": "20261223",
+   "season": "",
+   "months": [],
+   "closed": ""
+  },
+  "56": {
+   "name": "Dragonplane",
+   "page": "http://aqwwiki.wikidot.com/x-dir-s-quests",
+   "checked": "20261223",
+   "season": "",
+   "months": [],
+   "closed": ""
+  },
+  "58": {
+   "name": "Molgulp",
+   "page": "http://aqwwiki.wikidot.com/molgulp-s-quests",
+   "checked": "20261223",
+   "season": "",
+   "months": [],
+   "closed": ""
+  },
+  "62": {
+   "name": "Rakham's Quests",
+   "page": "http://aqwwiki.wikidot.com/rakham-s-quests",
+   "checked": "20261223",
+   "season": "",
+   "months": [],
+   "closed": ""
+  },
+  "63": {
+   "name": "Voltaire's Quests: Gaining Trust",
+   "page": "http://aqwwiki.wikidot.com/voltaire-s-quests",
+   "checked": "20261223",
+   "season": "",
+   "months": [],
+   "closed": ""
+  },
+  "64": {
+   "name": "Nukemichi",
+   "page": "http://aqwwiki.wikidot.com/nukemichi-s-quests",
+   "checked": "20261223",
+   "season": "",
+   "months": [],
+   "closed": ""
+  },
+  "66": {
+   "name": "Hudson Cornelis",
+   "page": "http://aqwwiki.wikidot.com/hodan-cornelis-quests",
+   "checked": "20261223",
+   "season": "",
+   "months": [],
+   "closed": ""
+  },
+  "69": {
+   "name": "Veddrian",
+   "page": "http://aqwwiki.wikidot.com/veddrian-s-quests",
+   "checked": "20261223",
+   "season": "",
+   "months": [],
+   "closed": ""
+  },
+  "73": {
+   "name": "Orlok",
+   "page": "http://aqwwiki.wikidot.com/orlok-s-quests",
+   "checked": "20261223",
+   "season": "",
+   "months": [],
+   "closed": ""
+  },
+  "74": {
+   "name": "Voltaire's Quests: Make Way",
+   "page": "http://aqwwiki.wikidot.com/voltaire-s-quests",
+   "checked": "20261223",
+   "season": "",
+   "months": [],
+   "closed": ""
+  },
+  "75": {
+   "name": "Undead god",
+   "page": "http://aqwwiki.wikidot.com/knave1-s-quests",
+   "checked": "20261223",
+   "season": "",
+   "months": [],
+   "closed": ""
+  },
+  "76": {
+   "name": "Michem",
+   "page": "http://aqwwiki.wikidot.com/michem-s-quests",
+   "checked": "20261223",
+   "season": "",
+   "months": [],
+   "closed": ""
+  },
+  "77": {
+   "name": "Doomwood Part 2",
+   "page": "http://aqwwiki.wikidot.com/necropolis-dungeon-s-quests",
+   "checked": "20261223",
+   "season": "",
+   "months": [],
+   "closed": ""
+  },
+  "78": {
+   "name": "Artix's Quests: Reforging the Blinding Light",
+   "page": "http://aqwwiki.wikidot.com/artix-s-quests",
+   "checked": "20261223",
+   "season": "",
+   "months": [],
+   "closed": ""
+  },
+  "79": {
+   "name": "Sepulchure's Armor",
+   "page": "http://aqwwiki.wikidot.com/vayle-s-quests",
+   "checked": "20261223",
+   "season": "",
+   "months": [],
+   "closed": ""
+  },
+  "80": {
+   "name": "Artix's Quests: Undead Assault",
+   "page": "http://aqwwiki.wikidot.com/artix-s-quests",
+   "checked": "20261223",
+   "season": "",
+   "months": [],
+   "closed": ""
+  },
+  "81": {
+   "name": "Lowell Cat",
+   "page": "http://aqwwiki.wikidot.com/lowell-cat-s-quests",
+   "checked": "20261223",
+   "season": "",
+   "months": [],
+   "closed": ""
+  },
+  "82": {
+   "name": "Voltaire's Quests: Find the Shadow's Door",
+   "page": "http://aqwwiki.wikidot.com/voltaire-s-quests",
+   "checked": "20261223",
+   "season": "",
+   "months": [],
+   "closed": ""
+  },
+  "85": {
+   "name": "Shadowfall Good",
+   "page": "http://aqwwiki.wikidot.com/cynari-s-quests",
+   "checked": "20261223",
+   "season": "",
+   "months": [],
+   "closed": ""
+  },
+  "86": {
+   "name": "Shadowfall Evil",
+   "page": "http://aqwwiki.wikidot.com/tibias-quests",
+   "checked": "20261223",
+   "season": "",
+   "months": [],
+   "closed": ""
+  },
+  "87": {
+   "name": "Cleric Sisterhood",
+   "page": "http://aqwwiki.wikidot.com/cleric-dawn-s-quests",
+   "checked": "20261223",
+   "season": "",
+   "months": [],
+   "closed": ""
+  },
+  "88": {
+   "name": "Solaris, Astrium",
+   "page": "http://aqwwiki.wikidot.com/saa-thel-s-quests",
+   "checked": "20261223",
+   "season": "",
+   "months": [],
+   "closed": ""
+  },
+  "89": {
+   "name": "Lunaris",
+   "page": "http://aqwwiki.wikidot.com/travon-s-quests",
+   "checked": "20261223",
+   "season": "",
+   "months": [],
+   "closed": ""
+  },
+  "95": {
+   "name": "One-eyed Doll Mogloween",
+   "page": "http://aqwwiki.wikidot.com/kimberly-s-quests",
+   "checked": "20261223",
+   "season": "",
+   "months": [],
+   "closed": ""
+  },
+  "100": {
+   "name": "The Span: Board the Ship to Your Future",
+   "page": "http://aqwwiki.wikidot.com/warlic-s-quests",
+   "checked": "20261223",
+   "season": "",
+   "months": [],
+   "closed": ""
+  },
+  "104": {
+   "name": "The Span: Chaos Investigation",
+   "page": "http://aqwwiki.wikidot.com/warlic-s-quests",
+   "checked": "20261223",
+   "season": "",
+   "months": [],
+   "closed": ""
+  },
+  "107": {
+   "name": "Aria's Petshop",
+   "page": "http://aqwwiki.wikidot.com/aria-s-quests",
+   "checked": "20261223",
+   "season": "",
+   "months": [],
+   "closed": ""
+  },
+  "108": {
+   "name": "Frostval: King vs Beast",
+   "page": "http://aqwwiki.wikidot.com/robina-s-quests",
+   "checked": "20261223",
+   "season": "",
+   "months": [],
+   "closed": ""
+  },
+  "110": {
+   "name": "Undead Invasion: Guard Swordhaven",
+   "page": "http://aqwwiki.wikidot.com/king-alteon-s-quests",
+   "checked": "20261223",
+   "season": "",
+   "months": [],
+   "closed": ""
+  },
+  "113": {
+   "name": "Thunderforge: Remains",
+   "page": "http://aqwwiki.wikidot.com/logash-s-quests",
+   "checked": "20261223",
+   "season": "",
+   "months": [],
+   "closed": ""
+  },
+  "115": {
+   "name": "Blade of Awe: 1st Chaos Beast",
+   "page": "http://aqwwiki.wikidot.com/valencia-s-quests",
+   "checked": "20261223",
+   "season": "",
+   "months": [],
+   "closed": ""
+  },
+  "117": {
+   "name": "Thunderforge: Thorny Situations",
+   "page": "http://aqwwiki.wikidot.com/madra-s-quests",
+   "checked": "20261223",
+   "season": "",
+   "months": [],
+   "closed": ""
+  },
+  "120": {
+   "name": "The Span: Warlic's Letter To Rayst",
+   "page": "http://aqwwiki.wikidot.com/warlic-s-quests",
+   "checked": "20261223",
+   "season": "",
+   "months": [],
+   "closed": ""
+  },
+  "123": {
+   "name": "Blade of Awe: Awe Enhancements At Home",
+   "page": "http://aqwwiki.wikidot.com/valencia-s-quests",
+   "checked": "20261223",
+   "season": "",
+   "months": [],
+   "closed": ""
+  },
+  "129": {
+   "name": "The Span: Welcome to Dragonrune Hall",
+   "page": "http://aqwwiki.wikidot.com/warlic-s-quests",
+   "checked": "20261223",
+   "season": "",
+   "months": [],
+   "closed": ""
+  },
+  "132": {
+   "name": "Voltaire's Quests: Fishbones, Fishbones",
+   "page": "http://aqwwiki.wikidot.com/voltaire-s-quests",
+   "checked": "20261223",
+   "season": "",
+   "months": [],
+   "closed": ""
+  },
+  "134": {
+   "name": "Artix's Quests: I Guess We DO Need Steenkin' Badges",
+   "page": "http://aqwwiki.wikidot.com/artix-s-quests",
+   "checked": "20261223",
+   "season": "",
+   "months": [],
+   "closed": ""
+  },
+  "135": {
+   "name": "Artix's Quests: Hunt for the Brutal Intruder",
+   "page": "http://aqwwiki.wikidot.com/artix-s-quests",
+   "checked": "20261223",
+   "season": "",
+   "months": [],
+   "closed": ""
+  },
+  "137": {
+   "name": "Chaos Finale: Key to the ShadowLord",
+   "page": "http://aqwwiki.wikidot.com/twilly-s-quests",
+   "checked": "20261223",
+   "season": "",
+   "months": [],
+   "closed": ""
+  },
+  "138": {
+   "name": "The Span: Hunt for Records",
+   "page": "http://aqwwiki.wikidot.com/warlic-s-quests",
+   "checked": "20261223",
+   "season": "",
+   "months": [],
+   "closed": ""
+  },
+  "156": {
+   "name": "ChaosWeaver Queen",
+   "page": "http://aqwwiki.wikidot.com/riadne-s-quests",
+   "checked": "20261223",
+   "season": "",
+   "months": [],
+   "closed": ""
+  },
+  "158": {
+   "name": "Pollution",
+   "page": "http://aqwwiki.wikidot.com/captain-lore-s-quests",
+   "checked": "20261223",
+   "season": "Pollution",
+   "months": [
+    4
+   ],
+   "closed": ""
+  },
+  "163": {
+   "name": "Mirror Realm: Quiz the Locals",
+   "page": "http://aqwwiki.wikidot.com/mirror-drakath-s-quests",
+   "checked": "20261223",
+   "season": "",
+   "months": [],
+   "closed": ""
+  },
+  "165": {
+   "name": "Blade of Awe: 1st Chaos Beast",
+   "page": "http://aqwwiki.wikidot.com/valencia-s-quests",
+   "checked": "20261223",
+   "season": "",
+   "months": [],
+   "closed": ""
+  },
+  "168": {
+   "name": "The Span: Cleanse the Chaorruption",
+   "page": "http://aqwwiki.wikidot.com/warlic-s-quests",
+   "checked": "20261223",
+   "season": "",
+   "months": [],
+   "closed": ""
+  },
+  "193": {
+   "name": "Artix's Quests: 1st Contact",
+   "page": "http://aqwwiki.wikidot.com/artix-s-quests",
+   "checked": "20261223",
+   "season": "",
+   "months": [],
+   "closed": ""
+  },
+  "195": {
+   "name": "J6's Wedding: A Walking Nightmare",
+   "page": "http://aqwwiki.wikidot.com/cysero-s-quests",
+   "checked": "20261223",
+   "season": "",
+   "months": [],
+   "closed": ""
+  },
+  "197": {
+   "name": "J6's Wedding: Raccoon Schematics",
+   "page": "http://aqwwiki.wikidot.com/cysero-s-quests",
+   "checked": "20261223",
+   "season": "",
+   "months": [],
+   "closed": ""
+  },
+  "201": {
+   "name": "Voltaire's Quests: They're Not Red Shirts – They're Deadshirts!",
+   "page": "http://aqwwiki.wikidot.com/voltaire-s-quests",
+   "checked": "20261223",
+   "season": "",
+   "months": [],
+   "closed": ""
+  },
+  "208": {
+   "name": "Blade of Awe: Find the Keys",
+   "page": "http://aqwwiki.wikidot.com/valencia-s-quests",
+   "checked": "20261223",
+   "season": "",
+   "months": [],
+   "closed": ""
+  },
+  "212": {
+   "name": "Chaos Finale: Where's Tiffany?",
+   "page": "http://aqwwiki.wikidot.com/twilly-s-quests",
+   "checked": "20261223",
+   "season": "",
+   "months": [],
+   "closed": ""
+  },
+  "219": {
+   "name": "Artix's Quests: A Strong Base",
+   "page": "http://aqwwiki.wikidot.com/artix-s-quests",
+   "checked": "20261223",
+   "season": "",
+   "months": [],
+   "closed": ""
+  },
+  "222": {
+   "name": "Cornycopia: Poor Unfortunate Soul",
+   "page": "http://aqwwiki.wikidot.com/oishii-s-quests",
+   "checked": "20261223",
+   "season": "",
+   "months": [],
+   "closed": ""
+  },
+  "229": {
+   "name": "J6's Wedding: Summon the Spicy One",
+   "page": "http://aqwwiki.wikidot.com/cysero-s-quests",
+   "checked": "20261223",
+   "season": "",
+   "months": [],
+   "closed": ""
+  },
+  "240": {
+   "name": "Lair: Guts for Glutes",
+   "page": "http://aqwwiki.wikidot.com/galanoth-s-quests",
+   "checked": "20261223",
+   "season": "",
+   "months": [],
+   "closed": ""
+  },
+  "241": {
+   "name": "Lair: Get the Boots",
+   "page": "http://aqwwiki.wikidot.com/galanoth-s-quests",
+   "checked": "20261223",
+   "season": "",
+   "months": [],
+   "closed": ""
+  },
+  "242": {
+   "name": "Battleunder: Mind the Fumes",
+   "page": "http://aqwwiki.wikidot.com/yara-s-quests",
+   "checked": "20261223",
+   "season": "",
+   "months": [],
+   "closed": ""
+  },
+  "243": {
+   "name": "Lair: Jumping in Puddles",
+   "page": "http://aqwwiki.wikidot.com/galanoth-s-quests",
+   "checked": "20261223",
+   "season": "",
+   "months": [],
+   "closed": ""
+  },
+  "244": {
+   "name": "Newyear: Cure the Volunteer",
+   "page": "http://aqwwiki.wikidot.com/lim-s-quests",
+   "checked": "20261223",
+   "season": "Newyear",
+   "months": [
+    12,
+    1
+   ],
+   "closed": ""
+  },
+  "245": {
+   "name": "Lair: Open the Cages",
+   "page": "http://aqwwiki.wikidot.com/galanoth-s-quests",
+   "checked": "20261223",
+   "season": "",
+   "months": [],
+   "closed": ""
+  },
+  "256": {
+   "name": "Artix's Quests: Count Not to Four",
+   "page": "http://aqwwiki.wikidot.com/artix-s-quests",
+   "checked": "20261223",
+   "season": "",
+   "months": [],
+   "closed": ""
+  },
+  "275": {
+   "name": "Northlands",
+   "page": "http://aqwwiki.wikidot.com/adak-amaroq-s-quests",
+   "checked": "20261223",
+   "season": "",
+   "months": [],
+   "closed": ""
+  },
+  "290": {
+   "name": "J6's Wedding: Activate the Spacetimebobulator",
+   "page": "http://aqwwiki.wikidot.com/cysero-s-quests",
+   "checked": "20261223",
+   "season": "",
+   "months": [],
+   "closed": ""
+  },
+  "297": {
+   "name": "Blade of Awe: Get the Costume!",
+   "page": "http://aqwwiki.wikidot.com/valencia-s-quests",
+   "checked": "20261223",
+   "season": "",
+   "months": [],
+   "closed": ""
+  },
+  "308": {
+   "name": "Chaos Finale: Find the Void Larva",
+   "page": "http://aqwwiki.wikidot.com/loremaster-maya-s-quests",
+   "checked": "20261223",
+   "season": "",
+   "months": [],
+   "closed": ""
+  },
+  "314": {
+   "name": "Yokai Isle: Time to Decorate",
+   "page": "http://aqwwiki.wikidot.com/ai-no-miko-s-quests",
+   "checked": "20261223",
+   "season": "",
+   "months": [],
+   "closed": ""
+  },
+  "317": {
+   "name": "Yokai Isle: Grime Time",
+   "page": "http://aqwwiki.wikidot.com/ai-no-miko-s-quests",
+   "checked": "20261223",
+   "season": "",
+   "months": [],
+   "closed": ""
+  },
+  "324": {
+   "name": "Darkovia",
+   "page": "http://aqwwiki.wikidot.com/safiria-s-quests",
+   "checked": "20261223",
+   "season": "",
+   "months": [],
+   "closed": ""
+  },
+  "341": {
+   "name": "Yokai Isle: Find Bingwen",
+   "page": "http://aqwwiki.wikidot.com/ai-no-miko-s-quests",
+   "checked": "20261223",
+   "season": "",
+   "months": [],
+   "closed": ""
+  },
+  "349": {
+   "name": "Newyear: Blockage",
+   "page": "http://aqwwiki.wikidot.com/lim-s-quests",
+   "checked": "20261223",
+   "season": "Newyear",
+   "months": [
+    12,
+    1
+   ],
+   "closed": ""
+  },
+  "350": {
+   "name": "Undead Invasion: Dusty Boost",
+   "page": "http://aqwwiki.wikidot.com/gravelyn-s-quests",
+   "checked": "20261223",
+   "season": "",
+   "months": [],
+   "closed": ""
+  },
+  "368": {
+   "name": "Mirror Realm: Invasion!",
+   "page": "http://aqwwiki.wikidot.com/mirror-drakath-s-quests",
+   "checked": "20261223",
+   "season": "",
+   "months": [],
+   "closed": ""
+  },
+  "391": {
+   "name": "Yokai Isle: Nope-perabo",
+   "page": "http://aqwwiki.wikidot.com/ai-no-miko-s-quests",
+   "checked": "20261223",
+   "season": "",
+   "months": [],
+   "closed": ""
+  },
+  "412": {
+   "name": "Lair: Shadefires of War",
+   "page": "http://aqwwiki.wikidot.com/galanoth-s-quests",
+   "checked": "20261223",
+   "season": "",
+   "months": [],
+   "closed": ""
+  },
+  "452": {
+   "name": "J6's Wedding: The Meat-eor (est) Surprise",
+   "page": "http://aqwwiki.wikidot.com/cysero-s-quests",
+   "checked": "20261223",
+   "season": "",
+   "months": [],
+   "closed": ""
+  },
+  "495": {
+   "name": "Alina's Quests: Glorified Pest Control",
+   "page": "http://aqwwiki.wikidot.com/alina-s-quests",
+   "checked": "20261223",
+   "season": "",
+   "months": [],
+   "closed": ""
+  },
+  "516": {
+   "name": "Yokai Isle: Eclipse Ascension Badge",
+   "page": "http://aqwwiki.wikidot.com/ai-no-miko-s-quests",
+   "checked": "20261223",
+   "season": "",
+   "months": [],
+   "closed": ""
+  },
+  "546": {
+   "name": "Love: Designer Scales",
+   "page": "http://aqwwiki.wikidot.com/big-daddy-s-quests",
+   "checked": "20261223",
+   "season": "Love",
+   "months": [
+    2
+   ],
+   "closed": ""
+  },
+  "564": {
+   "name": "J6's Wedding: The Ring's The Thing",
+   "page": "http://aqwwiki.wikidot.com/cysero-s-quests",
+   "checked": "20261223",
+   "season": "",
+   "months": [],
+   "closed": ""
+  },
+  "576": {
+   "name": "Sandsea: Eclipsed Memory",
+   "page": "http://aqwwiki.wikidot.com/zhoom-s-quests",
+   "checked": "20261223",
+   "season": "",
+   "months": [],
+   "closed": ""
+  },
+  "586": {
+   "name": "Love: Live Decor",
+   "page": "http://aqwwiki.wikidot.com/big-daddy-s-quests",
+   "checked": "20261223",
+   "season": "Love",
+   "months": [
+    2
+   ],
+   "closed": ""
+  },
+  "622": {
+   "name": "J6's Wedding: Forge Your 2025 ACs Gift",
+   "page": "http://aqwwiki.wikidot.com/cysero-s-quests",
+   "checked": "20261223",
+   "season": "",
+   "months": [],
+   "closed": ""
+  },
+  "624": {
+   "name": "Cornycopia: Magical Ladies",
+   "page": "http://aqwwiki.wikidot.com/oishii-s-quests",
+   "checked": "20261223",
+   "season": "",
+   "months": [],
+   "closed": ""
+  },
+  "634": {
+   "name": "Battleunder: Epic Hero Destiny Pet Choice",
+   "page": "http://aqwwiki.wikidot.com/yara-s-quests",
+   "checked": "20261223",
+   "season": "",
+   "months": [],
+   "closed": ""
+  },
+  "635": {
+   "name": "Battleunder: Epic Hero Doom Pet Choice",
+   "page": "http://aqwwiki.wikidot.com/yara-s-quests",
+   "checked": "20261223",
+   "season": "",
+   "months": [],
+   "closed": ""
+  },
+  "636": {
+   "name": "Battleunder: Epic Hero Chaos Pet Choice",
+   "page": "http://aqwwiki.wikidot.com/yara-s-quests",
+   "checked": "20261223",
+   "season": "",
+   "months": [],
+   "closed": ""
+  },
+  "639": {
+   "name": "Battleunder: Epic Hero of Destiny Pack Choice",
+   "page": "http://aqwwiki.wikidot.com/yara-s-quests",
+   "checked": "20261223",
+   "season": "",
+   "months": [],
+   "closed": ""
+  },
+  "640": {
+   "name": "Battleunder: Epic Hero of Doom Pack Choice",
+   "page": "http://aqwwiki.wikidot.com/yara-s-quests",
+   "checked": "20261223",
+   "season": "",
+   "months": [],
+   "closed": ""
+  },
+  "641": {
+   "name": "Battleunder: Epic Hero of Chaos Pack Choice",
+   "page": "http://aqwwiki.wikidot.com/yara-s-quests",
+   "checked": "20261223",
+   "season": "",
+   "months": [],
+   "closed": ""
+  },
+  "655": {
+   "name": "J6's Wedding: Forge Your 2026 ACs Gift",
+   "page": "http://aqwwiki.wikidot.com/cysero-s-quests",
+   "checked": "20261223",
+   "season": "",
+   "months": [],
+   "closed": ""
+  }
+ }
+}

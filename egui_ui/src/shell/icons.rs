@@ -18,6 +18,7 @@ pub const BUTTON: f32 = 26.0;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Icon {
     Bot,
+    Paw,
     Scripts,
     Follower,
     Combat,
@@ -104,6 +105,13 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             dot(10.0, 9.2);
             line(p(1.5, 8.5), p(1.5, 10.5));
             line(p(14.5, 8.5), p(14.5, 10.5));
+        }
+        Icon::Paw => {
+            circle(8.0, 10.6, 3.2);
+            circle(2.9, 7.4, 1.3);
+            circle(6.0, 3.6, 1.4);
+            circle(10.0, 3.6, 1.4);
+            circle(13.1, 7.4, 1.3);
         }
         Icon::Scripts => {
             poly(&[
@@ -421,7 +429,7 @@ pub fn row_icon_button(
 mod tests {
     use super::*;
 
-    const ALL: [Icon; 35] = [
+    const ALL: [Icon; 36] = [
         Icon::Sense,
         Icon::GearPicker,
         Icon::Book,
@@ -429,6 +437,7 @@ mod tests {
         Icon::Check,
         Icon::ChevronUp,
         Icon::Bot,
+        Icon::Paw,
         Icon::Scripts,
         Icon::Follower,
         Icon::Combat,

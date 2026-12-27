@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 #[derive(Default)]
 pub(crate) struct PacketSpam {
@@ -47,7 +47,7 @@ impl PacketSpam {
         let runner = bot.runner.clone();
         let running = self.running.clone();
         let logs = bot.logs.clone();
-        let spawned = std::thread::Builder::new()
+        let spawned = crate::clock::Builder::new()
             .name("grimlite-packet-spam".into())
             .spawn(move || {
                 let mut told = false;
@@ -57,7 +57,7 @@ impl PacketSpam {
                     // reset the 500 ms floor. Never hold the lock while sleeping.
                     let mut last = runner.last_repeating_packet.lock();
                     let wait =
-                        last.map_or(Duration::ZERO, |at| interval.saturating_sub(at.elapsed()));
+                        last.map_or(Duration::ZERO, |at| interval.saturating_sub(crate::clock::since(at)));
                     if !wait.is_zero() || runner.is_paused() {
                         drop(last);
                         let wait = if wait.is_zero() {
@@ -65,7 +65,7 @@ impl PacketSpam {
                         } else {
                             wait
                         };
-                        if cancelled.recv_timeout(wait).is_ok() {
+                        if crate::clock::recv_timeout(&cancelled, wait).is_ok() {
                             break;
                         }
                         continue;
@@ -73,7 +73,7 @@ impl PacketSpam {
                     if !running.load(Ordering::Acquire) || cancelled.try_recv().is_ok() {
                         break;
                     }
-                    *last = Some(Instant::now());
+                    *last = Some(crate::clock::now());
                     drop(last);
                     if !running.load(Ordering::Acquire) || cancelled.try_recv().is_ok() {
                         break;
@@ -98,7 +98,7 @@ impl PacketSpam {
     pub(crate) fn stop(&mut self) {
         if let Some((stop, thread)) = self.worker.take() {
             let _ = stop.send(());
-            let _ = thread.join();
+            let _ = crate::clock::join(thread);
         }
     }
 }
@@ -115,7 +115,7 @@ mod tests {
 
     #[test]
     fn repeating_send_can_read_its_reserved_time_without_blocking() {
-        struct Sink(std::sync::Weak<Bot>, mpsc::Sender<Option<Instant>>);
+        struct Sink(std::sync::Weak<Bot>, mpsc::Sender<Option<std::time::Instant>>);
         impl crate::capture::PacketSink for Sink {
             fn send_to_server(&self, _: Vec<u8>) -> Result<(), String> {
                 let bot = self.0.upgrade().unwrap();

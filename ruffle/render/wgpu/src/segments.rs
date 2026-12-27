@@ -10,10 +10,10 @@
 //! order, within the same frame.
 
 use crate::descriptors::Descriptors;
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
 use rayon::prelude::*;
 use std::cell::{Cell, RefCell};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
 
 // Per thread, not in the shared `Descriptors`: one thread renders one player, and several
 // players (on several threads) can share `Descriptors` (Ruffle's test runner does). A segment
@@ -104,7 +104,7 @@ pub fn cut_now(descriptors: &Descriptors, encoder: &mut wgpu::CommandEncoder) {
 }
 
 /// Finishes all pending segments followed by `tail` (the encoder still being recorded into),
-/// in parallel, returning the command buffers in recording order for a single submit.
+/// returning the command buffers in recording order for a single submit.
 ///
 /// Turu: past [`SEGMENTS_PER_SUBMIT`], the earlier segments are finished and submitted here,
 /// a batch at a time, in order; the last batch is returned. The staging belt must be finished
@@ -168,176 +168,23 @@ pub fn take_all(tail: wgpu::CommandEncoder) -> Vec<wgpu::CommandEncoder> {
     encoders
 }
 
+/// Finishes `encoders`, returning their command buffers in the same order.
+///
+/// On Apple silicon, one after another on the calling thread. Several threads end the frame
+/// sooner but cost far more CPU time (waking, yielding, and the driver's locks), and one
+/// thread is well inside the frame's time: the whole render takes 8-13 ms of the game's
+/// 41 ms in the live game. (The global pool is no good for it there anyway: its threads are
+/// utility class, which macOS keeps on the few efficiency cores.)
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub fn finish_encoders(encoders: Vec<wgpu::CommandEncoder>) -> Vec<wgpu::CommandBuffer> {
+    encoders.into_iter().map(|e| e.finish()).collect()
+}
+
 /// Finishes `encoders` in parallel, returning their command buffers in the same order.
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
 pub fn finish_encoders(encoders: Vec<wgpu::CommandEncoder>) -> Vec<wgpu::CommandBuffer> {
     if encoders.len() == 1 {
         return encoders.into_iter().map(|e| e.finish()).collect();
     }
-    if let Some(crew) = crew() {
-        return finish_with_crew(crew, encoders);
-    }
     encoders.into_par_iter().map(|e| e.finish()).collect()
-}
-
-/// On Apple silicon, the threads that help finish a frame. The global pool is no good for it
-/// there: it has a thread per core at utility class, for background tessellation, so macOS
-/// keeps all of them on the few efficiency cores, where the idle ones' yielding crowds out the
-/// ones encoding while the frame waits. The crew runs at the frame's own class instead and
-/// is sized to the performance cores of the chip. `RUFFLE_FRAME_CREW` sets the number of
-/// helpers; 0 goes back to the global pool.
-pub(crate) fn crew() -> Option<&'static rayon::ThreadPool> {
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    {
-        static CREW: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
-        CREW.get_or_init(|| {
-            let asked = std::env::var("RUFFLE_FRAME_CREW").ok();
-            let helpers = crew_size(asked.as_deref(), performance_cores());
-            (helpers > 0).then(|| build_crew(helpers)).flatten()
-        })
-        .as_ref()
-    }
-    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-    None
-}
-
-/// Helpers next to the thread that waits for the frame: one performance core is that thread's
-/// and one is left for the rest of the app.
-#[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    expect(dead_code)
-)]
-fn crew_size(asked: Option<&str>, performance_cores: usize) -> usize {
-    const MOST: usize = 5;
-    asked
-        .and_then(|n| n.parse().ok())
-        .filter(|n| *n <= 16)
-        .unwrap_or_else(|| performance_cores.saturating_sub(2).clamp(1, MOST))
-}
-
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-fn performance_cores() -> usize {
-    let mut cores: i32 = 0;
-    let mut size = size_of::<i32>();
-    unsafe extern "C" {
-        fn sysctlbyname(
-            name: *const std::ffi::c_char,
-            old: *mut std::ffi::c_void,
-            old_size: *mut usize,
-            new: *mut std::ffi::c_void,
-            new_size: usize,
-        ) -> i32;
-    }
-    // SAFETY: the value is an `int`, and `cores` and `size` outlive the call.
-    let result = unsafe {
-        sysctlbyname(
-            c"hw.perflevel0.physicalcpu".as_ptr(),
-            (&raw mut cores).cast(),
-            &raw mut size,
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    // Every M-series chip has at least four.
-    if result == 0 {
-        usize::try_from(cores).unwrap_or(4)
-    } else {
-        4
-    }
-}
-
-/// A crew of `helpers` threads at user-interactive class (public for the benchmark).
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-pub fn build_crew(helpers: usize) -> Option<rayon::ThreadPool> {
-    const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
-    unsafe extern "C" {
-        fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: i32) -> i32;
-    }
-    rayon::ThreadPoolBuilder::new()
-        .num_threads(helpers)
-        .thread_name(|i| format!("frame-crew-{i}"))
-        .start_handler(|_| {
-            // SAFETY: a libSystem scheduling hint for the calling thread.
-            let _ = unsafe { pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0) };
-        })
-        .build()
-        .inspect_err(|error| tracing::warn!("no frame crew: {error}"))
-        .ok()
-}
-
-/// Finishes `encoders` on this thread and the crew together, each taking the next one left, so
-/// the frame only ever waits for encoders already being finished.
-pub fn finish_with_crew(
-    crew: &rayon::ThreadPool,
-    encoders: Vec<wgpu::CommandEncoder>,
-) -> Vec<wgpu::CommandBuffer> {
-    let helpers = crew
-        .current_num_threads()
-        .min(encoders.len().saturating_sub(1));
-    in_turn(crew, helpers, encoders, |encoder| encoder.finish())
-}
-
-fn in_turn<T: Send, R: Send>(
-    crew: &rayon::ThreadPool,
-    helpers: usize,
-    items: Vec<T>,
-    work: impl Fn(T) -> R + Sync,
-) -> Vec<R> {
-    let slots: Vec<Mutex<(Option<T>, Option<R>)>> = items
-        .into_iter()
-        .map(|item| Mutex::new((Some(item), None)))
-        .collect();
-    let next = AtomicUsize::new(0);
-    let share = || {
-        while let Some(slot) = slots.get(next.fetch_add(1, Ordering::Relaxed)) {
-            let mut slot = slot.lock().expect("each slot is taken once");
-            let item = slot.0.take().expect("each slot is taken once");
-            slot.1 = Some(work(item));
-        }
-    };
-    crew.in_place_scope(|scope| {
-        for _ in 0..helpers {
-            scope.spawn(|_| share());
-        }
-        share();
-    });
-    slots
-        .into_iter()
-        .map(|slot| {
-            slot.into_inner()
-                .expect("no panic")
-                .1
-                .expect("every slot was done")
-        })
-        .collect()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_crew_keeps_the_order_and_does_each_item_once() {
-        let crew = rayon::ThreadPoolBuilder::new()
-            .num_threads(3)
-            .build()
-            .unwrap();
-        for count in [0, 1, 2, 3, 40] {
-            let done = in_turn(&crew, 3, (0..count).collect(), |n: usize| {
-                std::thread::sleep(std::time::Duration::from_micros((n % 7) as u64 * 50));
-                n * 2
-            });
-            assert_eq!(done, (0..count).map(|n| n * 2).collect::<Vec<_>>());
-        }
-    }
-
-    #[test]
-    fn the_crew_fits_every_m_series_chip() {
-        // Performance cores: base chips 4, then Pro, Max and Ultra.
-        for (cores, helpers) in [(4, 2), (6, 4), (8, 5), (12, 5), (24, 5), (0, 1)] {
-            assert_eq!(crew_size(None, cores), helpers);
-        }
-        assert_eq!(crew_size(Some("0"), 12), 0);
-        assert_eq!(crew_size(Some("3"), 12), 3);
-        assert_eq!(crew_size(Some("many"), 12), 5);
-    }
 }

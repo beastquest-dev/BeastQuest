@@ -1,0 +1,8 @@
+{
+  "name": "beastquest-release-bot",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Posts each BeastQuest release in the Discord server.",
+  "scripts": { "test": "bun test" }
+}

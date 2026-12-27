@@ -766,7 +766,9 @@ fn a_proxy_asked_for_after_a_direct_start_gets_a_checked_gate() {
 #[test]
 fn a_leak_after_a_pass_is_caught_before_a_new_connection_uses_it() {
     let w = world(ELSEWHERE);
-    let rig = rig(Some(w.socks.url()), true, None, &w.settings(), |c| c.fresh_for = Duration::from_millis(300));
+    // Long enough that a busy machine still makes the first connection on a fresh pass.
+    let fresh_for = Duration::from_secs(3);
+    let rig = rig(Some(w.socks.url()), true, None, &w.settings(), |c| c.fresh_for = fresh_for);
     rig.gate.start_background();
     wait_until("the first pass", || rig.gate.phase() == Phase::Safe);
     let client = rig.gate.client_proxy().unwrap();
@@ -776,7 +778,7 @@ fn a_leak_after_a_pass_is_caught_before_a_new_connection_uses_it() {
 
     // The route starts leaking; the timer is an hour away.
     w.exit4.set_ip(HOME);
-    std::thread::sleep(Duration::from_millis(400));
+    std::thread::sleep(fresh_for + Duration::from_millis(100));
     assert!(
         socks_connect(&client, GAME_HOST, GAME_PORT).is_err(),
         "a new connection after the pass went stale must wait for a check"
@@ -1376,6 +1378,10 @@ fn gate_use_offenders(files: &[(String, String)]) -> Vec<String> {
                 // prove a helper's connects fail. So it cannot reach around the proxy.
                 "bot/src/control/launcher.rs" => program == "&self.config.sandbox_exec",
                 "bot/src/control/helper_cache.rs" => program == "&step.sandbox_exec",
+                // Linux box mode replaces itself only after both mandatory filters.
+                "bot/src/control/helper_sandbox_linux.rs" => program == "&plan.program"
+                    && fn_body(text, "enter").split_once("enforce(abi(), || files(&plan), filter::install, self_check)?")
+                        .is_some_and(|(before, after)| !before.contains("Command::new(") && after.contains("Command::new(&plan.program)")),
                 "bot/src/control/launcher_tests.rs" => program == "helper_sandbox::SANDBOX_EXEC",
                 _ => false,
             };
@@ -1768,7 +1774,7 @@ fn the_source_scans_catch_what_they_name() {
         ),
         (
             "OpenH264 always direct",
-            broken("app/src/player.rs", &format!("if grimlite_bot::privacy::outside_proxy_allowed() {{"), "if true {"),
+            broken("app/src/player.rs", "if grimlite_bot::privacy::outside_proxy_allowed() {", "if true {"),
         ),
         (
             "OpenH264 loaded without the pinned fetch",

@@ -213,7 +213,7 @@ fn a_recovery_with_a_refused_route_sends_no_logout_and_no_login() {
     bot.set_host(Arc::new(Hooked(Arc::downgrade(&bot), running.clone(), move |_: &Bot, _: &AtomicBool, name: &str| {
         log.lock().push(name.to_string());
     })));
-    bot.relogin.stand_in_gate(rig.gate.clone());
+    bot.relogin.stand_in_gate(rig.gate);
     with_relogin(&bot);
     let ended = recover_by_relog(&bot, &running, &owner_run(Rights::of(&[Right::Login])));
     let Relog::Failed(RunOutcome::LoginFailed, why) = ended else { panic!("the run did not end as a failed login") };

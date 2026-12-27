@@ -4,12 +4,13 @@
 use crate::home_path::HomeDisplay;
 use super::caps::{Cap, Caps, Role};
 use super::catalogue::{self, CommandSpec, Reach, RunsOn};
+use super::events::{BotEvent, EventKind};
 use super::flash_allow;
 use super::permit::{self, Denied, IssuedBy, Permit, Right, Rights, SwitchId};
 use super::perf::{PerfBefore, PerfField, PerfLog};
 use super::protocol::{ControlError, ErrorCode, Params};
 use super::registry::TabRegistry;
-use super::{actions, guard, redact, script_cmds, state_view};
+use super::{actions, aio_cmd, guard, redact, relogin_cmd, script_cmds, state_view};
 use super::server::NoteBudget;
 use crate::Bot;
 use crate::drop_filter::{DropFilter, FilterSource};
@@ -23,9 +24,9 @@ use crate::script_library::state::ScriptsState;
 use crate::script_library::{self, Category, Filter, Library, ScriptFormat};
 use parking_lot::{Mutex, RwLock};
 use serde_json::{Map, Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -263,6 +264,18 @@ impl ControlHost {
     }
 }
 
+/// How many runs [`ControlHost::note_unsent`] remembers, and how many names it logs for each.
+const UNSENT_RUNS: usize = 16;
+const UNSENT_NAMES: usize = 20;
+
+/// The name of a game message (`%xt%zm%<name>%...`), and nothing else of it. The text comes from a
+/// script, so a name that does not look like one is not repeated.
+fn message_name(packet: &str) -> String {
+    let name = packet.strip_prefix("%xt%zm%").and_then(|rest| rest.split('%').next()).unwrap_or("");
+    let plain = (1..=32).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_alphanumeric());
+    if plain { name.to_owned() } else { "a message without a clear name".to_owned() }
+}
+
 /// Everything the control server shares with the app.
 pub struct ControlHost {
     pub registry: Arc<TabRegistry>,
@@ -275,16 +288,20 @@ pub struct ControlHost {
     switch: SwitchId,
     library_root: PathBuf,
     scripts_state_path: PathBuf,
-    library_cache: Mutex<Option<([Option<(SystemTime, u64)>; 3], Arc<Library>)>>,
+    library_cache: Mutex<Option<CachedLibrary>>,
     /// What agents started with the risky switch on, taken back when it goes off.
     grants: Mutex<RiskyGrants>,
     /// Each connection's line allowance for the Script log, by session id.
     note_budgets: Mutex<HashMap<u64, Weak<Mutex<NoteBudget>>>>,
+    /// The names of the game messages a script run asked to send without the right to, by run.
+    unsent: Mutex<VecDeque<(String, Vec<String>)>>,
     /// One hold or release at a time, from its first change to its answer's last check, so a
     /// cancelled one is taken back before the next begins.
     pub(super) hold_gate: Mutex<()>,
     /// Events that belong to no tab (`control::app_events`); the control server subscribes.
     app_events: Arc<super::events::EventHub>,
+    /// This host, for work that goes on after the command that started it was answered.
+    me: OnceLock<Weak<ControlHost>>,
 }
 
 /// Lasting things an agent started that only the owner's risky switch allowed.
@@ -310,9 +327,25 @@ impl ControlHost {
             library_cache: Mutex::new(None),
             grants: Mutex::new(RiskyGrants::default()),
             note_budgets: Mutex::new(HashMap::new()),
+            unsent: Mutex::default(),
             hold_gate: Mutex::new(()),
             app_events: Arc::new(super::events::EventHub::default()),
+            me: OnceLock::new(),
         }
+    }
+
+    /// Tells the host the handle that owns it. `aio.start` needs it.
+    pub fn owned_by(&self, me: &Arc<Self>) {
+        let _ = self.me.set(Arc::downgrade(me));
+    }
+
+    pub(super) fn handle(&self) -> Option<Weak<Self>> {
+        self.me.get().cloned()
+    }
+
+    /// AI Control is off, so an agent starts nothing.
+    pub(super) fn agents_are_off(&self) -> bool {
+        self.agents_off.load(Ordering::Acquire)
     }
 
     /// The app's own paths: the Scripts library and its state file, and the app's event hub
@@ -393,6 +426,31 @@ impl ControlHost {
             bot.logs.push_script(format!("{dropped} script lines were dropped (too many at once)"));
         }
         bot.logs.push_script(line);
+    }
+
+    /// Says in the Script log which game message a run could not send: its name only, once per run.
+    pub(super) fn note_unsent(&self, session: &Session, params: &Value) {
+        let Some(permit) = &session.permit else { return };
+        let Ok((_, bot)) = self.registry.resolve(None, session.default_tab) else { return };
+        let name = message_name(params.get("packet").and_then(Value::as_str).unwrap_or(""));
+        let mut unsent = self.unsent.lock();
+        let at = match unsent.iter().position(|(run, _)| run == permit.run_id()) {
+            Some(at) => at,
+            None => {
+                if unsent.len() >= UNSENT_RUNS {
+                    unsent.pop_front();
+                }
+                unsent.push_back((permit.run_id().to_owned(), Vec::new()));
+                unsent.len() - 1
+            }
+        };
+        let names = &mut unsent[at].1;
+        if names.len() >= UNSENT_NAMES || names.contains(&name) {
+            return;
+        }
+        names.push(name.clone());
+        drop(unsent);
+        bot.logs.push_script(format!("Not sent in this run: {name}"));
     }
 
     fn revoke_risky_grants(&self, why: &str) {
@@ -557,7 +615,7 @@ pub struct Call<'a> {
 pub fn authorize(host: &ControlHost, session: &Session, spec: &CommandSpec) -> Result<(), ControlError> {
     if session.role == Role::Script && !spec.reach.helper_allowed() {
         let why = match spec.reach {
-            Reach::Run => "a launched script may not start, load, pause, stop or approve a run, or load code",
+            Reach::Run => "a launched script may not start, load, pause, stop or approve a run, load code or log in",
             Reach::Outside => "a launched script works only inside its own tab's game",
             _ => "this command is not open to launched scripts",
         };
@@ -617,6 +675,7 @@ pub fn run_command(host: &ControlHost, session: &Session, call: &Call<'_>) -> Re
     p.only(&call.spec.param_names())?;
     check_game_names(call.params)?;
     match call.spec.runs_on {
+        RunsOn::Engine if call.spec.id == "wiki.look" => super::wiki_cmd::look(&p.str("query")?),
         RunsOn::Server => Err(ControlError::new(
             ErrorCode::Internal,
             format!("{} is answered by the server", call.spec.id),
@@ -651,7 +710,7 @@ fn check_game_names(params: &Value) -> Result<(), ControlError> {
         let ok = |s: &str| match key.as_str() {
             "map" => !s.is_empty() && is_place_name(s, 64),
             "cell" | "pad" => is_place_name(s, 32),
-            "monster" | "item" | "items" | "name" | "keep" | "reject" => is_thing_name(s),
+            "monster" | "item" | "items" | "name" | "keep" | "reject" | "server" => is_thing_name(s),
             _ => true,
         };
         let bad = match value {
@@ -820,7 +879,7 @@ pub(crate) fn refuse_while_cs_runs(bot: &Arc<Bot>) -> Result<(), ControlError> {
     Ok(())
 }
 
-fn need_login(bot: &Bot) -> Result<(), ControlError> {
+pub(super) fn need_login(bot: &Bot) -> Result<(), ControlError> {
     if !bot.is_game_loaded() && bot.flash().is_none() {
         return Err(ControlError::new(ErrorCode::NoGame, "the game is not loaded in this tab"));
     }
@@ -860,7 +919,7 @@ fn send_fixed(bot: &Bot, session: &Session, packet: &str, to_server: bool) -> Re
 
 /// Runs `f` with a command context like the `.gbot` runner's, whose `running` flag is the
 /// request's own: a cancel, timeout or stop ends the command at its next check.
-fn with_ctx<R>(
+pub(crate) fn with_ctx<R>(
     bot: &Bot,
     run: &AtomicBool,
     config: BotConfig,
@@ -904,6 +963,101 @@ fn fight_config(bot: &Bot, keep: Option<&str>) -> BotConfig {
     cfg
 }
 
+/// Whether a monster name from a fight command picks this monster, by the rules the game's
+/// own attack uses: `*` or nothing is any, `id:N` is the map id, else part of the name.
+fn monster_matches(wanted: &str, mon_map_id: i64, name: &str) -> bool {
+    let wanted = wanted.trim().to_lowercase();
+    if let Some(id) = ["id'", "id.", "id:", "id-"].iter().find_map(|p| wanted.strip_prefix(p)) {
+        return id.trim().parse() == Ok(mon_map_id);
+    }
+    wanted.is_empty() || wanted == "*" || name.to_lowercase().contains(&wanted)
+}
+
+/// The script library with the size and time of each file it was read from.
+type CachedLibrary = ([Option<(SystemTime, u64)>; 3], Arc<Library>);
+
+/// Removes the fight's event listener, also when the fight panics.
+struct Listening<'a>(&'a Bot, u64);
+
+impl Drop for Listening<'_> {
+    fn drop(&mut self) {
+        self.0.events.unsubscribe(self.1);
+    }
+}
+
+/// Runs a control fight and tells why it did not happen: `None` once a matching monster died in
+/// the player's cell during it. It only watches; the fighting is the script command's own.
+fn fight(
+    bot: &Bot,
+    run: &AtomicBool,
+    limit: Duration,
+    config: BotConfig,
+    cmd: BotCommand,
+    monster: &str,
+    hunt: bool,
+) -> Result<Option<&'static str>, ControlError> {
+    let started = Instant::now();
+    let dead = || bot.read_player(|p| p.max_hp > 0 && (!p.alive || p.hp <= 0));
+    // Answer before the call's own time limit does, so the caller learns why.
+    let wait = limit.saturating_sub(Duration::from_secs(2).min(limit / 4));
+    while dead() && run.load(Ordering::Acquire) {
+        if started.elapsed() >= wait {
+            return Ok(Some("the character is dead and did not respawn in time"));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let wanted = with_ctx(bot, run, config.clone(), |ctx| ctx.resolve_name(monster))?;
+    let absent = if hunt { "no such monster on this map" } else { "no such monster in this cell" };
+    let cell = bot.read_player(|p| p.cell.clone());
+    let present = {
+        let monsters = bot.state.monsters.read();
+        // A list without names (or none yet) proves nothing: let the fight try.
+        monsters.is_empty()
+            || monsters.iter().any(|m| m.name.is_empty())
+            || monsters.iter().any(|m| {
+                (hunt || m.cell.eq_ignore_ascii_case(&cell)) && monster_matches(&wanted, i64::from(m.mon_map_id), &m.name)
+            })
+    };
+    if !present {
+        return Ok(Some(absent));
+    }
+
+    let killed = Arc::new(AtomicBool::new(false));
+    let died = Arc::new(AtomicBool::new(false));
+    let sink = {
+        let (killed, died, wanted) = (killed.clone(), died.clone(), wanted);
+        let player = bot.state.clone();
+        move |event: &BotEvent| match event.kind {
+            EventKind::PlayerDied => died.store(true, Ordering::Release),
+            EventKind::MonsterKilled => {
+                let text = |key: &str| event.data.get(key).and_then(Value::as_str).unwrap_or("");
+                let id = event.data.get("mon_map_id").and_then(Value::as_i64).unwrap_or(0);
+                if monster_matches(&wanted, id, text("name"))
+                    && player.player.read().cell.eq_ignore_ascii_case(text("cell"))
+                {
+                    killed.store(true, Ordering::Release);
+                }
+            }
+            _ => {}
+        }
+    };
+    let mask = EventKind::MonsterKilled.bit() | EventKind::PlayerDied.bit();
+    let _listening = Listening(bot, bot.events.subscribe(mask, Arc::new(sink)));
+    run_one(bot, run, config, cmd)?;
+
+    Ok(if killed.load(Ordering::Acquire) {
+        None
+    } else if !run.load(Ordering::Acquire) {
+        Some("stopped")
+    } else if died.load(Ordering::Acquire) || dead() {
+        Some("the character died")
+    } else if !bot.is_logged_in() {
+        Some("the character logged out")
+    } else {
+        Some("no matching monster died")
+    })
+}
+
 pub(crate) fn run_one(bot: &Bot, run: &AtomicBool, config: BotConfig, cmd: BotCommand) -> Result<(), ControlError> {
     with_ctx(bot, run, config, |ctx| {
         commands::execute_command(ctx, &cmd);
@@ -916,12 +1070,8 @@ pub(crate) fn run_one(bot: &Bot, run: &AtomicBool, config: BotConfig, cmd: BotCo
 /// so the steps of the scripts their `LoadBot` steps start count too. The owner's approval gate
 /// reads the same children; this decides which capabilities the session needs.
 fn run_report(config: &BotConfig, path: Option<&Path>) -> Result<ScriptReport, ControlError> {
-    let raw = config
-        .to_gbot_json()
-        .map_err(|e| ControlError::new(ErrorCode::Internal, format!("could not read the steps back: {e}")))?;
-    Ok(match path {
-        Some(p) => risk::analyze_gbot_from(&raw, p),
-        None => risk::analyze_gbot_text(&raw),
+    risk::analyze_config(config, path).map_err(|e| {
+        ControlError::new(ErrorCode::Internal, format!("could not read the steps back: {e}"))
     })
 }
 
@@ -978,6 +1128,18 @@ fn check_script_caps(report: &ScriptReport, caps: Caps) -> Result<(), ControlErr
 /// checked against [`loaded_run_report`] of what is loaded at that moment, then the owner's
 /// approval gate runs.
 fn start_checked(host: &ControlHost, session: &Session, bot: &Arc<Bot>) -> Result<(), ControlError> {
+    start_checked_without(host, session, bot, Rights::NONE, None)
+}
+
+/// [`start_checked`] for a run that never holds the rights in `held_back`, whatever the session
+/// may do.
+pub(super) fn start_checked_without(
+    host: &ControlHost,
+    session: &Session,
+    bot: &Arc<Bot>,
+    held_back: Rights,
+    class: Option<&crate::aio::classes::ClassStart>,
+) -> Result<(), ControlError> {
     check_script_caps(&loaded_run_report(bot)?, host.effective_caps(session))?;
     // Asked again on the very steps that run, once the run has its permit.
     let still = |run: &Starting<'_>| host.admit_run(bot, session, run).map_err(|e| e.message);
@@ -993,11 +1155,11 @@ fn start_checked(host: &ControlHost, session: &Session, bot: &Arc<Bot>) -> Resul
             .filter(|cap| !caps.has(**cap))
             .filter_map(|cap| right_of(*cap))
             .filter(|right| *right != Right::Plugins)
-            .fold(Rights::NONE, Rights::with)
+            .fold(held_back, Rights::with)
     } else {
-        Rights::NONE
+        held_back
     };
-    start_gated(bot, Starter { origin: crate::engine::run_record::RunOrigin::Agent, by, withheld, still: Some(&still) })
+    start_gated(bot, Starter { class, origin: crate::engine::run_record::RunOrigin::Agent, by, withheld, still: Some(&still) })
 }
 
 /// Whether `run_id` is the run going on in the tab now.
@@ -1075,7 +1237,7 @@ fn load_for_agent(bot: &Bot, path: &Path, raw: &str, approved: bool) -> Result<(
             left_off.follow = cfg.follow_check && !cfg.follow_name.trim().is_empty() && !same;
             cfg.follow_check = own.follow_enabled;
             if own.follow_enabled {
-                cfg.follow_name = own.follow_player.clone();
+                cfg.follow_name = own.follow_player;
             }
         }
     })?;
@@ -1576,9 +1738,29 @@ fn run_engine(
             bot.set_bot_paused(paused);
             Ok(json!({"paused": bot.runner.is_paused()}))
         }
+        "aio.state" => aio_cmd::state(bot),
+        "aio.goals.set" => aio_cmd::set_goals(bot, p),
+        "aio.start" => aio_cmd::start(host, session, bot),
+        "aio.stop" => aio_cmd::stop(bot),
         "bot.stop" => {
+            bot.aio.stop(bot);
             bot.stop_bot_because(crate::engine::run_record::RunOutcome::StoppedByOwner, "Stopped by a control client.");
             Ok(json!({"running": false}))
+        }
+        "session.relogin" => {
+            // Taken before the switch is read, so turning AI Control off in between still ends it.
+            let ticket = permit::ticket();
+            let by = match session.role {
+                Role::Agent if host.agents_off.load(Ordering::Acquire) => {
+                    return Err(ControlError::new(ErrorCode::Refused, "AI Control was turned off"));
+                }
+                Role::Agent => IssuedBy::Agent(host.switch),
+                Role::Script => IssuedBy::Owner,
+            };
+            let server = p.opt_str("server")?;
+            let server =
+                relogin_cmd::relog(bot, by, ticket, server.as_deref(), &|| run.load(Ordering::Acquire))?;
+            Ok(json!({"logged_in": true, "server": server, "untrusted_paths": ["/server"]}))
         }
         "map.join" => {
             need_login(bot)?;
@@ -1650,24 +1832,30 @@ fn run_engine(
             let qty = p.opt_i64("qty")?.unwrap_or(1).max(1);
             let temp = p.bool_or("temp", false)?;
             let cmd = match &item {
-                Some(item) => BotCommand::KillFor {
-                    monster,
-                    item_name: item.clone(),
-                    quantity: qty.to_string(),
-                    is_temp: temp,
-                    hunt,
-                },
-                None => BotCommand::Kill { monster, hunt },
+                Some(item) => BotCommand::KillFor { monster: monster.clone(), item_name: item.clone(), quantity: qty.to_string(), is_temp: temp, hunt, quest_id: 0 },
+                None => BotCommand::Kill { monster: monster.clone(), hunt },
             };
             let keep = item.as_deref().filter(|_| !temp);
-            run_one(bot, run, fight_config(bot, keep), cmd)?;
-            Ok(match item {
+            let held = || item.as_deref().is_some_and(|item| i64::from(bot.state.item_qty(0, item, temp)) >= qty);
+            // Already holding the item: the command does not fight, so nothing to wait for.
+            let why = if held() {
+                run_one(bot, run, fight_config(bot, keep), cmd)?;
+                None
+            } else {
+                fight(bot, run, call.timeout, fight_config(bot, keep), cmd, &monster, hunt)?
+            };
+            let (done, mut answer) = match &item {
                 Some(item) => {
-                    let have = bot.state.item_qty(0, &item, temp);
-                    json!({"item": item, "item_qty": have, "done": i64::from(have) >= qty})
+                    let have = bot.state.item_qty(0, item, temp);
+                    (i64::from(have) >= qty, json!({"item": item, "item_qty": have}))
                 }
-                None => json!({"done": true}),
-            })
+                None => (why.is_none(), json!({})),
+            };
+            answer["done"] = json!(done);
+            if !done {
+                answer["reason"] = json!(why.unwrap_or("the fight ended before the item was collected"));
+            }
+            Ok(answer)
         }
         "combat.skill" => {
             need_login(bot)?;
@@ -2029,7 +2217,7 @@ fn run_engine(
             if labels.is_some() && p.get("buttons").is_some() {
                 return Err(ControlError::bad_request("give `buttons` or `labels`, not both"));
             }
-            let timeout = question_timeout(&p)?;
+            let timeout = question_timeout(p)?;
             if let Some(labels) = labels {
                 let labels = super::prompt::clean_labels(&labels)?;
                 let line = question_line("[Script message]", &text);
@@ -2057,7 +2245,7 @@ fn run_engine(
             let text = super::prompt::clean_text(&p.str("text")?)?;
             let numeric = p.bool_or("numeric", false)?;
             let default = super::prompt::clean_default(p.opt_str("default")?.as_deref(), numeric)?;
-            let timeout = question_timeout(&p)?;
+            let timeout = question_timeout(p)?;
             // The question goes to the log with addresses hidden; the typed answer never does.
             let line = question_line("[Script question]", &text);
             let spec = super::prompt::InputSpec { numeric, default };

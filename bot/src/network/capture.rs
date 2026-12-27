@@ -353,11 +353,10 @@ impl CaptureProxy {
     /// display change only: a badge the server refuses is gone again after a relog.
     pub fn send_to_server_and_refresh(&self, packet: &str) -> Result<(), String> {
         self.send_to_server(packet)?;
-        if let Some(update) = badge_update(packet) {
-            if let Err(e) = self.send_to_client(&update) {
+        if let Some(update) = badge_update(packet)
+            && let Err(e) = self.send_to_client(&update) {
                 tracing::debug!("badge refresh not shown: {e}");
             }
-        }
         Ok(())
     }
 

@@ -354,7 +354,7 @@ impl MaidEngine {
                     .or_insert(1);
                 match trigger.parity {
                     TriggerParity::Odd => *count % 2 == 1,
-                    TriggerParity::Even => *count % 2 == 0,
+                    TriggerParity::Even => (*count).is_multiple_of(2),
                     TriggerParity::Any => unreachable!(),
                 }
             }
@@ -598,8 +598,8 @@ impl MaidEngine {
                     self.goto_fail_count.store(0, Ordering::Release);
                     // Match `MaidRemake.cs::chaseTargetCell`: if master is in the same room but a
                     // different cell (e.g. idle when Maid started), jump to master's cell once.
-                    if !is_player_in_my_cell(&flash, &target_player) {
-                        if let Some((t_cell, t_pad)) = get_target_cell_pad(&flash, &target_player)
+                    if !is_player_in_my_cell(&flash, &target_player)
+                        && let Some((t_cell, t_pad)) = get_target_cell_pad(&flash, &target_player)
                             && !t_cell.eq_ignore_ascii_case(&snap.cell)
                         {
                             if snap.state == 2 {
@@ -613,7 +613,6 @@ impl MaidEngine {
                             std::thread::sleep(Duration::from_millis(800));
                             continue;
                         }
-                    }
                 }
             }
 
@@ -754,13 +753,12 @@ impl MaidEngine {
             }
 
             // 9. Aura-aware SpecialCombo for presets (CSH, AI, AM, AP)
-            if let Some(combo_skill) = self.pick_special_combo_skill(&flash, cfg.class_preset) {
-                if is_skill_ready(&flash, combo_skill) {
+            if let Some(combo_skill) = self.pick_special_combo_skill(&flash, cfg.class_preset)
+                && is_skill_ready(&flash, combo_skill) {
                     let _ = flash.call_bool("useSkill", &[FlashArg::from(combo_skill)]);
                     std::thread::sleep(Duration::from_millis(cfg.skill_delay.max(80) as u64));
                     continue;
                 }
-            }
 
             // 9. Normal skill rotation
             let skills = cfg.parsed_skills();
@@ -1058,8 +1056,10 @@ mod tests {
 
     #[test]
     fn special_anim_suffix_1_odd_and_2_even() {
-        let mut cfg = MaidConfig::default();
-        cfg.special_msg = "gathers|1, sun converges|2, shattering".to_string();
+        let cfg = MaidConfig {
+            special_msg: "gathers|1, sun converges|2, shattering".to_string(),
+            ..Default::default()
+        };
         let triggers = cfg.parsed_special_triggers();
         assert_eq!(triggers.len(), 3);
         assert_eq!(triggers[0].text, "gathers");

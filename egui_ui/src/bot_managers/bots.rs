@@ -635,7 +635,7 @@ fn sync_custom_bots_mirror(_src_root: &Path, files: &[DiskBotFile]) {
 fn scan_disk_bots_checked(root: &Path) -> std::io::Result<Vec<DiskBotFile>> {
     let mut out = Vec::new();
     collect_disk_bots(root, root, &mut out)?;
-    out.sort_by(|a, b| a.rel_path.to_lowercase().cmp(&b.rel_path.to_lowercase()));
+    out.sort_by_key(|a| a.rel_path.to_lowercase());
     Ok(out)
 }
 
@@ -908,7 +908,7 @@ impl PictBuilder {
     }
 
     fn flush_hex(&mut self) {
-        for pair in self.hex_buf.chunks_exact(2) {
+        for pair in self.hex_buf.as_chunks::<2>().0 {
             if let Ok(s) = std::str::from_utf8(pair)
                 && let Ok(b) = u8::from_str_radix(s, 16)
             {
@@ -983,12 +983,10 @@ fn parse_rtf_blocks(rtf: &str, default_color: Color32) -> Vec<RtfBlock> {
                     && bytes[i] == b'\\'
                     && bytes[i + 1] == b'*'
                 {
-                    if bytes[i + 2..].starts_with(b"\\shppict") {
-                        i += 2;
-                    } else {
+                    if !bytes[i + 2..].starts_with(b"\\shppict") {
                         skip_depth = Some(depth);
-                        i += 2;
                     }
+                    i += 2;
                 }
             }
             b'}' => {

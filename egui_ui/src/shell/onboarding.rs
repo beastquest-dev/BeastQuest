@@ -16,6 +16,7 @@ use grimlite_bot::home_path::HomeDisplay;
 use super::layout::{self, LayoutState, SETUP_VERSION};
 use super::tour;
 use crate::ai_control::{ControlAction, ControlBridge};
+use crate::system::THIS_COMPUTER;
 use crate::theme::{self, Palette, Radius, Space, Type};
 use egui::{Context, CornerRadius, Id, RichText, Stroke};
 use std::collections::BTreeSet;
@@ -897,7 +898,7 @@ fn page_connection(ui: &mut egui::Ui, session: &mut SetupSession) {
 fn page_ai_control(ui: &mut egui::Ui, session: &mut SetupSession, store: &dyn SetupStore) {
     body(
         ui,
-        "Programs you run on this Mac (beastquest-cli, an AI agent, the C# script helper) can read the game state and play for you. It listens on a private file socket only, never on the network. Logging in is never possible through it.",
+        &format!("Programs you run on {THIS_COMPUTER} (beastquest-cli, an AI agent, the C# script helper) can read the game state and play for you. It listens on a private file socket only, never on the network. It never sees a password. It can log a tab back in, but only on the character that tab played last."),
     );
     match &mut session.values.ai_control {
         Some(on) => {

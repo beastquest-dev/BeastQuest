@@ -1113,7 +1113,7 @@ fn repaired_files_are_their_originals_less_the_removed_steps() {
             Edit::BlankedSteps(steps) => {
                 let cfg = BotConfig::from_gbot_json(&text)
                     .unwrap_or_else(|e| panic!("{}: {e}", repair.file));
-                let mut original = text.clone();
+                let mut original = text;
                 for (step, packet, delay) in *steps {
                     assert!(
                         matches!(&cfg.commands[step - 1], BotCommand::Blank { text } if text == REMOVED_STEP_TEXT),

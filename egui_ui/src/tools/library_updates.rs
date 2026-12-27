@@ -5,6 +5,7 @@
 //! press, the window says first whether that goes through the proxy or straight to GitHub, and a failed download leaves the library as it was. Whether a
 //! downloaded script asks before its first run is the gate's call (`gate::asks`).
 
+use crate::system::{THIS_COMPUTER, this_computer};
 use crate::{show_detached_window_sized, theme};
 use egui::{Context, RichText, Ui};
 use grimlite_bot::script_library::update::{
@@ -190,7 +191,7 @@ impl UpdatesWindow {
             muted(ui, "These public GitHub repositories hold scripts written by other players. Nothing downloads until you press a button. A script starts as soon as you press Run; open it in Farm first to see what it does.");
             ui.add_space(theme::Space::XS);
             match &way {
-                PressWay::Direct => ui.label("No proxy is set, so a download goes straight from this Mac to GitHub."),
+                PressWay::Direct => ui.label(this_computer!("No proxy is set, so a download goes straight from ", " to GitHub.")),
                 PressWay::Proxy => ui.label("Downloads go through your proxy."),
                 PressWay::Refused(why) => ui.label(RichText::new(why).color(theme::Palette::WARNING)),
             };
@@ -409,7 +410,7 @@ fn done_text(r: &UpdateReport) -> String {
         format!("{} updated: {} changed, {} added, {} unchanged.", r.repo, r.updated, r.added, r.unchanged)
     };
     if !r.kept_edited.is_empty() {
-        msg.push_str(&format!(" {} file(s) already on this Mac were different and were kept as they are.", r.kept_edited.len()));
+        msg.push_str(&format!(" {} file(s) already on {THIS_COMPUTER} were different and were kept as they are.", r.kept_edited.len()));
     }
     if r.gone_upstream > 0 {
         msg.push_str(&format!(" {} file(s) are gone from the source and were kept.", r.gone_upstream));
@@ -512,7 +513,7 @@ mod tests {
         h.get_by_label("Downloads go through your proxy.");
         h.state_mut().way = || PressWay::Direct;
         h.run_steps(2);
-        h.get_by_label_contains("straight from this Mac to GitHub");
+        h.get_by_label_contains(this_computer!("straight from ", " to GitHub"));
         assert_eq!(opened.load(Ordering::SeqCst), 0, "looking opened the network");
         assert!(!root.exists());
 
@@ -535,7 +536,7 @@ mod tests {
         let lib = Library::load_from(&root, None).unwrap();
         assert_eq!((lib.entries.len(), lib.sources[0].repo.as_str()), (1, update::OFFERED[0].repo));
         assert!(h.state().changed, "the library reloads");
-        h.state_mut().installed = lib.sources.clone();
+        h.state_mut().installed = lib.sources;
         h.run_steps(2);
         assert_eq!(h.get_all_by_label("Download").count(), update::OFFERED.len() - 1);
         h.get_by_label_contains("In your library");

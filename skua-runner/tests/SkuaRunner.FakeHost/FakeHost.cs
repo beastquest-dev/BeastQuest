@@ -474,6 +474,13 @@ public sealed class FakeHost : IDisposable
             reply["ok"] = false;
             reply["error"] = new JsonObject { ["code"] = "stopped", ["message"] = "the script was stopped" };
         }
+        catch (Exception e)
+        {
+            // A fault in the fake itself must not take the test process down with it.
+            BadRequests.Enqueue($"{op}: fake host fault: {e}");
+            reply["ok"] = false;
+            reply["error"] = new JsonObject { ["code"] = "internal", ["message"] = e.Message };
+        }
         finally
         {
             _inFlight.TryRemove(id, out _);

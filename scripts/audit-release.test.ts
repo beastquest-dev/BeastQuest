@@ -7,7 +7,7 @@
 import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import {
   type AuditOptions,
   type CheckResult,
@@ -23,9 +23,11 @@ import {
   listBundle,
   lzmaSwfOffsets,
   printableStrings,
+  embeddedGzips,
   signatureHashRanges,
   utf16Strings,
 } from "./audit-release.ts";
+import { APPIMAGE_RUNTIMES, auditLinuxPackages, cutConstantPieces, glibcNeeded, isElf, linuxPackageKind, mergeManifest, readElf } from "./audit-release.ts";
 import { ExpansionBudget } from "./packed.ts";
 import { createHash } from "node:crypto";
 import { deflateSync, gzipSync } from "node:zlib";
@@ -259,6 +261,12 @@ function swfProgram(text: string): string {
   const bytes = Array.from(Buffer.concat([header, deflateSync(body)])).join(",");
   return `static const unsigned char movie[] = {${bytes}};
 int main(void) { return movie[0] == 0; }
+`;
+}
+
+function bytesProgram(bytes: Uint8Array): string {
+  return `static const unsigned char packed[] = {${Array.from(bytes).join(",")}};
+int main(int argc, char **argv) { (void)argv; return packed[argc] == 0; }
 `;
 }
 
@@ -749,6 +757,34 @@ int main(void) { puts("connect 203.0.113.9"); return 0; }
     expect(byName(results)["network-literals"]!.evidence.join("\n")).toContain("hidden.example.net");
   });
 
+  test("a host hidden in packed data inside the binary fails network-literals", () => {
+    const app = makeBundle({ name: "Gzip", cSource: bytesProgram(gzipSync("see https://hidden.example.net/x")) });
+    const results = auditBundle(app, options(manifestOf(app)));
+    expect(failedChecks(results)).toEqual(["network-literals"]);
+    expect(byName(results)["network-literals"]!.evidence.join("\n")).toContain("hidden.example.net");
+    expect(byName(results)["network-literals"]!.summary).toContain("1 packed blocks opened");
+  });
+
+  test("packed data counts as opened only when its checksum matches", () => {
+    // Stored, not squeezed, so the text can be read in the member's own bytes.
+    const good = gzipSync("see hidden.example.net", { level: 0 });
+    const lead = Buffer.from("lead");
+    const [member, ...others] = embeddedGzips(Buffer.concat([lead, good, Buffer.from("tail"), good]));
+    expect([member!.start, member!.end]).toEqual([lead.length, lead.length + good.length]);
+    expect(Buffer.from(member!.data).toString()).toBe("see hidden.example.net");
+    expect(others).toHaveLength(1);
+    for (const at of [good.length - 1, good.length - 8, 20]) {
+      const bad = Buffer.from(good);
+      bad[at]! ^= 1;
+      expect(embeddedGzips(bad)).toEqual([]);
+    }
+    expect(embeddedGzips(good.subarray(0, -1))).toEqual([]);
+    const broken = Buffer.from(good);
+    broken[broken.length - 1]! ^= 1;
+    const app = makeBundle({ name: "GzipBroken", cSource: bytesProgram(broken) });
+    expect(failedChecks(auditBundle(app, options(manifestOf(app))))).toEqual(["network-literals"]);
+  });
+
   test("a usage description key fails info-plist", () => {
     const app = makeBundle({
       name: "Usage",
@@ -1199,5 +1235,125 @@ describe("network literal parsing", () => {
 
   test("random CWS bytes are skipped", () => {
     expect(embeddedSwfs(new TextEncoder().encode("xxCWS\x0a\x20\x00\x00\x00\x78notzlib"))).toEqual([]);
+  });
+});
+
+describe("Linux constant pieces", () => {
+  const hosts = (text: string, start: number) => [...extractNetworkLiterals(cutConstantPieces(text, start).rest).hosts.keys()];
+
+  test("a piece between two other constants is no address", () => {
+    expect(hosts("https://discord.StopFailedGotoLik", 32)).toEqual([]);
+    expect(hosts("https://discord.libcoreclr.dylibStopFailedGotoLikPriority", 32)).toEqual([]);
+    expect(hosts("https://discord.libcoreclr.dylibolder .gbot bots", 32)).toEqual([]);
+    expect(hosts("https://discord.libcoreclr.dylibolder .gbot bots", 33)).not.toEqual([]);
+    expect(hosts("supported yet:  cord.com/invite/Verus DoomKnight", 32)).toEqual([]);
+    expect(hosts("xxbeastquest-aio-gcord.com/invite/", 46)).toEqual([]);
+  });
+
+  test("real addresses are still read", () => {
+    expect(hosts("https://discord.gg/abc", 32)).toEqual(["discord.gg"]);
+    expect(hosts("https://discord.example.net/x", 32)).toEqual(["discord.example.net"]);
+    expect(hosts("https://notcord.com/invite/abc", 21)).toEqual(["notcord.com"]);
+    expect(hosts("https://discord.StopFailedGotoLik.evil.net/", 32)).toEqual(["discord.stopfailedgotolik.evil.net"]);
+    expect(hosts("https://discord.averyveryverylongname.com/", 32)).toEqual(["discord.averyveryverylongname.com"]);
+    expect(hosts("cord.com/invite/collector.example.net", 32)).toEqual(["collector.example.net"]);
+  });
+
+  test("off the 16-byte boundary nothing is cut", () => {
+    expect(cutConstantPieces("https://discord.StopFailedGotoLik", 33).pieces).toEqual([]);
+  });
+});
+
+describe("Linux packages", () => {
+  const work = mkdtempSync(join(tmpdir(), "bq-linux-audit-"));
+  afterAll(() => rmSync(work, { recursive: true, force: true }));
+  const root = join(import.meta.dir, "..");
+  let n = 0;
+
+  /** The smallest Linux program the reader accepts: a header and nothing else. */
+  const PROGRAM = Buffer.alloc(64);
+  PROGRAM.set([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1]);
+  PROGRAM.writeUInt16LE(3, 16);
+  PROGRAM.writeUInt16LE(62, 18);
+
+  /** A .deb put together by hand, so each test can spoil one part. */
+  function deb(o: { files?: Record<string, string>; control?: Record<string, string>; owner?: string; mode?: number; extraMember?: boolean } = {}): string {
+    const dir = join(work, String(n++));
+    const files: Record<string, string> = { "usr/bin/beastquest": PROGRAM.toString("latin1"), "usr/share/doc/beastquest/README": "hello\n", ...o.files };
+    const sums = Object.entries(files).map(([p, t]) => `${createHash("md5").update(t).digest("hex")}  ${p}\n`).join("");
+    const control = { control: "Package: beastquest\nVersion: 1.0.0\n", md5sums: sums, ...o.control };
+    const pack = (name: string, entries: Record<string, string>, mode: number) => {
+      const folder = join(dir, name);
+      for (const [p, t] of Object.entries(entries)) {
+        mkdirSync(dirname(join(folder, p)), { recursive: true });
+        writeFileSync(join(folder, p), t);
+        chmodSync(join(folder, p), mode);
+      }
+      const out = join(dir, `${name}.tar.xz`);
+      const owner = o.owner ?? "0";
+      const mac = process.platform === "darwin";
+      const who = mac ? ["--uid", owner, "--gid", owner, "--uname", owner === "0" ? "root" : "someone", "--gname", owner === "0" ? "root" : "someone", "--no-xattrs", "--no-mac-metadata"] : [`--owner=${owner === "0" ? "root" : "someone"}:${owner}`, `--group=${owner === "0" ? "root" : "someone"}:${owner}`];
+      const r = Bun.spawnSync([mac ? "/usr/bin/bsdtar" : "tar", ...who, "-cJf", out, "-C", folder, "."]);
+      if (r.exitCode !== 0) throw new Error(r.stderr.toString());
+      return readFileSync(out);
+    };
+    const members: Array<[string, Uint8Array]> = [["debian-binary", Buffer.from("2.0\n")], ["control.tar.xz", pack("control", control, 0o644)], ["data.tar.xz", pack("data", files, o.mode ?? 0o644)]];
+    if (o.extraMember) members.push(["_extra", Buffer.from("x\n")]);
+    const parts: Uint8Array[] = [Buffer.from("!<arch>\n")];
+    for (const [name, data] of members) {
+      parts.push(Buffer.from(`${name.padEnd(16)}${"0".padEnd(12)}${"0".padEnd(6)}${"0".padEnd(6)}${"100644".padEnd(8)}${String(data.length).padEnd(10)}\`\n`), data);
+      if (data.length % 2) parts.push(Buffer.from("\n"));
+    }
+    const path = join(dir, "beastquest_1.0.0_amd64.deb");
+    writeFileSync(path, Buffer.concat(parts));
+    return path;
+  }
+  /** Everything the audit said about one package, as text. */
+  function said(path: string): string {
+    try {
+      return JSON.stringify(auditLinuxPackages([path], { manifestText: "", hostAllowlist: {}, identifiers: [{ source: "$USER", value: "fakebuilder" }], guidePath: join(work, "missing.json") }));
+    } catch (e) {
+      return String(e);
+    }
+  }
+
+  test("a layout problem in a .deb is named, and a tidy one has none", () => {
+    const tidy = said(deb());
+    expect(tidy).toContain('"name":"deb package-layout","status":"PASS"');
+    expect(said(deb({ files: { "etc/cron.d/x": "x\n" } }))).toContain("installs outside /usr: ./etc/");
+    expect(said(deb({ control: { postinst: "#!/bin/sh\n" } }))).toContain("an install script would run as root");
+    expect(said(deb({ owner: "501" }))).toContain("belongs to 501/501");
+    expect(said(deb({ mode: 0o4755 }))).toContain("special rights");
+    expect(said(deb({ extraMember: true }))).toContain("the .deb holds debian-binary, control.tar.xz, data.tar.xz, _extra");
+  });
+  test("a checksum that doesn't fit its file is named", () => {
+    expect(said(deb({ control: { md5sums: `${"0".repeat(32)}  usr/share/doc/beastquest/README\n` } }))).toMatch(/md5sums/);
+  });
+  test("file names say which package it is, half-written ones too", () => {
+    expect([linuxPackageKind("a.AppImage"), linuxPackageKind("a.deb.partial"), linuxPackageKind("a.app")]).toEqual(["AppImage", "deb", null]);
+  });
+  test("newer or private C library names are refused", () => {
+    expect(glibcNeeded(["GLIBC_2.2.5", "GLIBC_2.35", "GCC_3.0"])).toEqual({ newest: "2.35", refused: [] });
+    expect(glibcNeeded(["GLIBC_2.36", "GLIBC_PRIVATE", "GLIBC_2.9"])).toEqual({ newest: "2.9", refused: ["GLIBC_2.36", "GLIBC_PRIVATE"] });
+  });
+  test("a damaged program is refused, never skipped", () => {
+    const head = Buffer.from(PROGRAM);
+    head.writeBigUInt64LE(1n << 40n, 40); head.writeUInt16LE(64, 58); head.writeUInt16LE(3, 60);
+    expect(isElf(head)).toBe(true);
+    expect(isElf(Buffer.from("#!/bin/sh"))).toBe(false);
+    expect(() => readElf(head)).toThrow();
+  });
+  test("writing one system's manifest keeps the other's lines", () => {
+    const old = readFileSync(join(root, "scripts/release-manifest.txt"), "utf8");
+    expect(mergeManifest(old, {})).toBe(old);
+    const next = mergeManifest(old, { mac: "# new\nabc  Contents/x\n" });
+    expect(next).toStartWith("# new\nabc  Contents/x\n");
+    const linux = (t: string) => t.split("\n").filter((l) => /  linux-(appimage|deb)\//.test(l));
+    expect(linux(old).length).toBeGreaterThan(0);
+    expect(linux(next)).toEqual(linux(old));
+  });
+  test("the build script fetches the runtimes the audit knows", () => {
+    const script = readFileSync(join(root, "scripts/build-linux.sh"), "utf8");
+    for (const sum of Object.values(APPIMAGE_RUNTIMES)) expect(script).toContain(sum);
   });
 });

@@ -1,6 +1,7 @@
 pub(crate) mod commands;
 pub mod target;
 
+use crate::profiling::Scope;
 use crate::backend::RenderTargetMode;
 use crate::blend::ComplexBlend;
 use crate::buffer_builder::BufferBuilder;
@@ -20,7 +21,6 @@ use ruffle_render::quality::StageQuality;
 use std::sync::Arc;
 use target::CommandTarget;
 use tracing::instrument;
-use wgpu_profiler::Scope;
 
 pub use crate::surface::commands::LayerRef;
 pub(crate) use crate::surface::commands::{LayerRect, can_batch_in_slot, draw_into_slots};
@@ -448,14 +448,11 @@ impl ChunkSink<'_> {
         }
         crate::perf_counters::inc(crate::perf_counters::RENDER_PASS);
         let mut render_pass = draw_encoder.scoped_render_pass(
-            format!(
-                "Chunked draw calls {}",
-                if needs_stencil {
-                    "(with stencil)"
-                } else {
-                    "(Stencilless)"
-                }
-            ),
+            if needs_stencil {
+                "Chunked draw calls (with stencil)"
+            } else {
+                "Chunked draw calls (Stencilless)"
+            },
             wgpu::RenderPassDescriptor {
                 color_attachments: &[target.color_attachments()],
                 depth_stencil_attachment: if needs_stencil {

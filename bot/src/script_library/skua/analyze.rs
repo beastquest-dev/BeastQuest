@@ -103,8 +103,8 @@ enum Frame {
 /// Keep literals, stripping only comments in code. All slice boundaries are
 /// at ASCII delimiters or the end of the line, even after a backslash.
 fn code_part(line: &str, stack: &mut Vec<Frame>) -> String {
-    use Frame::*;
-    use Literal::*;
+    use Frame::{Block, Format, Group, Hole, Text};
+    use Literal::{Quoted, Raw, Verbatim};
     let mut out = String::new();
     let mut start = 0;
     let mut i = 0;
@@ -356,7 +356,7 @@ pub fn analyze_cs(text: &str, path: &Path) -> ScriptReport {
                 // `step` stays empty: the window labels steps "Step N", and here the place is a
                 // line of the file, so the reason names it.
                 let (level, kind, reason) = match &blocked {
-                    Some(b) => (RiskLevel::Blocked, RiskKind::BlockedShop, &*b.reason),
+                    Some(b) => (RiskLevel::Blocked, RiskKind::BlockedShop, b.reason),
                     None => (level, kind, reason),
                 };
                 // Counted per kind, so many lines of one kind never hide another.

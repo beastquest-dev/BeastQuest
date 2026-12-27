@@ -72,8 +72,21 @@
  *  13. discord-secrets  No file holds a Discord webhook address, bot token or server ID. When one
  *                       does, only this check reports, because the others quote what they find.
  *
- * Maintainers: after a deliberate change to the bundle's files, rewrite the manifest with
- *   bun scripts/audit-release.ts <App> --write-manifest
+ * The Linux packages: give the AppImage, the .deb or both instead of the app
+ *   bun scripts/audit-release.ts <BeastQuest.AppImage> <beastquest.deb>
+ * Each is opened in a temporary folder and gets the checks above that apply to Linux (1, 2, 3, 5,
+ * 6, 8, 10, 12 and 13), plus:
+ *   package-layout     Nothing but the expected parts: the reviewed AppImage runtime and its files,
+ *                      or a .deb with no install scripts. Files belong to root, with no special
+ *                      rights and no extended attributes.
+ *   package-details    The metainfo is the reviewed text; the .deb's control file and checksums
+ *                      fit the files.
+ *   same-files         With both given: both install the same files.
+ * The Linux packages carry a fixed set of managed helper files under usr/Resources. A Mac can
+ * open the .deb as it is; the AppImage needs unsquashfs (squashfs-tools).
+ *
+ * Maintainers: after a deliberate change to the files, rewrite that system's part of the manifest with
+ *   bun scripts/audit-release.ts <App, or AppImage and deb> --write-manifest
  * and review the diff before committing it.
  */
 
@@ -82,17 +95,19 @@ import {
   copyFileSync,
   existsSync,
   lstatSync,
+  mkdirSync,
   mkdtempSync,
   readdirSync,
   readlinkSync,
   rmSync,
+  writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { isIP, isIPv6 } from "node:net";
 import { ExpansionBudget } from "./packed.ts";
 import { readLimited, readPrefix, writeAtomic } from "./safe-file.ts";
-import { inflateSync } from "node:zlib";
+import { crc32, inflateRawSync, inflateSync } from "node:zlib";
 import { checkGuide } from "./guide-audit.ts";
 import { type Identifier, PackedFileError, builderIdentifiers, contentsOf, decodedText, formatHit, maskKnownData, pngMetadata, scanForIdentity } from "./identity.ts";
 import { ZipReadError } from "./zip-read.ts";
@@ -287,6 +302,7 @@ export const DENIED_URL_PARTS: readonly string[] = ["repos/Froztt13/BeastQuest/r
 const ADJACENT = "text: adjacent strings in the app, read as one: ";
 
 export const HOST_ALLOWLIST: Readonly<Record<string, string>> = {
+  "auqw.github.io": "text: the name of a script collection on github.com (auqw/auqw.github.io)",
   // Seen in the release build of 20261222. A build that packs its strings differently fails here
   // until the new run is read and listed (and the old one removed).
   "www.aq.comaqwwiki.wikidot.com": `${ADJACENT}www.aq.com + aqwwiki.wikidot.com (the Help menu's links)`,
@@ -331,6 +347,7 @@ export const HOST_ALLOWLIST: Readonly<Record<string, string>> = {
   "www.aq.com": BROWSER_LINK,
   "aqwwiki.wikidot.com": BROWSER_LINK,
   "github.com": "text: source and credit links; opens in your browser only when you click it",
+  "creativecommons.org": "text: the licence link in the AQW Wiki credit under AIO Beast; the app never contacts it",
   "ruffle.rs": "text: Ruffle's home page in credits and the version string",
   "discord.gg": "text: BeastQuest's two invites (Join our Discord, Request a script) and Ruffle's community link in the About credit; each opens in your browser only when you click it, and the app itself never contacts it",
   "opencollective.com": "text: Ruffle's sponsor link in the About credit; opens in your browser only when you click it",
@@ -439,7 +456,7 @@ export interface BundleFile {
   /** Path relative to the bundle root, with "/" separators. */
   readonly path: string;
   readonly absolute: string;
-  readonly kind: "macho" | "file" | "symlink";
+  readonly kind: "macho" | "elf" | "file" | "symlink";
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -477,7 +494,8 @@ export function isMachO(bytes: Uint8Array): boolean {
   return false;
 }
 
-export function listBundle(root: string): BundleFile[] {
+/** Everything under `root`. Linux programs are only told apart in a Linux package. */
+export function listBundle(root: string, linux = false): BundleFile[] {
   const out: BundleFile[] = [];
   const walk = (dir: string): void => {
     for (const name of readdirSync(dir).sort()) {
@@ -490,7 +508,7 @@ export function listBundle(root: string): BundleFile[] {
         walk(absolute);
       } else if (stat.isFile()) {
         const head = readPrefix(absolute, 8);
-        out.push({ path: rel, absolute, kind: isMachO(head) ? "macho" : "file" });
+        out.push({ path: rel, absolute, kind: isMachO(head) ? "macho" : linux && isElf(head) ? "elf" : "file" });
       } else {
         throw new AuditError(`unexpected file type (not file, folder or link): ${rel}`);
       }
@@ -549,7 +567,7 @@ export function utf16Strings(bytes: Uint8Array, minLength = 4): string[] {
 }
 
 export function inHelper(file: { readonly path: string }): boolean {
-  return file.path.startsWith(HELPER_DIR);
+  return file.path.startsWith(HELPER_DIR) || linuxHelper.has(file.path);
 }
 
 export interface ByteRange {
@@ -743,6 +761,37 @@ export function embeddedSwfs(bytes: Uint8Array, budget = new ExpansionBudget()):
 }
 
 /**
+ * The gzip members inside a program (the wiki facts are thousands of them), opened. Packed bytes
+ * spell short host names by chance, so the text scans read what a member holds in place of its
+ * bytes. Only a member whose own checksum and length match counts, so nothing else is left out.
+ */
+export function embeddedGzips(bytes: Uint8Array, budget = new ExpansionBudget()): Array<{ start: number; end: number; data: Uint8Array }> {
+  const out: Array<{ start: number; end: number; data: Uint8Array }> = [];
+  const all = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const magic = Buffer.from([0x1f, 0x8b, 0x08, 0x00]);
+  for (let i = all.indexOf(magic); i >= 0; i = all.indexOf(magic, i)) {
+    const start = i;
+    i += magic.length;
+    let member: { data: Uint8Array; used: number };
+    try {
+      const r = inflateRawSync(all.subarray(start + 10), { info: true, maxOutputLength: MAX_SWF_BYTES }) as unknown as {
+        buffer: Buffer;
+        engine: { bytesWritten: number };
+      };
+      member = { data: r.buffer, used: r.engine.bytesWritten };
+    } catch {
+      continue; // not a member: its bytes stay in the scans
+    }
+    const tail = start + 10 + member.used;
+    if (tail + 8 > all.length || all.readUInt32LE(tail) !== crc32(member.data) || all.readUInt32LE(tail + 4) !== member.data.length) continue;
+    budget.reserve(member.data.length);
+    out.push({ start, end: tail + 8, data: member.data });
+    i = tail + 8;
+  }
+  return out;
+}
+
+/**
  * Where LZMA-packed Flash movies ("ZWS" header) start inside a file. Nothing here can open one. A
  * stray "ZWS" is not a movie: the version, length and LZMA settings must be possible, and the packed
  * data of a real one always starts with a zero byte.
@@ -863,7 +912,7 @@ export function manifestLine(file: BundleFile): string {
   if (file.kind === "symlink") return `link:${readlinkSync(file.absolute)}  ${file.path}`;
   // The helper's binaries are not rebuilt by this build: their code is pinned.
   if (file.kind === "macho" && inHelper(file)) return `code:${unsignedCodeSha256(file.absolute)}  ${file.path}`;
-  if (file.kind === "macho") return `macho  ${file.path}`;
+  if (file.kind === "macho" || file.kind === "elf") return `${file.kind}  ${file.path}`;
   if (file.path.startsWith("Contents/_CodeSignature/")) return `signature  ${file.path}`;
   return `${sha256(readLimited(file.absolute))}  ${file.path}`;
 }
@@ -913,24 +962,26 @@ function checkForbiddenApis(
   machos: readonly BundleFile[],
   helperData: readonly BundleFile[],
   stringsOf: (f: BundleFile) => string[],
+  importsOf: (f: BundleFile) => string[] = (f) => undefinedSymbols(f.absolute),
+  forbidden: readonly string[] = FORBIDDEN_APIS,
 ): CheckResult {
   const evidence: string[] = [];
   let imports = 0;
   for (const file of machos) {
-    const symbols = undefinedSymbols(file.absolute);
+    const symbols = importsOf(file);
     imports += symbols.length;
     for (const symbol of symbols) {
-      const hit = FORBIDDEN_APIS.find((api) => symbol.includes(api));
+      const hit = forbidden.find((api) => symbol.includes(api));
       if (hit !== undefined) evidence.push(`${file.path}: imports ${symbol}`);
     }
   }
   for (const file of [...machos, ...helperData]) {
     for (const s of stringsOf(file)) {
-      const hit = FORBIDDEN_APIS.find((api) => s.includes(api));
+      const hit = forbidden.find((api) => s.includes(api));
       if (hit !== undefined) evidence.push(`${file.path}: string names ${hit}: "${s.slice(0, 120)}"`);
     }
   }
-  const scope = `${machos.length} binaries and ${helperData.length} helper assemblies, ${imports} imported symbols, ${FORBIDDEN_APIS.length} forbidden names`;
+  const scope = `${machos.length} binaries and ${helperData.length} helper assemblies, ${imports} imported symbols, ${forbidden.length} forbidden names`;
   return evidence.length === 0
     ? pass("forbidden-apis", `none found (${scope})`)
     : fail("forbidden-apis", `${evidence.length} hit(s) (${scope})`, evidence);
@@ -996,7 +1047,7 @@ function checkBuilderIdentity(
     }
     // Programs are read as they are. Any other file is opened first, however deeply it is packed.
     let parts: Array<{ label: string; bytes: Uint8Array; text?: string }>;
-    if (file.kind === "macho") {
+    if (file.kind === "macho" || file.kind === "elf") {
       parts = [{ label: file.path, bytes: bytesOf(file) }];
     } else {
       try {
@@ -1014,6 +1065,8 @@ function checkBuilderIdentity(
       // A zip's records are also searched joined together, as a name can run across two of them.
       if (part.text !== undefined && part.text.length > part.bytes.length) scan(part.label + " (records)", part.text);
       for (const swf of embeddedSwfs(bytes, budget)) scanBytes(part.label + " (embedded SWF)", swf);
+      const packed = embeddedGzips(bytes, budget);
+      if (packed.length) scanBytes(part.label + " (packed data)", Buffer.concat(packed.flatMap(({ data }) => [data, Buffer.alloc(1)])));
       for (const at of lzmaSwfOffsets(bytes)) {
         evidence.push(`${part.label}: holds an LZMA-packed Flash movie at byte ${at}, which can't be opened here, so it was not checked`);
       }
@@ -1021,9 +1074,12 @@ function checkBuilderIdentity(
       if (meta.length) scan(part.label + " (image metadata)", meta.join("\n"));
     }
   }
-  const xattrs = run(["xattr", "-r", "-l", root]);
-  if (xattrs.code !== 0 || xattrs.stderr.trim()) return fail("builder-identity", "Could not inspect extended attributes", []);
-  scan("extended attributes", xattrs.stdout.split(root).join("<App>"));
+  // Only macOS has this tool. On Linux the package-layout check refuses any attribute.
+  if (process.platform === "darwin") {
+    const xattrs = run(["xattr", "-r", "-l", root]);
+    if (xattrs.code !== 0 || xattrs.stderr.trim()) return fail("builder-identity", "Could not inspect extended attributes", []);
+    scan("extended attributes", xattrs.stdout.split(root).join("<App>"));
+  }
   const looked = [...new Set(options.identifiers.map((i) => i.source))];
   const scope =
     `${count} sources (files and what is packed in them, embedded movies, image metadata, file names, extended attributes); ` +
@@ -1097,7 +1153,7 @@ function checkInfoPlists(files: readonly BundleFile[]): CheckResult {
 
 function checkManifest(files: readonly BundleFile[], manifestText: string | null): CheckResult {
   if (manifestText === null) return fail("manifest", "no manifest to compare against", []);
-  const expected = parseManifest(manifestText);
+  const expected = parseManifest(manifestText.split("\n").filter((l) => !isLinuxLine(l)).join("\n"));
   const failures: string[] = [];
   const seen = new Set<string>();
   for (const file of files) {
@@ -1129,22 +1185,41 @@ function checkNetworkLiterals(
   const found = new Map<string, { file: string; context: string; helperOnly: boolean }>();
   // Host names that signature hashes spell, and the last file each was in.
   const byChance = new Map<string, string>();
+  const codePieces = new Set<string>();
   const add = (file: BundleFile, label: string, host: string, context: string): void => {
     const seen = found.get(host);
     if (seen === undefined) found.set(host, { file: label, context, helperOnly: inHelper(file) });
     else if (!inHelper(file) && seen.helperOnly) found.set(host, { file: label, context, helperOnly: false });
   };
   let swfs = 0;
+  let gzips = 0;
   for (const file of [...machos, ...helperData]) {
     const sources: Array<{ label: string; strings: string[] }> = [];
     const hashes = file.kind === "macho" ? signatureHashRanges(bytesOf(file)) : [];
+    const packed = file.kind === "macho" || file.kind === "elf" ? embeddedGzips(bytesOf(file), budget) : [];
+    let textBytes = textBytesOf(file);
+    if (packed.length > 0) {
+      textBytes = textBytes.slice();
+      for (const { start, end } of packed) textBytes.fill(0, start, end);
+      gzips += packed.length;
+      sources.push({ label: `${file.path} (packed data)`, strings: packed.flatMap(({ data }) => printableStrings(data, 4)) });
+    }
     if (hashes.length === 0) {
-      sources.push({ label: file.path, strings: stringsOf(file) });
+      const strings = file.kind !== "elf" ? (packed.length > 0 ? printableStrings(textBytes, 4, true) : stringsOf(file)) : printableRuns(textBytes, 4, true).flatMap(({ start, text }) => {
+        // The Linux box reads this loader cache. Only this absolute path is
+        // metadata, so a real URL containing the host ld.so is still checked.
+        const { rest, pieces } = cutConstantPieces(text.replaceAll("/etc/ld.so.cache", "/etc/ld_so_cache"), start);
+        for (const piece of pieces) codePieces.add(`"${piece}": ${LINUX_CONSTANT_PIECES[piece]}, in the table of constants`);
+        return rest;
+      });
+      const pieces = file.kind === "elf" ? strings.filter((s) => Object.hasOwn(LINUX_CODE_PIECES, s)) : [];
+      for (const piece of new Set(pieces)) codePieces.add(`"${piece}": ${LINUX_CODE_PIECES[piece]}`);
+      sources.push({ label: file.path, strings: pieces.length ? strings.filter((s) => !Object.hasOwn(LINUX_CODE_PIECES, s)) : strings });
     } else {
       // Text that only touches a hash slot is read as usual.
       const outside: string[] = [];
       const inside: string[] = [];
-      for (const { start, text } of printableRuns(textBytesOf(file), 4, true)) {
+      for (const { start, text } of printableRuns(textBytes, 4, true)) {
         (hashes.some((h) => start >= h.start && start + text.length <= h.end) ? inside : outside).push(text);
       }
       sources.push({ label: file.path, strings: outside });
@@ -1153,7 +1228,7 @@ function checkNetworkLiterals(
         else byChance.set(host, file.path);
       }
     }
-    if (file.kind === "macho") {
+    if (file.kind === "macho" || file.kind === "elf") {
       for (const swf of embeddedSwfs(bytesOf(file), budget)) {
         swfs++;
         sources.push({ label: `${file.path} (embedded SWF)`, strings: printableStrings(swf, 3) });
@@ -1172,6 +1247,10 @@ function checkNetworkLiterals(
     }
   }
   const helperList = { ...allowlist, ...HELPER_HOST_ALLOWLIST };
+  if (helperData.some((f) => linuxHelper.has(f.path))) {
+    helperList["5.0.0.0"] = "the Linux Roslyn assembly version";
+    helperList["9.0.0.0"] = "the System.Runtime version in Roslyn assembly metadata";
+  }
   for (const [host, where] of [...found].sort(([a], [b]) => a.localeCompare(b))) {
     const list = where.helperOnly ? helperList : allowlist;
     if (hostAllowed(host, list)) {
@@ -1183,7 +1262,8 @@ function checkNetworkLiterals(
   for (const [host, path] of [...byChance].sort(([a], [b]) => a.localeCompare(b))) {
     if (!found.has(host)) evidence.push(`${host}: only in the code signature's hashes of ${path}, not an address`);
   }
-  const scope = `${found.size} distinct hosts/IPs in ${machos.length} binaries, ${helperData.length} helper assemblies and ${swfs} embedded SWF(s)`;
+  evidence.push(...[...codePieces].sort());
+  const scope = `${found.size} distinct hosts/IPs in ${machos.length} binaries, ${helperData.length} helper assemblies and ${swfs} embedded SWF(s)${gzips > 0 ? `, with ${gzips} packed blocks opened` : ""}`;
   return failures.length === 0
     ? pass("network-literals", `all allowlisted (${scope})`, evidence)
     : fail("network-literals", `${failures.length} not allowlisted (${scope})`, failures);
@@ -1199,6 +1279,7 @@ function checkDiscordSecrets(files: readonly BundleFile[], bytesOf: (f: BundleFi
     const bytes = bytesOf(file);
     const texts = [Buffer.from(bytes).toString("latin1"), utf16Strings(bytes).join("\n")];
     for (const swf of embeddedSwfs(bytes, budget)) texts.push(Buffer.from(swf).toString("latin1"));
+    for (const { data } of embeddedGzips(bytes, budget)) texts.push(Buffer.from(data).toString("latin1"));
     for (const text of texts) failures.push(...discordSecrets(text).map((hit) => `${file.path}: ${hit}`));
   }
   return failures.length === 0
@@ -1381,12 +1462,14 @@ export function checkControlSocket(
   machos: readonly BundleFile[],
   stringsOf: (f: BundleFile) => string[],
   importsOf: (f: BundleFile) => string[],
+  paths = { app: "Contents/MacOS/beastquest", cli: "Contents/MacOS/beastquest-cli" },
+  listenSymbols: readonly string[] = LISTEN_SYMBOLS,
 ): CheckResult {
   const failures: string[] = [];
   const evidence: string[] = [];
-  const app = machos.find((f) => f.path === "Contents/MacOS/beastquest");
-  const cli = machos.find((f) => f.path === "Contents/MacOS/beastquest-cli");
-  if (app === undefined) failures.push("Contents/MacOS/beastquest: missing");
+  const app = machos.find((f) => f.path === paths.app);
+  const cli = machos.find((f) => f.path === paths.cli);
+  if (app === undefined) failures.push(`${paths.app}: missing`);
   else {
     const strings = stringsOf(app);
     for (const name of CONTROL_SOCKET_NAMES) {
@@ -1394,28 +1477,24 @@ export function checkControlSocket(
       else failures.push(`${app.path}: does not name ${name}; the control server changed, review it`);
     }
   }
-  if (cli === undefined) failures.push("Contents/MacOS/beastquest-cli: missing");
+  if (cli === undefined) failures.push(`${paths.cli}: missing`);
   else {
     const imports = new Set(importsOf(cli));
-    const listening = LISTEN_SYMBOLS.filter((s) => imports.has(s));
+    const listening = listenSymbols.filter((s) => imports.has(s));
     if (listening.length > 0) failures.push(`${cli.path}: imports ${listening.join(", ")}; the CLI must only connect`);
-    else evidence.push(`${cli.path}: imports no ${LISTEN_SYMBOLS.join(", ")} (it only connects)`);
+    else evidence.push(`${cli.path}: imports no ${listenSymbols.join(", ")} (it only connects)`);
   }
   return failures.length === 0
     ? pass("control-socket", "socket and settings file named; the CLI cannot accept connections", evidence)
     : fail("control-socket", `${failures.length} problem(s)`, [...failures, ...evidence]);
 }
 
-export function auditBundle(bundlePath: string, options: AuditOptions): CheckResult[] {
-  const root = resolve(bundlePath);
-  if (!existsSync(join(root, "Contents"))) throw new AuditError(`${root} is not an app bundle (no Contents folder)`);
-  const files = listBundle(root);
-  const guide = checkGuide(root, files.map(f => f.path), options.guidePath);
-  // Other diagnostics can quote matches, including private URLs or names.
-  if (guide.hits.length) return [fail("guide-pack", guide.summary, guide.hits)];
-  const machos = files.filter((f) => f.kind === "macho");
-  if (machos.length === 0) throw new AuditError(`${root} holds no binaries`);
-
+/** Reads each file once, however many checks ask for it. */
+function fileReader(): {
+  bytesOf: (f: BundleFile) => Uint8Array;
+  textBytesOf: (f: BundleFile) => Uint8Array;
+  stringsOf: (f: BundleFile) => string[];
+} {
   const bytesCache = new Map<string, Uint8Array>();
   const bytesOf = (f: BundleFile): Uint8Array => {
     let b = bytesCache.get(f.path);
@@ -1446,6 +1525,20 @@ export function auditBundle(bundlePath: string, options: AuditOptions): CheckRes
     }
     return s;
   };
+  return { bytesOf, textBytesOf, stringsOf };
+}
+
+export function auditBundle(bundlePath: string, options: AuditOptions): CheckResult[] {
+  const root = resolve(bundlePath);
+  if (!existsSync(join(root, "Contents"))) throw new AuditError(`${root} is not an app bundle (no Contents folder)`);
+  const files = listBundle(root);
+  const guide = checkGuide(root, files.map(f => f.path), options.guidePath);
+  // Other diagnostics can quote matches, including private URLs or names.
+  if (guide.hits.length) return [fail("guide-pack", guide.summary, guide.hits)];
+  const machos = files.filter((f) => f.kind === "macho");
+  if (machos.length === 0) throw new AuditError(`${root} holds no binaries`);
+
+  const { bytesOf, textBytesOf, stringsOf } = fileReader();
   const helperData = files.filter((f) => f.kind === "file" && inHelper(f));
 
   const budget = new ExpansionBudget();
@@ -1470,6 +1563,639 @@ export function auditBundle(bundlePath: string, options: AuditOptions): CheckRes
   ];
 }
 
+// ---------------------------------------------------------------------------------------------
+// The Linux packages: an AppImage and a .deb, holding the same files under usr/
+// ---------------------------------------------------------------------------------------------
+
+export type LinuxPackageKind = "AppImage" | "deb";
+
+/** The part of the manifest each package owns. */
+export const LINUX_SECTIONS: Readonly<Record<LinuxPackageKind, string>> = {
+  AppImage: "linux-appimage/",
+  deb: "linux-deb/",
+};
+
+/** The same ground as FORBIDDEN_APIS: other windows' keys, input sent to them, the screen. */
+export const LINUX_FORBIDDEN_APIS: readonly string[] = [
+  "/dev/uinput",
+  "org.freedesktop.portal.RemoteDesktop",
+  "org.freedesktop.portal.ScreenCast",
+  "org.freedesktop.portal.Screenshot",
+  "org.gnome.Shell.Screenshot",
+  "zwlr_screencopy",
+  "zwp_virtual_keyboard",
+  "zwlr_virtual_pointer",
+  "libei.so",
+];
+
+/** Libraries a program may be linked to. Anything else is a new thing to install, and to review. */
+export const LINUX_LIBRARIES: Readonly<Record<string, string>> = {
+  "libc.so.6": "the C library",
+  "libm.so.6": "the C library's maths",
+  "libdl.so.2": "the C library's loader calls",
+  "libpthread.so.0": "the C library's threads",
+  "librt.so.1": "the C library's clocks",
+  "ld-linux-x86-64.so.2": "the program loader",
+  "ld-linux-aarch64.so.1": "the program loader",
+  "libgcc_s.so.1": "stack unwinding",
+  "libstdc++.so.6": "the C++ library",
+  "libasound.so.2": "sound",
+  "libudev.so.1": "finds gamepads",
+  "libssl.so.3": "secure connections, from the system's OpenSSL",
+  "libcrypto.so.3": "secure connections, from the system's OpenSSL",
+  "libfontconfig.so.1": "finds fonts",
+  "libfreetype.so.6": "draws fonts",
+};
+
+/** The oldest system the packages promise to start on is Ubuntu 22.04, which carries this one. */
+export const NEWEST_GLIBC = "2.35";
+
+/** sha256 of the AppImage runtime, release 20251108. scripts/build-linux.sh downloads the same. */
+export const APPIMAGE_RUNTIMES: Readonly<Record<string, string>> = {
+  x86_64: "2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d",
+  aarch64: "00cbdfcf917cc6c0ff6d3347d59e0ca1f7f45a6df1a428a0d6d8a78664d87444",
+};
+
+/** ".so" is also a country's domain, so the library names a Linux program holds read as hosts. */
+const LIBRARY_NAME = "text: a system library's file name, not an address";
+
+/** Names that only the Linux programs hold, on top of HOST_ALLOWLIST. */
+export const LINUX_HOST_ALLOWLIST: Readonly<Record<string, string>> = {
+  "ld-linux-x86-64.so": LIBRARY_NAME,
+  "libasound.so": LIBRARY_NAME,
+  "libc.so": LIBRARY_NAME,
+  "libcrypto.so": LIBRARY_NAME,
+  "libdbus-1.so": LIBRARY_NAME,
+  "libm.so": LIBRARY_NAME,
+  "libssl.so": LIBRARY_NAME,
+  "libvulkan.so": LIBRARY_NAME,
+  "libwayland-client.so": LIBRARY_NAME,
+  "libwayland-egl.so": LIBRARY_NAME,
+  "libxkbcommon-x11.so": LIBRARY_NAME,
+  "libxkbcommon.so": LIBRARY_NAME,
+  "disable-avm2-dseruffle-bundle.to": `${ADJACENT}"disable-avm2-dse" + ruffle-bundle.toml (a file name)`,
+  "addresseslibxcb.so": `${ADJACENT}"…any addresses" + libxcb.so.1`,
+  "loaded.libwayland-client.so": `${ADJACENT}"…could not be loaded." + libwayland-client.so`,
+  "loaded.libwayland-egl.so": `${ADJACENT}"…could not be loaded." + libwayland-egl.so`,
+  "valuelibfontconfig.so": `${ADJACENT}"…an Err value" + libfontconfig.so.1`,
+  "ruffle-bundle.to": "text: the file name ruffle-bundle.toml, cut short",
+  "aqwwiki.wikidot.comcheck": `${ADJACENT}aqwwiki.wikidot.com + "Check for new versions"`,
+  "fights.aq.com": `${ADJACENT}"…support them in fights." + aq.com`,
+  "outlinesair_16_0swfslicemanytillbindigit": `${ADJACENT}"https://" + names from the Flash player`,
+  "dbus.freedesktop.org": "text: the D-Bus library's error messages point at its documentation",
+  "www.freedesktop.org": "text: the document type D-Bus descriptions start with, never fetched",
+  "registry.khronos.org": "text: a Vulkan error message points at its documentation",
+  "abattis.org": "text: the designer's page, in the details of a bundled font",
+  "scripts.sil.org": "text: the Open Font License's address, in the details of bundled fonts",
+};
+
+/**
+ * Pieces of addresses that the compiler wrote into instructions: it compares and copies text eight
+ * or sixteen bytes at a time, so a piece ends where the next instruction starts. Each is the whole
+ * run of text as the program holds it. The same name in any other text is still refused.
+ */
+export const LINUX_CODE_PIECES: Readonly<Record<string, string>> = {
+  "https://fH": "https://, then the next instruction",
+  "https://H9": "https://, then the next instruction",
+  "ify.org/M": "the end of api.ipify.org/ (the proxy check), then the next instruction",
+  "http://www.w3.or": "the first 16 bytes of an XML namespace on www.w3.org",
+  "http://ns.adobe.": "the first 16 bytes of an XML namespace on ns.adobe.com",
+  "be.com/xap/1.0/": "the last bytes of the XML namespace http://ns.adobe.com/xap/1.0/",
+  "kan.so.1H": "the last bytes of the library name libvulkan.so.1, then the next instruction",
+};
+
+/**
+ * Sixteen-byte pieces the compiler keeps in a table of constants, sorted among other pieces in an
+ * order that changes with every build. Unlike in an ordinary run of text, their neighbours are
+ * not part of them, so they are cut out and the text on both sides is read on its own.
+ */
+export const LINUX_CONSTANT_PIECES: Readonly<Record<string, string>> = {
+  "https://discord.": "the first 16 bytes of https://discord.com/invite/",
+  "cord.com/invite/": "the last 16 bytes of https://discord.com/invite/",
+};
+
+/**
+ * `text`, which starts at byte `start` of a Linux program, without the constant pieces in it. A
+ * piece is cut only on a 16-byte boundary, where the table puts them, and only where it can't be
+ * a whole address. After "https://discord." comes one long word without a dot, or the table's own
+ * constant "libcoreclr.dylib" (a helper file, 16 bytes too) with anything behind it. What comes
+ * before "cord.com/invite/" must not be the start of a web address.
+ */
+export function cutConstantPieces(text: string, start: number): { rest: string[]; pieces: string[] } {
+  const rest: string[] = [];
+  const pieces: string[] = [];
+  let from = 0;
+  for (let at = (16 - (start % 16)) % 16; at + 16 <= text.length; at += 16) {
+    const piece = text.slice(at, at + 16);
+    if (!Object.hasOwn(LINUX_CONSTANT_PIECES, piece)) continue;
+    const whole = piece.endsWith(".")
+      ? !/^(?:libcoreclr\.dylib|[a-z\d]{13,}(?:[^a-z\d.:-]|$))/i.test(text.slice(at + 16))
+      : /:\/\/[^\s/"]*$/.test(text.slice(from, at));
+    if (whole) continue;
+    rest.push(text.slice(from, at));
+    pieces.push(piece);
+    from = at + 16;
+  }
+  rest.push(text.slice(from));
+  return { rest, pieces };
+}
+
+const LINUX_APP = "usr/bin/beastquest";
+const LINUX_CLI = "usr/bin/beastquest-cli";
+const LINUX_LISTEN_SYMBOLS: readonly string[] = ["listen", "accept", "accept4"];
+const METAINFO_NAME = "io.github.beastquest_dev.BeastQuest.metainfo.xml";
+const METAINFO = `usr/share/metainfo/${METAINFO_NAME}`;
+const APPIMAGE_LICENSE = "usr/share/doc/beastquest/licenses/AppImage-runtime-license.txt";
+/** Written anew by each build, so checked by what they say and not by their sha256. */
+const GENERATED: ReadonlySet<string> = new Set(["DEBIAN/control", "DEBIAN/md5sums", METAINFO]);
+const DEB_ARCH: Readonly<Record<string, string>> = { x86_64: "amd64", aarch64: "arm64" };
+const DEB_FIELDS: ReadonlyArray<readonly [name: string, value: string | null]> = [
+  ["Package", "beastquest"],
+  ["Version", null],
+  ["Architecture", null],
+  ["Maintainer", "BeastQuest contributors <beastquest-dev@users.noreply.github.com>"],
+  ["Installed-Size", null],
+  ["Depends", null],
+  ["Recommends", "mesa-vulkan-drivers | vulkan-driver, xdg-utils, gnome-keyring | kwalletmanager"],
+  ["Section", "games"],
+  ["Priority", "optional"],
+  ["Homepage", "https://github.com/beastquest-dev/BeastQuest"],
+  ["Description", null],
+];
+
+export function isElf(bytes: Uint8Array): boolean {
+  return bytes.length >= 4 && bytes[0] === 0x7f && bytes[1] === 0x45 && bytes[2] === 0x4c && bytes[3] === 0x46;
+}
+
+export interface ElfFacts {
+  readonly machine: "x86_64" | "aarch64";
+  /** Position independent, so its addresses change on every start. */
+  readonly pie: boolean;
+  readonly interpreter: string | null;
+  /** RPATH and RUNPATH: folders searched for libraries before the system's. */
+  readonly searchPaths: readonly string[];
+  readonly needed: readonly string[];
+  readonly imports: readonly string[];
+  /** Version names asked of the libraries, such as GLIBC_2.35. */
+  readonly versions: readonly string[];
+  readonly executableStack: boolean;
+  /** Where the section table ends. In an AppImage's runtime that is the end of the runtime. */
+  readonly end: number;
+}
+
+/** Reads a 64-bit little-endian ELF program. Throws on a table that points outside the file. */
+export function readElf(bytes: Uint8Array): ElfFacts {
+  if (!isElf(bytes) || bytes.length < 64 || bytes[4] !== 2 || bytes[5] !== 1) throw new AuditError("not a 64-bit little-endian ELF file");
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const u16 = (at: number) => view.getUint16(at, true);
+  const u32 = (at: number) => view.getUint32(at, true);
+  const u64 = (at: number) => Number(view.getBigUint64(at, true));
+  const text = (at: number): string => {
+    const end = bytes.indexOf(0, at);
+    if (at >= bytes.length || end < 0) throw new AuditError("ELF text runs past the end of the file");
+    return Buffer.from(bytes.subarray(at, end)).toString("latin1");
+  };
+  try {
+    const machine = ({ 62: "x86_64", 183: "aarch64" } as const)[u16(18) as 62 | 183];
+    if (machine === undefined) throw new AuditError(`ELF machine ${u16(18)} is not one BeastQuest is built for`);
+    const table = (offset: number, size: number, count: number) => Array.from({ length: count }, (_, i) => offset + i * size);
+    const segments = table(u64(32), u16(54), u16(56)).map((at) => ({
+      type: u32(at), flags: u32(at + 4), offset: u64(at + 8), addr: u64(at + 16), size: u64(at + 32),
+    }));
+    const sections = table(u64(40), u16(58), u16(60)).map((at) => ({
+      type: u32(at + 4), offset: u64(at + 24), size: u64(at + 32), link: u32(at + 40), entry: u64(at + 56),
+    }));
+    const fileOffset = (addr: number): number => {
+      const load = segments.find((s) => s.type === 1 && addr >= s.addr && addr < s.addr + s.size);
+      if (load === undefined) throw new AuditError("ELF address is in no loaded part");
+      return load.offset + addr - load.addr;
+    };
+    const interp = segments.find((s) => s.type === 3);
+    const stack = segments.find((s) => s.type === 0x6474e551);
+
+    const dynamic: Array<{ tag: number; value: number }> = [];
+    const dyn = segments.find((s) => s.type === 2);
+    for (let at = dyn?.offset ?? 0; dyn !== undefined && at < dyn.offset + dyn.size; at += 16) {
+      const tag = u64(at);
+      if (tag === 0) break;
+      dynamic.push({ tag, value: u64(at + 8) });
+    }
+    const names = dynamic.find((d) => d.tag === 5);
+    const named = (...tags: number[]): string[] =>
+      dynamic.filter((d) => tags.includes(d.tag)).map((d) => text(fileOffset(names!.value) + d.value));
+
+    const imports: string[] = [];
+    const versions = new Set<string>();
+    for (const s of sections) {
+      const strings = sections[s.link]?.offset ?? 0;
+      if (s.type === 11) {
+        for (let at = s.offset + s.entry; s.entry > 0 && at < s.offset + s.size; at += s.entry) {
+          if (u16(at + 6) === 0) imports.push(text(strings + u32(at)));
+        }
+      } else if (s.type === 0x6ffffffe) {
+        for (let at = s.offset, more = 1; more !== 0; at += more) {
+          for (let aux = at + u32(at + 8), left = u16(at + 2); left > 0; left--, aux += u32(aux + 12)) versions.add(text(strings + u32(aux + 8)));
+          more = u32(at + 12);
+        }
+      }
+    }
+    // A program linked to libraries always has both; without them the checks below would see nothing.
+    if (named(1).length > 0 && (imports.length === 0 || versions.size === 0)) {
+      throw new AuditError("ELF import table is missing");
+    }
+    return {
+      machine,
+      pie: u16(16) === 3,
+      interpreter: interp === undefined ? null : text(interp.offset),
+      searchPaths: named(15, 29),
+      needed: named(1),
+      imports,
+      versions: [...versions],
+      executableStack: stack === undefined || (stack.flags & 1) !== 0,
+      end: u64(40) + u16(58) * u16(60),
+    };
+  } catch (e) {
+    if (e instanceof RangeError) throw new AuditError("ELF table points outside the file");
+    throw e;
+  }
+}
+
+/** -1, 0 or 1, for dotted numbers such as 2.35. */
+function compareVersions(a: string, b: string): number {
+  const [x, y] = [a, b].map((v) => v.split(".").map(Number)) as [number[], number[]];
+  for (let i = 0; i < Math.max(x.length, y.length); i++) {
+    const d = (x[i] ?? 0) - (y[i] ?? 0);
+    if (d !== 0) return Math.sign(d);
+  }
+  return 0;
+}
+
+/** The C library a program needs, or the version names that can't be promised on Ubuntu 22.04. */
+export function glibcNeeded(versions: readonly string[]): { newest: string; refused: string[] } {
+  let newest = "0";
+  const refused: string[] = [];
+  for (const name of versions.filter((v) => v.startsWith("GLIBC_"))) {
+    const number = /^GLIBC_(\d+(?:\.\d+)+)$/.exec(name)?.[1];
+    if (number === undefined || compareVersions(number, NEWEST_GLIBC) > 0) refused.push(name);
+    else if (compareVersions(number, newest) > 0) newest = number;
+  }
+  return { newest, refused };
+}
+
+interface OpenPackage {
+  readonly kind: LinuxPackageKind;
+  readonly root: string;
+  /** What the package's own layout says that its unpacked files no longer show. */
+  readonly layout: string[];
+  /** The machine the container itself is for, if it says. */
+  readonly machine: string | null;
+}
+
+export function linuxPackageKind(path: string): LinuxPackageKind | null {
+  const name = path.replace(/\.partial$/, "");
+  return name.endsWith(".AppImage") ? "AppImage" : name.endsWith(".deb") ? "deb" : null;
+}
+
+/** Problems in a listing's lines, which start with the mode and then name the owner. */
+function listingProblems(lines: readonly string[], owner: string): string[] {
+  const out: string[] = [];
+  for (const line of lines) {
+    const m = /^([-a-z][-rwxsStT]{9})(\S?)\s+(?:\d+\s+)?([^\s/]+)(?:\/|\s+)(\S+)\s/.exec(line);
+    if (m === null) {
+      out.push(`could not read this line: ${line.slice(0, 160)}`);
+      continue;
+    }
+    const [, mode, extra, user, group] = m as unknown as [string, string, string, string, string];
+    if (!"-dl".includes(mode[0]!)) out.push(`not a file, folder or link: ${line.slice(0, 160)}`);
+    if (/[sStT]/.test(mode)) out.push(`runs or is kept with special rights: ${line.slice(0, 160)}`);
+    if (mode[0] !== "l" && mode[8] === "w") out.push(`anyone may change it: ${line.slice(0, 160)}`);
+    if (user !== owner || group !== owner) out.push(`belongs to ${user}/${group}, not ${owner}: ${line.slice(0, 160)}`);
+    if (extra !== "" && extra !== ".") out.push(`carries extended attributes: ${line.slice(0, 160)}`);
+  }
+  return out;
+}
+
+function must(cmd: readonly string[], what: string): string {
+  const r = run(cmd);
+  if (r.code !== 0) throw new AuditError(`${what}: ${r.stderr.trim().slice(0, 400) || `exit code ${r.code}`}`);
+  return r.stdout;
+}
+
+function outputLines(text: string): string[] {
+  return text.split("\n").filter((l) => l.trim().length > 0);
+}
+
+function openAppImage(path: string, root: string, runtimes: Readonly<Record<string, string>>): OpenPackage {
+  if (Bun.which("unsquashfs") === null) throw new AuditError("unsquashfs is needed to open an AppImage (package squashfs-tools)");
+  const bytes = readLimited(path);
+  const layout: string[] = [];
+  const { machine, end } = readElf(bytes);
+  if (sha256(bytes.subarray(0, end)) !== runtimes[machine]) layout.push(`the AppImage runtime is not the reviewed one for ${machine}`);
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  if (end + 96 > bytes.length || view.getUint32(end, true) !== 0x73717368) throw new AuditError("no squashfs image follows the AppImage runtime");
+  const used = end + Number(view.getBigUint64(end + 40, true));
+  const rest = bytes.subarray(Math.min(used, bytes.length));
+  if (used > bytes.length || rest.length >= 4096 || rest.some((b) => b !== 0)) layout.push("there is more in the file than the runtime and its files");
+  if (view.getBigUint64(end + 56, true) !== 0xffffffffffffffffn) layout.push("the files carry extended attributes");
+  const lines = outputLines(must(["unsquashfs", "-o", String(end), "-lln", path], "unsquashfs could not list the AppImage")).filter((l) => l.includes("squashfs-root"));
+  must(["unsquashfs", "-no-progress", "-no-xattrs", "-o", String(end), "-d", root, path], "unsquashfs could not open the AppImage");
+  const count = readdirSync(root, { recursive: true }).length + 1;
+  if (lines.length !== count) layout.push(`${lines.length} entries listed but ${count} unpacked`);
+  layout.push(...listingProblems(lines, "0"));
+  return { kind: "AppImage", root, layout, machine };
+}
+
+function openDeb(path: string, root: string, scratch: string): OpenPackage {
+  const bytes = readLimited(path);
+  const ascii = (from: number, to: number) => Buffer.from(bytes.subarray(from, to)).toString("latin1");
+  if (ascii(0, 8) !== "!<arch>\n") throw new AuditError("not a .deb file");
+  const members: Array<{ name: string; data: Uint8Array }> = [];
+  for (let at = 8; at < bytes.length; ) {
+    const size = Number(ascii(at + 48, at + 58).trim() || NaN);
+    if (!Number.isSafeInteger(size) || ascii(at + 58, at + 60) !== "`\n" || at + 60 + size > bytes.length) throw new AuditError("the .deb's list of parts is damaged");
+    members.push({ name: ascii(at, at + 16).trim().replace(/\/$/, ""), data: bytes.subarray(at + 60, at + 60 + size) });
+    at += 60 + size + (size % 2);
+  }
+  const names = members.map((m) => m.name).join(", ");
+  if (names !== "debian-binary, control.tar.xz, data.tar.xz") throw new AuditError(`the .deb holds ${names}, not debian-binary, control.tar.xz, data.tar.xz`);
+  const layout: string[] = [];
+  if (Buffer.from(members[0]!.data).toString("latin1") !== "2.0\n") layout.push("debian-binary does not say 2.0");
+  const mac = process.platform === "darwin";
+  const tar = mac ? "/usr/bin/bsdtar" : "tar";
+  for (const [i, into] of [[1, join(root, "DEBIAN")], [2, root]] as const) {
+    const { name, data } = members[i]!;
+    const archive = join(scratch, name);
+    writeFileSync(archive, data);
+    mkdirSync(into, { recursive: true });
+    const list = (...more: string[]) => outputLines(must([tar, ...more, "-tvf", archive], `tar could not list ${name}`));
+    layout.push(...listingProblems(list("--numeric-owner"), "0"));
+    layout.push(...listingProblems(mac ? list() : list("--xattrs", "--xattrs-include=*"), "root"));
+    const paths = outputLines(must([tar, "-tf", archive], `tar could not list ${name}`));
+    if (new Set(paths).size !== paths.length) layout.push(`${name} names a file twice`);
+    for (const p of paths) {
+      if (!p.startsWith("./") || p.split("/").includes("..")) throw new AuditError(`${name} would write outside its folder: ${p}`);
+      if (i === 2 && p !== "./" && !p.startsWith("./usr/")) layout.push(`installs outside /usr: ${p}`);
+    }
+    must([tar, "-xf", archive, "-C", into], `tar could not unpack ${name}`);
+  }
+  const control = readdirSync(join(root, "DEBIAN")).sort().join(", ");
+  if (control !== "control, md5sums") layout.push(`the package's own folder holds ${control}, not control, md5sums (an install script would run as root)`);
+  return { kind: "deb", root, layout, machine: null };
+}
+
+function linuxManifestLine(kind: LinuxPackageKind, file: BundleFile): string {
+  const [value] = manifestLine(file).split("  ") as [string];
+  return `${GENERATED.has(file.path) ? "generated" : value}  ${LINUX_SECTIONS[kind]}${file.path}`;
+}
+
+function isLinuxLine(line: string): boolean {
+  return Object.values(LINUX_SECTIONS).some((section) => line.includes(`  ${section}`));
+}
+
+const LINUX_NOTE = "# The Linux packages (generated: written anew by each build, so checked by what it says).";
+
+/** A manifest with one system's lines replaced and the other lines kept as they were. */
+export function mergeManifest(old: string, fresh: { mac?: string; linux?: ReadonlyMap<LinuxPackageKind, readonly BundleFile[]> }): string {
+  const oldLines = old.split("\n").filter((l) => l !== "" && l !== LINUX_NOTE);
+  const mac = fresh.mac?.trimEnd().split("\n") ?? oldLines.filter((l) => !isLinuxLine(l));
+  const linux = (Object.keys(LINUX_SECTIONS) as LinuxPackageKind[]).flatMap((kind) => {
+    const files = fresh.linux?.get(kind);
+    return files?.map((f) => linuxManifestLine(kind, f)) ?? oldLines.filter((l) => l.includes(`  ${LINUX_SECTIONS[kind]}`));
+  });
+  return `${[...mac, ...(linux.length ? [LINUX_NOTE, ...linux] : [])].join("\n")}\n`;
+}
+
+function checkLinuxManifest(kind: LinuxPackageKind, files: readonly BundleFile[], manifestText: string | null): CheckResult {
+  if (manifestText === null) return fail("manifest", "no manifest to compare against", []);
+  const section = LINUX_SECTIONS[kind];
+  const expected = new Map([...parseManifest(manifestText)].filter(([path]) => path.startsWith(section)));
+  const failures: string[] = [];
+  for (const file of files) {
+    const want = expected.get(section + file.path);
+    const got = linuxManifestLine(kind, file).split("  ")[0]!;
+    if (want === undefined) failures.push(`unexpected file: ${file.path}`);
+    else if (got !== want) failures.push(`changed: ${file.path} (manifest ${want.slice(0, 16)}, found ${got.slice(0, 16)})`);
+    expected.delete(section + file.path);
+  }
+  for (const path of expected.keys()) failures.push(`missing: ${path.slice(section.length)}`);
+  return failures.length === 0
+    ? pass("manifest", `${files.length} files match the manifest`)
+    : fail("manifest", `${failures.length} difference(s)`, failures);
+}
+
+function checkLinuxLibraries(programs: readonly BundleFile[], elfOf: (f: BundleFile) => ElfFacts, container: string | null): CheckResult {
+  const failures: string[] = [];
+  const evidence: string[] = [];
+  const machines = new Set(programs.map((f) => elfOf(f).machine as string));
+  if (container !== null) machines.add(container);
+  if (machines.size !== 1) failures.push(`built for more than one machine: ${[...machines].join(", ")}`);
+  for (const file of programs) {
+    const elf = elfOf(file);
+    const loader = elf.machine === "x86_64" ? "/lib64/ld-linux-x86-64.so.2" : "/lib/ld-linux-aarch64.so.1";
+    if (elf.interpreter !== loader) failures.push(`${file.path}: starts through ${elf.interpreter ?? "nothing"}, not ${loader}`);
+    if (!elf.pie) failures.push(`${file.path}: always loads at the same address`);
+    if (elf.executableStack) failures.push(`${file.path}: its stack can hold code`);
+    for (const p of elf.searchPaths) failures.push(`${file.path}: looks for libraries in ${p}`);
+    for (const lib of elf.needed) {
+      const why = Object.hasOwn(LINUX_LIBRARIES, lib) ? LINUX_LIBRARIES[lib] : undefined;
+      if (why === undefined) failures.push(`${file.path}: links ${lib}, which is not on the list`);
+      else evidence.push(`${file.path}: ${lib} (${why})`);
+    }
+    const { newest, refused } = glibcNeeded(elf.versions);
+    for (const name of refused) failures.push(`${file.path}: needs ${name}, newer than Ubuntu 22.04's C library (${NEWEST_GLIBC}) or private to it`);
+    evidence.push(`${file.path}: needs C library ${newest}`);
+  }
+  return failures.length === 0
+    ? pass("linked-libraries", `${programs.length} programs link only reviewed system libraries and start on Ubuntu 22.04`, evidence)
+    : fail("linked-libraries", `${failures.length} problem(s)`, [...failures, ...evidence]);
+}
+
+const linuxHelper = new Set([
+  "BeastQuest.ScriptApi.dll", "CommunityToolkit.Mvvm.dll", "Microsoft.CodeAnalysis.CSharp.dll",
+  "Microsoft.CodeAnalysis.dll", "Newtonsoft.Json.dll", "skua-runner.dll",
+  "skua-runner.deps.json", "skua-runner.runtimeconfig.json",
+].map((name) => "usr/Resources/skua-runner/" + name));
+
+function checkLinuxPrograms(kind: LinuxPackageKind, files: readonly BundleFile[], bytesOf: (f: BundleFile) => Uint8Array): CheckResult {
+  const failures: string[] = [];
+  for (const path of linuxHelper) {
+    const file = files.find((f) => f.path === path);
+    if (!file || file.kind !== "file" || isExecutableFile(file.absolute)) failures.push(path + ": expected a regular helper file without execute permission");
+    else if (path.endsWith(".dll")) {
+      const bytes = bytesOf(file);
+      if (bytes[0] !== 0x4d || bytes[1] !== 0x5a) failures.push(path + ": invalid assembly header");
+    } else {
+      try { JSON.parse(new TextDecoder().decode(bytesOf(file))); }
+      catch { failures.push(path + ": invalid helper metadata"); }
+    }
+  }
+  const programs = [LINUX_APP, LINUX_CLI];
+  const runnable = kind === "AppImage" ? [...programs, "AppRun"] : programs;
+  for (const path of runnable) {
+    const file = files.find((f) => f.path === path);
+    if (file === undefined) failures.push(`${path}: missing`);
+    else if (file.kind === "symlink" || !isExecutableFile(file.absolute)) failures.push(`${path}: can't be run`);
+    else if (programs.includes(path) && file.kind !== "elf") failures.push(`${path}: not a Linux program`);
+  }
+  for (const file of files) {
+    if (linuxHelper.has(file.path)) continue;
+    if (HELPER_FILE_RE.test(file.path) || UNLICENSED_FILE_RE.test(basename(file.path)) || file.path.includes("skua-runner")) {
+      failures.push(`${file.path}: unexpected helper file`);
+    }
+    if (file.kind === "symlink" || runnable.includes(file.path)) continue;
+    const bytes = bytesOf(file);
+    if (file.kind === "elf") failures.push(`${file.path}: a program or library that is not on the list`);
+    else if (startsWithShebang(bytes)) failures.push(`${file.path}: a script`);
+    else if (isMachO(bytes) || (bytes[0] === 0x4d && bytes[1] === 0x5a)) failures.push(`${file.path}: a program for another system`);
+    if (isExecutableFile(file.absolute)) failures.push(`${file.path}: marked as a program`);
+  }
+  return failures.length === 0
+    ? pass("programs", `only ${runnable.join(", ")} can be run with the reviewed C# helper files`)
+    : fail("programs", `${failures.length} problem(s)`, failures);
+}
+
+/** The metainfo and, in a .deb, the control file and the checksums. */
+function checkLinuxDetails(kind: LinuxPackageKind, files: readonly BundleFile[], elfOf: (f: BundleFile) => ElfFacts, template: string): CheckResult {
+  const failures: string[] = [];
+  const read = (path: string): string => {
+    const file = files.find((f) => f.path === path && f.kind === "file");
+    if (file === undefined) failures.push(`${path}: missing`);
+    return file === undefined ? "" : readLimited(file.absolute).toString("utf8");
+  };
+  const meta = read(METAINFO);
+  const [, version = "", date = ""] = /<release version="(\d+\.\d+\.\d+(?:-[0-9A-Za-z.]+)?)" date="(\d{4}-\d\d-\d\d)"\/>/.exec(meta) ?? [];
+  if (meta !== template.replace("@VERSION@", version).replace("@DATE@", date)) failures.push(`${METAINFO}: not the reviewed text with a version and a date filled in`);
+  if (kind === "deb") {
+    const text = read("DEBIAN/control");
+    const fields: Array<[string, string]> = [];
+    for (const line of text.replace(/\n$/, "").split("\n")) {
+      const m = /^([A-Za-z-]+): (.+)$/.exec(line);
+      if (m !== null) fields.push([m[1]!, m[2]!]);
+      else if (/^ \S/.test(line) && fields.at(-1)?.[0] === "Description") continue;
+      else failures.push(`DEBIAN/control: unexpected line: ${line.slice(0, 160)}`);
+    }
+    const got = fields.map(([name]) => name).join(", ");
+    const want = DEB_FIELDS.map(([name]) => name).join(", ");
+    if (got !== want) failures.push(`DEBIAN/control: has the fields ${got}, not ${want}`);
+    const values = new Map(fields);
+    for (const [name, value] of DEB_FIELDS) {
+      if (value !== null && values.get(name) !== value) failures.push(`DEBIAN/control: ${name} is ${values.get(name)}, not ${value}`);
+    }
+    const programs = files.filter((f) => f.kind === "elf").map(elfOf);
+    const arch = DEB_ARCH[programs[0]?.machine ?? ""];
+    if (values.get("Architecture") !== arch) failures.push(`DEBIAN/control: Architecture is ${values.get("Architecture")}, but the programs are for ${arch}`);
+    if (values.get("Version") !== version) failures.push(`DEBIAN/control: Version is ${values.get("Version")}, but the app's page says ${version}`);
+    if (!/^\d+$/.test(values.get("Installed-Size") ?? "")) failures.push("DEBIAN/control: Installed-Size is not a number");
+    const promised = /(?:^|, )libc6 \(>= (\d+(?:\.\d+)+)\)(?:,|$)/.exec(values.get("Depends") ?? "")?.[1];
+    for (const elf of programs) {
+      const { newest } = glibcNeeded(elf.versions);
+      if (promised === undefined || compareVersions(promised, newest) < 0) failures.push(`DEBIAN/control: asks for C library ${promised ?? "(none)"}, but a program needs ${newest}`);
+    }
+    const sums = new Map(outputLines(read("DEBIAN/md5sums")).map((l) => [l.slice(34), l.slice(0, 34)] as const));
+    for (const file of files.filter((f) => f.path.startsWith("usr/") && f.kind !== "symlink")) {
+      const sum = createHash("md5").update(readLimited(file.absolute)).digest("hex");
+      if (sums.get(file.path) !== `${sum}  `) failures.push(`DEBIAN/md5sums: wrong or missing for ${file.path}`);
+      sums.delete(file.path);
+    }
+    for (const path of sums.keys()) failures.push(`DEBIAN/md5sums: names ${path}, which is not in the package`);
+  }
+  return failures.length === 0
+    ? pass("package-details", `version ${version}, ${date}`)
+    : fail("package-details", `${failures.length} problem(s)`, failures);
+}
+
+export interface LinuxAuditOptions extends AuditOptions {
+  /** Tests build packages around a stand-in for the AppImage runtime. */
+  readonly runtimes?: Readonly<Record<string, string>>;
+}
+
+const METAINFO_TEMPLATE = join(dirname(import.meta.path), "../app/packages/linux", METAINFO_NAME);
+
+function auditOpenPackage(open: OpenPackage, files: readonly BundleFile[], options: AuditOptions): CheckResult[] {
+  const guide = checkGuide(open.root, files.map((f) => f.path), options.guidePath);
+  if (guide.hits.length) return [fail("guide-pack", guide.summary, guide.hits)];
+  const programs = files.filter((f) => f.kind === "elf");
+  const helperData = files.filter((f) => f.kind === "file" && linuxHelper.has(f.path));
+  if (programs.length === 0) throw new AuditError(`the ${open.kind} holds no programs`);
+  const { bytesOf, textBytesOf, stringsOf } = fileReader();
+  const budget = new ExpansionBudget();
+  const discord = checkDiscordSecrets(files, bytesOf, budget);
+  if (discord.status === "FAIL") return [discord];
+  const elfs = new Map<string, ElfFacts>();
+  const elfOf = (f: BundleFile): ElfFacts => {
+    let elf = elfs.get(f.path);
+    if (elf === undefined) elfs.set(f.path, (elf = readElf(bytesOf(f))));
+    return elf;
+  };
+  const importsOf = (f: BundleFile): string[] => [...elfOf(f).imports];
+  return [
+    open.layout.length === 0
+      ? pass("package-layout", "only the expected parts; every file belongs to root, with no special rights")
+      : fail("package-layout", `${open.layout.length} problem(s)`, open.layout),
+    checkLinuxDetails(open.kind, files, elfOf, readLimited(METAINFO_TEMPLATE).toString("utf8")),
+    checkForbiddenApis(programs, helperData, stringsOf, importsOf, LINUX_FORBIDDEN_APIS),
+    checkLinuxLibraries(programs, elfOf, open.machine),
+    checkBuilderIdentity(files, bytesOf, options, open.root, budget),
+    checkLinuxManifest(open.kind, files, options.manifestText),
+    checkNetworkLiterals(programs, helperData, stringsOf, textBytesOf, bytesOf, options.hostAllowlist, budget),
+    discord,
+    checkLinuxPrograms(open.kind, files, bytesOf),
+    checkControlSocket(programs, stringsOf, importsOf, { app: LINUX_APP, cli: LINUX_CLI }, LINUX_LISTEN_SYMBOLS),
+    pass("guide-pack", guide.summary),
+  ];
+}
+
+/** Both packages must install the same files, so what one was tested for holds for the other. */
+function checkSameFiles(files: ReadonlyMap<LinuxPackageKind, readonly BundleFile[]>): CheckResult {
+  const lines = (kind: LinuxPackageKind): Set<string> =>
+    new Set(
+      files.get(kind)!
+        .filter((f) => f.path.startsWith("usr/") && f.path !== APPIMAGE_LICENSE)
+        .map((f) => `${f.path} ${f.kind === "symlink" ? readlinkSync(f.absolute) : sha256(readLimited(f.absolute))}`),
+    );
+  const [a, b] = [lines("AppImage"), lines("deb")];
+  const differ = [...new Set([...a, ...b])].filter((l) => !(a.has(l) && b.has(l))).map((l) => l.split(" ")[0]!);
+  return differ.length === 0
+    ? pass("same-files", `the AppImage and the .deb hold the same ${a.size} files under usr`)
+    : fail("same-files", "the AppImage and the .deb differ", [...new Set(differ)]);
+}
+
+function withLinuxPackages<T>(
+  paths: readonly string[],
+  runtimes: Readonly<Record<string, string>>,
+  use: (open: ReadonlyMap<LinuxPackageKind, OpenPackage>, files: ReadonlyMap<LinuxPackageKind, readonly BundleFile[]>) => T,
+): T {
+  const scratch = mkdtempSync(join(tmpdir(), "audit-linux-"));
+  try {
+    const open = new Map<LinuxPackageKind, OpenPackage>();
+    const files = new Map<LinuxPackageKind, readonly BundleFile[]>();
+    for (const path of paths) {
+      const kind = linuxPackageKind(path);
+      if (kind === null || open.has(kind)) throw new AuditError("give one AppImage, one .deb, or one of each");
+      const work = join(scratch, kind);
+      const root = join(work, "root");
+      mkdirSync(work);
+      const pack = kind === "AppImage" ? openAppImage(resolve(path), root, runtimes) : openDeb(resolve(path), root, work);
+      open.set(kind, pack);
+      files.set(kind, listBundle(root, true));
+    }
+    return use(open, files);
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+}
+
+export function auditLinuxPackages(paths: readonly string[], options: LinuxAuditOptions): CheckResult[] {
+  return withLinuxPackages(paths, options.runtimes ?? APPIMAGE_RUNTIMES, (open, files) => {
+    const results = [...open.values()].flatMap((o) =>
+      auditOpenPackage(o, files.get(o.kind)!, options).map((r) => ({ ...r, name: `${o.kind} ${r.name}` })),
+    );
+    // A leaked secret or guide is reported alone, as on the Mac.
+    if (open.size === 2 && results.every((r) => r.status === "PASS" || !/guide-pack|discord-secrets/.test(r.name))) results.push(checkSameFiles(files));
+    return results;
+  });
+}
+
 export function formatResults(results: readonly CheckResult[]): string {
   const lines: string[] = [];
   for (const r of results) {
@@ -1489,14 +2215,44 @@ function main(argv: readonly string[]): number {
   const manifestFlag = args.indexOf("--manifest");
   const manifestPath = manifestFlag >= 0 ? args[manifestFlag + 1] : DEFAULT_MANIFEST;
   const positional = args.filter((a, i) => !a.startsWith("--") && !(manifestFlag >= 0 && i === manifestFlag + 1));
-  if (positional.length !== 1 || manifestPath === undefined) {
-    console.error("usage: bun scripts/audit-release.ts <BeastQuest.app> [--manifest <file>] [--write-manifest]");
+  const linux = positional.length > 0 && positional.every((p) => linuxPackageKind(p) !== null);
+  if ((positional.length !== 1 && !linux) || manifestPath === undefined) {
+    console.error("usage: bun scripts/audit-release.ts <BeastQuest.app> | <AppImage> <deb> [--manifest <file>] [--write-manifest]");
     return 2;
   }
   const bundle = positional[0]!;
+  const oldManifest = () => (existsSync(manifestPath) ? readLimited(manifestPath).toString("utf8") : null);
   try {
+    if (linux) {
+      if (write) {
+        return withLinuxPackages(positional, APPIMAGE_RUNTIMES, (open, files) => {
+          for (const [kind, { root }] of open) {
+            const guide = checkGuide(root, files.get(kind)!.map((f) => f.path));
+            if (guide.hits.length) {
+              console.error(formatResults([fail("guide-pack", guide.summary, guide.hits)]));
+              return 1;
+            }
+          }
+          writeAtomic(manifestPath, mergeManifest(oldManifest() ?? "", { linux: files }));
+          console.log(`wrote ${manifestPath}`);
+          return 0;
+        });
+      }
+      const results = auditLinuxPackages(positional, {
+        manifestText: oldManifest(),
+        hostAllowlist: { ...HOST_ALLOWLIST, ...LINUX_HOST_ALLOWLIST },
+        identifiers: builderIdentifiers(dirname(import.meta.path)),
+      });
+      console.log(formatResults(results));
+      return results.some((r) => r.status === "FAIL") ? 1 : 0;
+    }
     if (write) {
       const root = resolve(bundle);
+      // Without this, a mistyped path lists that whole folder as the app.
+      if (!existsSync(join(root, "Contents/Info.plist"))) {
+        console.error(`audit error: ${root} is not an app, so the manifest was left as it is`);
+        return 2;
+      }
       const files = listBundle(root);
       const guide = checkGuide(root, files.map(f => f.path));
       if (guide.hits.length) {
@@ -1504,12 +2260,12 @@ function main(argv: readonly string[]): number {
         return 1;
       }
       console.log(guide.summary);
-      writeAtomic(manifestPath, formatManifest(files));
+      writeAtomic(manifestPath, mergeManifest(oldManifest() ?? "", { mac: formatManifest(files) }));
       console.log(`wrote ${manifestPath}`);
       return 0;
     }
     const results = auditBundle(bundle, {
-      manifestText: existsSync(manifestPath) ? readLimited(manifestPath).toString("utf8") : null,
+      manifestText: oldManifest(),
       hostAllowlist: HOST_ALLOWLIST,
       identifiers: builderIdentifiers(dirname(import.meta.path)),
     });

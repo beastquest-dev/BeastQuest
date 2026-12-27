@@ -396,7 +396,9 @@ fn a_batch_is_copied_in_one_blit_pass() {
         with - without
     );
     assert!(pages < u64::from(CACHED) / 4);
-    assert_eq!(with - without, pages);
+    // Drawn copies, the default, need no blits.
+    let drawn = wgpu::hal::metal::aqw_draw_texture_copies();
+    assert_eq!(with - without, if drawn { 0 } else { pages });
 }
 
 const STAGE: (u32, u32) = (1920, 1080);
@@ -455,4 +457,131 @@ fn time_split_and_shared() {
             "{name}: a frame has {passes} render passes, {blend_copies} blend copies, {batch_copies} batch copies, {blits} blit passes; submit_frame median {recorded:.2} p95 {recorded95:.2} ms, until the GPU is done median {done:.2} p95 {done95:.2} ms"
         );
     }
+}
+
+fn cpu_ms() -> f64 {
+    #[repr(C)]
+    struct Timespec {
+        seconds: i64,
+        nanoseconds: i64,
+    }
+    unsafe extern "C" {
+        fn clock_gettime(clock: i32, time: *mut Timespec) -> i32;
+    }
+    const PROCESS_CPU_TIME: i32 = 12;
+    let mut time = Timespec {
+        seconds: 0,
+        nanoseconds: 0,
+    };
+    // SAFETY: `time` is a live `timespec`.
+    assert_eq!(unsafe { clock_gettime(PROCESS_CPU_TIME, &mut time) }, 0);
+    time.seconds as f64 * 1000.0 + time.nanoseconds as f64 / 1e6
+}
+
+/// CPU time of the process a second while frames shaped like a busy town's (the live log's
+/// counts a frame: about 340 passes, 6,000 draws, 80 cached pictures with filters) are drawn
+/// 24 times a second with the gaps between them. The renderer only: no scripts, no display
+/// list. `RUFFLE_BENCH_SHAPE=<draws>,<multiplies>,<overlays>,<cached>` changes the frame.
+/// cargo test --release -p ruffle_render_wgpu --test shared_blends -- --ignored --nocapture cpu_a_second
+#[test]
+#[ignore = "a benchmark, about a minute"]
+fn cpu_a_second_paced() {
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: i32) -> i32;
+        }
+        // SAFETY: a scheduling hint for the calling thread, as the app sets on its own.
+        let _ = unsafe { pthread_set_qos_class_self_np(0x21, 0) };
+    }
+    let shape = std::env::var("RUFFLE_BENCH_SHAPE").unwrap_or_else(|_| "4000,400,40,80".into());
+    let [draws, multiplies, overlays, cached]: [u32; 4] = shape
+        .split(',')
+        .map(|n| n.parse().expect("a number"))
+        .collect::<Vec<_>>()
+        .try_into()
+        .expect("four numbers");
+    let size = (1920, 1080);
+    let mut side = Side::new(true, size, StageQuality::High).expect("Metal");
+    let edge = NonZeroU32::new(CACHED_SIZE.0).expect("not 0");
+    while side.cached.len() < cached as usize {
+        let texture = side.backend.create_empty_texture(edge, edge);
+        side.cached.push(texture.expect("a texture"));
+    }
+    let frames: Vec<_> = (1..=48u32)
+        .map(|frame| {
+            let mut random = Random(frame.wrapping_mul(2_654_435_761));
+            let mut commands = CommandList::new();
+            for i in 0..draws {
+                side.draw(&mut commands, &mut random, size, 2);
+                for (count, mode) in [(multiplies, BlendMode::Multiply), (overlays, BlendMode::Overlay)]
+                {
+                    if count > 0 && i % (draws / count).max(1) == 0 {
+                        let mut blended = CommandList::new();
+                        side.draw(&mut blended, &mut random, size, 4);
+                        commands.blend(blended, RenderBlendMode::Builtin(mode));
+                    }
+                }
+            }
+            let mut entries = side.glowing(&mut commands, &mut random, size, cached);
+            for entry in &mut entries {
+                let mut inside = CommandList::new();
+                for _ in 0..12 {
+                    side.draw(&mut inside, &mut random, CACHED_SIZE, 1);
+                }
+                let mut blended = CommandList::new();
+                side.draw(&mut blended, &mut random, CACHED_SIZE, 1);
+                inside.blend(blended, RenderBlendMode::Builtin(BlendMode::Overlay));
+                entry.commands = inside;
+            }
+            (commands, entries)
+        })
+        .collect();
+    let (mut used, mut drawn, mut counts) = (0.0, Duration::ZERO, [0u64; 4]);
+    let interval = Duration::from_secs(1) / 24;
+    let mut next = Instant::now();
+    const WARM: u32 = 48;
+    const MEASURED: u32 = 480;
+    for frame in 0..WARM + MEASURED {
+        let (commands, entries) = &frames[frame as usize % frames.len()];
+        let commands = commands.clone();
+        let entries = entries
+            .iter()
+            .map(|entry| BitmapCacheEntry {
+                handle: entry.handle.clone(),
+                commands: entry.commands.clone(),
+                clear: entry.clear,
+                filters: entry.filters.clone(),
+                fresh: false,
+                ancestors: Vec::new(),
+            })
+            .collect();
+        perf_counters::take();
+        let before = cpu_ms();
+        let start = Instant::now();
+        side.submit(commands, entries);
+        let recorded = start.elapsed();
+        next += interval;
+        std::thread::sleep(next.saturating_duration_since(Instant::now()));
+        if frame >= WARM {
+            used += cpu_ms() - before;
+            drawn += recorded;
+            let frame_counts = perf_counters::take();
+            for (sum, counter) in counts.iter_mut().zip([
+                perf_counters::RENDER_PASS,
+                perf_counters::BLENDS_SHARED,
+                perf_counters::COPY_CAB_BATCH,
+                perf_counters::COPY_BLEND_PAGE,
+            ]) {
+                *sum += u64::from(frame_counts[counter]);
+            }
+        }
+    }
+    let seconds = f64::from(MEASURED) / 24.0;
+    let [passes, shared, copies, pages] = counts.map(|sum| sum / u64::from(MEASURED));
+    eprintln!(
+        "PACED cpu {:.1}% of a core; submit_frame {:.2} ms; a frame: {passes} passes, {shared} shared blends, {copies} batch copies, {pages} blend page copies",
+        used / seconds / 10.0,
+        drawn.as_secs_f64() * 1000.0 / f64::from(MEASURED),
+    );
 }

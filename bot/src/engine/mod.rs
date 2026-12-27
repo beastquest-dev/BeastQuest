@@ -2,10 +2,15 @@
 
 pub mod auto_attack;
 pub mod boosts;
+pub mod chain_act;
 pub mod consumables;
 pub mod drop_filter;
 pub mod enhance;
 pub mod gbot;
+#[cfg(test)]
+pub(crate) mod gbot_sim;
+#[cfg(test)]
+mod gbot_sweep_tests;
 pub mod maid;
 pub mod movement;
 pub mod options;

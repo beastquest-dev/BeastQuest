@@ -279,7 +279,13 @@ impl PerfStats {
         let video_memory = crate::mugetsu::video_memory()
             .map(|(budget, usage)| {
                 format!(
-                    "video memory {} / {} MB budget (transient textures apart: {}); ",
+                    "{} {} / {} MB budget (transient textures apart: {}); ",
+                    // On macOS this is Metal's currentAllocatedSize, all the device holds.
+                    if cfg!(target_os = "macos") {
+                        "video memory (Metal total)"
+                    } else {
+                        "video memory"
+                    },
                     usage >> 20,
                     budget >> 20,
                     if ruffle_render_wgpu::transient_textures_enabled() {
@@ -309,16 +315,6 @@ impl PerfStats {
                 "sharp snapshots: {copies} made, {draws} draws so far"
             );
         }
-        crate::memory_split::collect_if_flagged(|| {
-            let mut commit = 0usize;
-            let mut zero = [0usize; 7];
-            // SAFETY: plain out-pointers.
-            unsafe {
-                let [a, b, c, d, e, f, g] = &mut zero;
-                libmimalloc_sys::mi_process_info(a, b, c, d, e, &mut commit, f, g);
-            }
-            commit as u64
-        });
         crate::heap_census::report();
         // `RUFFLE_RETENTION_TEST=<class>` runs one report at startup, to check the tool itself.
         if self.windows_logged == 1
@@ -2145,6 +2141,7 @@ impl MainWindow {
                             );
                         }
                         memory_watch(&mut player);
+                        crate::heap_cleanup::tick(self.player.active_bot().as_deref());
                         crate::mugetsu::memory_warning_tick(events);
                         perf.log_object_counts(&mut player);
                         crate::mugetsu::low_quality_tick(&mut player, perf.last_drawn_fps, events);
@@ -2171,11 +2168,9 @@ impl MainWindow {
                 } else {
                     self.tick_background_tabs(new_time);
                 }
-                self.check_redraw();
-            } else {
-                // Still check for GUI redraws (e.g. clicking "Restore Flash Rendering") while throttled.
-                self.check_redraw();
             }
+            // While throttled too (e.g. clicking "Restore Flash Rendering").
+            self.check_redraw();
             // The background tabs waiting for the shown tab's frame to be drawn: now that it
             // was (or nothing will be drawn, or it took long).
             if let Some(since) = self.background_after_render
@@ -2743,9 +2738,9 @@ impl ApplicationHandler<RuffleEvent> for App {
                     self, EventLoopExtStartupNotify, WindowAttributesExtStartupNotify,
                 };
                 use winit::platform::wayland::WindowAttributesExtWayland;
-                // Match `grimlite-ri.desktop` (`StartupWMClass=grimlite-ri`) so Wayland & X11
+                // Match `beastquest.desktop` (`StartupWMClass=beastquest`) so Wayland & X11
                 // taskbars/docks associate the window with its launcher entry and icon.
-                window_attributes = window_attributes.with_name("grimlite-ri", "grimlite-ri");
+                window_attributes = window_attributes.with_name("beastquest", "beastquest");
                 if let Some(token) = event_loop.read_token_from_env() {
                     startup_notify::reset_activation_token_env();
                     window_attributes = window_attributes.with_activation_token(token);

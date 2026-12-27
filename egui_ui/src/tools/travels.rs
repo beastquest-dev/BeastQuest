@@ -876,11 +876,7 @@ impl TravelsWindow {
                         let btn = egui::Button::new(
                             RichText::new(format!("{} (#{})", enh.label(), enh.shop_id()))
                                 .size(crate::theme::Type::CAPTION)
-                                .color(if selected {
-                                    theme::Palette::TEXT_PRIMARY
-                                } else {
-                                    theme::Palette::TEXT_PRIMARY
-                                }),
+                                .color(theme::Palette::TEXT_PRIMARY),
                         )
                         .fill(if selected {
                             theme::Palette::ACCENT_SELECT

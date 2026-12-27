@@ -39,8 +39,15 @@ fn scratch() -> PathBuf {
         std::process::id(),
         N.fetch_add(1, Ordering::Relaxed)
     ));
-    std::fs::create_dir_all(&dir).unwrap();
+    private_dir(&dir);
     dir
+}
+
+/// The client refuses a control folder others can write to, whatever umask runs the tests.
+fn private_dir(dir: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::create_dir_all(dir).unwrap();
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
 }
 
 struct Running {
@@ -246,7 +253,7 @@ fn mcp_never_resends_a_command_that_changes_something() {
     use std::io::{BufRead, BufReader};
     use std::os::unix::net::UnixListener;
     let dir = scratch().join("control");
-    std::fs::create_dir_all(&dir).unwrap();
+    private_dir(&dir);
     std::fs::write(dir.join("token"), "t").unwrap();
     let listener = UnixListener::bind(dir.join("control.sock")).unwrap();
     let seen = Arc::new(Mutex::new(Vec::<String>::new()));

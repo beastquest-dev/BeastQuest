@@ -31,8 +31,9 @@ const CLIENT_NAME: &str = concat!("beastquest-cli/", env!("CARGO_PKG_VERSION"));
     version,
     about = "Drive a running BeastQuest from the command line or an AI agent",
     long_about = "Drive a running BeastQuest from the command line or an AI agent.\n\n\
-        Turn it on in BeastQuest under Settings > AI Control. Logging in is never possible \
-        through it; log in yourself in the app.\n\n\
+        Turn it on in BeastQuest under Settings > AI Control. It never sees a password. \
+        It can log a tab back in, but only on the character that tab played last; for the first \
+        login, log in yourself in the app.\n\n\
         Exit codes: 0 done, 1 a command failed or was refused, 2 bad arguments, \
         3 BeastQuest is not running or AI Control is off, 4 the connection failed."
 )]
@@ -43,6 +44,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Look up offline AQW Wiki facts, even when the app is closed.
+    Look { #[arg(required = true)] words: Vec<String> },
     /// List every command the app understands (works without the app).
     Commands {
         /// The catalogue as JSON, exactly as the app has it.
@@ -138,12 +141,18 @@ enum ScriptsAction {
 }
 
 fn main() -> ExitCode {
+    grimlite_bot::home_path::keep_new_files_private();
     let cli = Cli::parse();
     ExitCode::from(run(cli.command))
 }
 
 fn run(command: Command) -> u8 {
     match command {
+        Command::Look { words } => {
+            let answer = grimlite_bot::lookup::look(&words.join(" "));
+            println!("{}", serde_json::to_string_pretty(&answer).unwrap());
+            EXIT_OK
+        }
         Command::Commands { json } => print_commands(json),
         Command::Run {
             cmds,
@@ -345,7 +354,7 @@ fn run_scripts(action: ScriptsAction) -> u8 {
             })
         }
         ScriptsAction::Run { id, tab } => {
-            one_call("scripts.run", json!({"id": id}), tab, |v| print_json(v))
+            one_call("scripts.run", json!({"id": id}), tab, print_json)
         }
     }
 }

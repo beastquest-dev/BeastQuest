@@ -112,14 +112,57 @@ internal sealed partial class KillPart : BotPart, IScriptKill
     public void Monster(Monster monster) => Monster(monster, null);
     public void Monster(Monster monster, CancellationToken? token)
     {
+        RestIfLow(token);
         Bot.Wait.ForMonsterSpawn(monster.MapID);
         if (token?.IsCancellationRequested != true && Bot.Combat.Attack(monster)) WaitForDeath(token);
     }
     public void Monster(int id) => KillById(id, null);
     public void Monster(int id, CancellationToken? token) => KillById(id, token);
 
+    // The same numbers as BeastQuest's own rest between fights (bot/src/commands/combat.rs).
+    private const int RestMs = 15_000, FightEndsMs = 1_000, RestHelped = 10, RestAgainMs = 120_000;
+    private long _noRestUntil;
+
+    /// <summary>
+    /// Between fights, rests below <see cref="RuntimeSettings.RestBelow"/> percent health until full,
+    /// attacked, or 15 s have passed. Does nothing in a run started without that setting, so a script
+    /// a player runs keeps its own timing. A stop ends the wait at once.
+    /// </summary>
+    internal void RestIfLow(CancellationToken? token)
+    {
+        int below = Bot.Runtime.Settings.RestBelow;
+        if (below <= 0 || Environment.TickCount64 < _noRestUntil || !Bot.Player.Playing) return;
+        int before = HealthPercent();
+        if (before <= 0 || before >= below) return;
+        if (!RestWait(() => !Bot.Player.InCombat, FightEndsMs, 100, token) || !Bot.Player.Playing) return;
+        Host.Flash("rest", true);
+        RestWait(() => !Bot.Player.Playing || Bot.Player.InCombat || HealthPercent() >= 100, RestMs, 250, token);
+        // A rest that gives nothing back (attacked at once, a map that hurts) is not tried before every fight.
+        if (HealthPercent() < before + RestHelped) _noRestUntil = Environment.TickCount64 + RestAgainMs;
+    }
+
+    private int HealthPercent()
+    {
+        int max = Bot.Player.MaxHealth;
+        return max <= 0 ? 0 : (int)(Math.Max(0, Bot.Player.Health) * 100L / max);
+    }
+
+    /// <summary>Waits for a condition; false when the time, the script or its token ran out first.</summary>
+    private bool RestWait(Func<bool> done, int ms, int every, CancellationToken? token)
+    {
+        long until = Environment.TickCount64 + ms;
+        while (!Bot.ShouldExit && token?.IsCancellationRequested != true)
+        {
+            if (done()) return true;
+            if (Environment.TickCount64 >= until) return false;
+            Pause(every);
+        }
+        return false;
+    }
+
     private void KillByName(string name, CancellationToken? token)
     {
+        RestIfLow(token);
         string[] names = name.Split('|', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
         Bot.Wait.ForTrue(() => token?.IsCancellationRequested == true || names.Any(Bot.Monsters.Exists), 10);
         foreach (string target in names)
@@ -133,6 +176,7 @@ internal sealed partial class KillPart : BotPart, IScriptKill
 
     private void KillById(int id, CancellationToken? token)
     {
+        RestIfLow(token);
         Bot.Wait.ForMonsterSpawn(id);
         if (token?.IsCancellationRequested != true && Bot.Combat.Attack(id)) WaitForDeath(token);
     }
@@ -240,6 +284,8 @@ internal sealed partial class HuntPart : BotPart, IScriptHunt
 
     private void HuntByName(string name, CancellationToken? token)
     {
+        // Before choosing a monster: it may be gone after a rest.
+        Bot.KillImpl.RestIfLow(token);
         string[] names = name.Split('|', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
         long since = Environment.TickCount64;
         while (!Cancelled(token) && !Bot.ShouldExit && _goal?.Done != true)
@@ -258,6 +304,7 @@ internal sealed partial class HuntPart : BotPart, IScriptHunt
 
     private void HuntById(int id, CancellationToken? token)
     {
+        Bot.KillImpl.RestIfLow(token);
         long since = Environment.TickCount64;
         while (!Cancelled(token) && !Bot.ShouldExit)
         {

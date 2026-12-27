@@ -1,5 +1,5 @@
-//! Where the webhook address is kept between launches: the Mac's Keychain, and nowhere else.
-//! Other systems have no store here yet, so there it lasts until the app quits.
+//! Where the webhook address is kept between launches: the Mac's Keychain or the Linux desktop's
+//! keyring, and nowhere else. Other systems have no store here, so there it lasts until the app quits.
 
 /// One secret. The errors are in our own words and never hold it.
 pub trait Vault: Send + Sync {
@@ -10,12 +10,17 @@ pub trait Vault: Send + Sync {
     fn delete(&self) -> Result<(), String>;
 }
 
+/// What the owner calls this system's store.
+pub const STORE: &str = if cfg!(target_os = "linux") { "Keyring" } else { "Keychain" };
+
 /// This system's store.
 pub fn system_vault() -> Box<dyn Vault> {
-    // A unit test must never touch the owner's Keychain.
+    // A unit test must never touch the owner's Keychain or keyring.
     #[cfg(all(target_os = "macos", not(test)))]
     return Box::new(Keychain);
-    #[cfg(not(all(target_os = "macos", not(test))))]
+    #[cfg(all(target_os = "linux", not(test)))]
+    return Box::new(keyring::Keyring);
+    #[cfg(not(all(any(target_os = "macos", target_os = "linux"), not(test))))]
     Box::new(Session)
 }
 
@@ -36,6 +41,10 @@ impl Vault for Session {
         Ok(())
     }
 }
+
+#[cfg(target_os = "linux")]
+#[path = "vault_keyring.rs"]
+mod keyring;
 
 #[cfg(all(target_os = "macos", not(test)))]
 struct Keychain;

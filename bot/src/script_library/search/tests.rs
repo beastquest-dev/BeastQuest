@@ -304,7 +304,7 @@ fn reference_only_results_look_different_until_the_runner_is_available() {
     // The library applies today's answer: C# scripts can't run here yet.
     let cs_at = lib.entries.iter().position(|e| e.entry.title == "Collect Void Auras").unwrap();
     let gbot_at = lib.entries.iter().position(|e| e.entry.title == "Solo Bot for Void Auras").unwrap();
-    assert_eq!(crate::script_library::skua::skua_runner_available(), false);
+    assert!(!crate::script_library::skua::skua_runner_available());
     assert_eq!((lib.look(cs_at), lib.look(gbot_at)), (ResultLook::ReferenceOnly, ResultLook::Runnable));
 }
 

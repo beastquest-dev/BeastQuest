@@ -269,7 +269,7 @@ pub(super) fn extract_combat_anims(message: &MessageInfo) -> Option<&[Value]> {
 }
 
 pub(super) fn spawn_focus_taunt(bot: Arc<Bot>, target: String, delay_ms: u64) {
-    let _ = std::thread::Builder::new()
+    let _ = crate::clock::Builder::new()
         .name("grimlite-focus-taunt".into())
         .spawn(move || {
             run_focus_taunt(&bot, &target, delay_ms);
@@ -278,7 +278,7 @@ pub(super) fn spawn_focus_taunt(bot: Arc<Bot>, target: String, delay_ms: u64) {
 
 pub(super) fn run_focus_taunt(bot: &Bot, target: &str, delay_ms: u64) {
     if delay_ms > 0 {
-        std::thread::sleep(Duration::from_millis(delay_ms));
+        crate::clock::sleep(Duration::from_millis(delay_ms));
     }
     let Some(flash) = bot.flash() else { return };
     if target != "*" {
@@ -301,12 +301,12 @@ pub(super) fn run_focus_taunt(bot: &Bot, target: &str, delay_ms: u64) {
         if let Ok(wait_ms) = flash.call_int("skillAvailable", &[FlashArg::from("5")])
             && wait_ms > 0
         {
-            std::thread::sleep(Duration::from_millis((wait_ms as u64).min(12_000)));
+            crate::clock::sleep(Duration::from_millis((wait_ms as u64).min(12_000)));
         }
         let _ = flash.call_bool("forceUseSkill", &[FlashArg::from("5")]);
-        std::thread::sleep(Duration::from_millis(500));
+        crate::clock::sleep(Duration::from_millis(500));
         let _ = flash.call_bool("useSkill", &[FlashArg::from("5")]);
-        std::thread::sleep(Duration::from_millis(300));
+        crate::clock::sleep(Duration::from_millis(300));
     }
 }
 

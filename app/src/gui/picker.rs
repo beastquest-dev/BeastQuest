@@ -129,7 +129,7 @@ impl FilePicker {
             let file = files.remove(0);
             tracing::info!(
                 "There's only one .swf file in the directory, treating it as the root: {}",
-                grimlite_bot::home_path::display_path(&file.path())
+                grimlite_bot::home_path::display_path(file.path())
             );
             return Some((directory, file.path().to_path_buf()));
         }

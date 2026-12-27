@@ -374,7 +374,7 @@ impl MaidPreset {
     pub fn apply_to(self, cfg: &mut MaidConfig) {
         cfg.class_preset = self;
         match self {
-            Self::None => return,
+            Self::None => (),
             Self::EC => {
                 cfg.skill_list = "4,3,2,1,2,1,2,1,2".into();
                 cfg.safe_skill_list.clear();

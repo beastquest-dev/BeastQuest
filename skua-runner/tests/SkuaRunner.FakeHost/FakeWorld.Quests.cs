@@ -46,6 +46,9 @@ public sealed partial class FakeWorld
     /// <summary>Every kill (and map item) also gives a third of what each accepted quest still needs.</summary>
     public bool KillsServeQuests { get; set; }
 
+    /// <summary>A real server sends quests newer than QuestData.json: a quest with no requirements stands in for one.</summary>
+    public bool ServeUnknownQuests { get; set; }
+
     /// <summary>XP for one kill; a level takes 100.</summary>
     public int XpPerKill { get; set; } = 10;
 
@@ -194,6 +197,11 @@ public sealed partial class FakeWorld
 
     private void LoadQuest(int id)
     {
+        if (ServeUnknownQuests && id > 0 && Quests is not null && !Quests.ContainsKey(id))
+            Quests = new Dictionary<int, FakeQuest>(Quests)
+            {
+                [id] = new FakeQuest(id, $"Quest {id}", 0, 0, 0, 0, false, null, Array.Empty<FakeQuestItem>(), Array.Empty<FakeQuestItem>(), Array.Empty<FakeQuestItem>(), 0),
+            };
         if (Quests?.GetValueOrDefault(id) is not FakeQuest q)
             return;
         static JsonObject Item(FakeQuestItem i) => new()
@@ -327,7 +335,7 @@ internal static partial class ScriptMaps
 {
     private static readonly Dictionary<string, IReadOnlyList<FakeMap>> Cache = new();
 
-    [GeneratedRegex("""\bHuntMonster\(\s*"(?<map>[^"]+)",\s*"(?<mon>[^"]+)"(?:,\s*"(?<item>[^"]+)"(?:,\s*(?<qty>\d+)(?:,\s*(?:isTemp:\s*)?(?<temp>true|false))?)?)?""")]
+    [GeneratedRegex("""\b(?:HuntMonster|DailyRoutine)\(\s*(?:\d+,\s*)?"(?<map>[^"]+)",\s*"(?<mon>[^"]+)"(?:,\s*"(?<item>[^"]+)"(?:,\s*(?<qty>\d+)(?:,\s*(?:isTemp:\s*)?(?<temp>true|false))?)?)?(?:,\s*cell:\s*"(?<cell>[^"]+)")?""")]
     private static partial Regex Hunt();
 
     [GeneratedRegex("""\bKillMonster\(\s*"(?<map>[^"]+)",\s*"(?<cell>[^"]+)",\s*"[^"]*",\s*"(?<mon>[^"]+)"(?:,\s*"(?<item>[^"]+)"(?:,\s*(?<qty>\d+)(?:,\s*(?:isTemp:\s*)?(?<temp>true|false))?)?)?""")]
@@ -339,8 +347,20 @@ internal static partial class ScriptMaps
     [GeneratedRegex("""\\u([0-9A-Fa-f]{4})""")]
     private static partial Regex Escape();
 
-    [GeneratedRegex("""\b(?:Join|MapItemQuest)\(\s*(?:\d+,\s*)?"(?<map>[^"]+)"(?:,\s*"(?<cell>[^"]+)")?""")]
+    [GeneratedRegex("""\b(?:Join|MapItemQuest|BuyItem|GetMapItem|HuntMonsterMapID)\(\s*(?:\d+,\s*)*"(?<map>[^"]+)"(?:,\s*"(?<cell>[^"]+)")?""")]
     private static partial Regex Join();
+
+    private static readonly (string Routine, string Map, string Cell, string[] Targets)[] Bosses =
+    [
+        ("Escherion", "escherion", "Boss", ["Fake Monster", "Staff of Inversion", "Escherion"]),
+        ("Vath", "stalagbite", "r2", ["Vath", "Stalagbite"]),
+        ("Kitsune", "kitsune", "Boss", ["Kitsune"]),
+        ("Trigoras", "trigoras", "Enter", ["Trigoras"]),
+        ("DoomKitten", "doomkitten", "Enter", ["Doomkitten"]),
+    ];
+
+    [GeneratedRegex("""\bKill(?<boss>Escherion|Vath|Kitsune|Trigoras|DoomKitten)\(\s*"(?<item>[^"]+)(?=")""")]
+    private static partial Regex Boss();
 
     private sealed class Building
     {
@@ -400,7 +420,29 @@ internal static partial class ScriptMaps
             }
         }
 
+        // CoreBots has its own routines for a few bosses: they name the item only, and attack by MonMapID.
+        Dictionary<string, Dictionary<string, FakeDrop>> wanted = new(StringComparer.Ordinal);
+        foreach (string file in Directory.EnumerateFiles(root, "*.cs", SearchOption.AllDirectories))
+        {
+            foreach (Match m in Boss().Matches(File.ReadAllText(file)))
+            {
+                string routine = m.Groups["boss"].Value, item = m.Groups["item"].Value;
+                if (!wanted.TryGetValue(routine, out Dictionary<string, FakeDrop>? drops))
+                    wanted[routine] = drops = new(StringComparer.OrdinalIgnoreCase);
+                if (!ids.TryGetValue(item, out int id))
+                    ids[item] = id = 9_000_000 + ids.Count;
+                drops.TryAdd(item, new FakeDrop(id, item, 1, Temp: false));
+            }
+        }
+
         List<FakeMap> result = new();
+        foreach (var (routine, name, cell, targets) in Bosses)
+        {
+            FakeDrop[] drops = wanted.TryGetValue(routine, out Dictionary<string, FakeDrop>? d) ? d.Values.ToArray() : [];
+            FakeMonster[] fixedMonsters = targets.Select((mon, i) => new FakeMonster(i + 1, mon, cell, Drops: drops)).ToArray();
+            maps.Remove(name);
+            result.Add(new FakeMap(name, new[] { "Enter", cell }.Distinct().ToArray(), fixedMonsters));
+        }
         foreach ((string name, Building b) in maps)
         {
             int n = 0;

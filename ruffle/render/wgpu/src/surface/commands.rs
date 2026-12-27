@@ -1,4 +1,5 @@
 use super::target::PoolOrArcTexture;
+use crate::profiling::Scope;
 use crate::backend::RenderTargetMode;
 use crate::blend::TrivialBlend;
 use crate::blend::{BlendType, ComplexBlend};
@@ -24,7 +25,6 @@ use std::mem;
 use std::sync::Arc;
 use swf::{BlendMode, Color, ColorTransform, Twips};
 use wgpu::Backend;
-use wgpu_profiler::Scope;
 
 /// AQW build: shape vertices start at a multiple of this in the shared shape buffers (and of
 /// their own size within a shape), a multiple of both vertex sizes, so every draw from a buffer

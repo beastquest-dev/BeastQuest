@@ -146,7 +146,8 @@ fn skill_rules_opens_no_network_path_and_never_sleeps() {
     }
     // The only sleep is the real clock's, which the loops never call (SK4).
     for (file, source) in SOURCES {
-        let sleeps = source.matches("thread::sleep").count();
+        let sleeps =
+            source.matches("thread::sleep").count() + source.matches("clock::sleep(").count();
         let allowed = usize::from(*file == "loops.rs");
         assert_eq!(sleeps, allowed, "{file} sleeps");
     }

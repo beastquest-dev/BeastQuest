@@ -4,12 +4,18 @@ using Microsoft.Win32.SafeHandles;
 
 namespace SkuaRunner;
 
-/// <summary>A pinned macOS directory. All child operations accept a single name.</summary>
+/// <summary>A pinned directory. All child operations accept a single name.</summary>
 internal sealed class PrivateDirectory : IDisposable
 {
-    private const int DirectoryFlag = 0x100000, NoFollow = 0x100, NoFollowAny = 0x20000000,
-        CloseOnExec = 0x1000000, NonBlock = 4, CreateNew = 0x200 | 0x800 | 1;
-    private const int Missing = 2, Exists = 17, AtSymlinkNoFollow = 0x20;
+    private static bool Linux => OperatingSystem.IsLinux() && RuntimeInformation.ProcessArchitecture == Architecture.X64;
+    private static int DirectoryFlag => Linux ? 0x10000 : 0x100000;
+    private static int NoFollow => Linux ? 0x20000 : 0x100;
+    private static int CloseOnExec => Linux ? 0x80000 : 0x1000000;
+    private static int NonBlock => Linux ? 0x800 : 4;
+    private static int CreateNew => Linux ? 0xc1 : 0xa01;
+    private static int AtSymlinkNoFollow => Linux ? 0x100 : 0x20;
+    private const int NoFollowAny = 0x20000000;
+    private const int Missing = 2, Exists = 17;
     private const int DirMode = 0x1c0, FileMode = 0x180; // 0700, 0600
     private readonly SafeFileHandle handle;
     private PrivateDirectory(int fd) => handle = new((IntPtr)fd, true);
@@ -23,12 +29,14 @@ internal sealed class PrivateDirectory : IDisposable
 
     public static PrivateDirectory Open(string path, bool create = false, bool cache = false)
     {
-        if (!OperatingSystem.IsMacOS()) throw new IOException("Private storage requires macOS");
+        if (OperatingSystem.IsWindows() || (!OperatingSystem.IsMacOS() && !Linux)) throw new IOException("Private storage requires macOS or x86-64 Linux");
         string full = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
         // macOS exposes these system directories through aliases at the volume root.
-        if (full is "/var" or "/tmp" || full.StartsWith("/var/", StringComparison.Ordinal) || full.StartsWith("/tmp/", StringComparison.Ordinal))
+        if (!Linux && (full is "/var" or "/tmp" || full.StartsWith("/var/", StringComparison.Ordinal) || full.StartsWith("/tmp/", StringComparison.Ordinal)))
             full = "/private" + full;
-        int fd = open(full, DirectoryFlag | NoFollowAny | CloseOnExec);
+        // Linux openat2 RESOLVE_NO_SYMLINKS covers all components, like O_NOFOLLOW_ANY.
+        OpenHow how = new() { Flags = (ulong)(DirectoryFlag | CloseOnExec), Resolve = 4 };
+        int fd = Linux ? (int)OpenAt2(437, -100, full, ref how, 24) : open(full, DirectoryFlag | NoFollowAny | CloseOnExec);
         if (fd < 0)
         {
             int error = Marshal.GetLastPInvokeError();
@@ -85,14 +93,14 @@ internal sealed class PrivateDirectory : IDisposable
 
     private static Stat Inspect(SafeFileHandle file)
     {
-        int status = Arm ? fstat(file, out Stat info) : fstat64(file, out info);
+        int status = Arm || Linux ? fstat(file, out Stat info) : fstat64(file, out info);
         return status == 0 ? info : throw Error("file metadata", Marshal.GetLastPInvokeError());
     }
 
     private Stat? Entry(string name)
     {
         Leaf(name);
-        int status = Arm ? fstatat(handle, name, out Stat info, AtSymlinkNoFollow)
+        int status = Arm || Linux ? fstatat(handle, name, out Stat info, AtSymlinkNoFollow)
                          : fstatat64(handle, name, out info, AtSymlinkNoFollow);
         if (status == 0) return info;
         int error = Marshal.GetLastPInvokeError();
@@ -124,7 +132,7 @@ internal sealed class PrivateDirectory : IDisposable
         using FileStream stream = new(file, FileAccess.Read);
         stream.ReadExactly(bytes);
         if (stream.ReadByte() >= 0) throw new IOException($"File changed during read: {name}");
-        if (touch) futimes(file, IntPtr.Zero);
+        if (touch && !Linux) futimes(file, IntPtr.Zero);
         return bytes;
     }
 
@@ -149,7 +157,7 @@ internal sealed class PrivateDirectory : IDisposable
             if (!overwrite) return;
         }
         string tmp = $"{key ?? ".write"}.{Guid.NewGuid():N}.tmp";
-        const int flags = CreateNew | NoFollow | CloseOnExec;
+        int flags = CreateNew | NoFollow | CloseOnExec;
         int fd = Arm ? createArm(handle, Leaf(tmp), flags, 0, 0, 0, 0, 0, FileMode)
                      : createIntel(handle, Leaf(tmp), flags, FileMode);
         if (fd < 0) throw Error(tmp, Marshal.GetLastPInvokeError());
@@ -159,7 +167,8 @@ internal sealed class PrivateDirectory : IDisposable
         {
             RandomAccess.Write(file, bytes, 0);
             const uint RenameExcl = 4;
-            moved = renameatx_np(handle, tmp, handle, name, overwrite ? 0u : RenameExcl) == 0;
+            moved = Linux ? renameat2(handle, tmp, handle, name, overwrite ? 0u : 1u) == 0
+                : renameatx_np(handle, tmp, handle, name, overwrite ? 0u : RenameExcl) == 0;
             if (!moved)
             {
                 int error = Marshal.GetLastPInvokeError();
@@ -169,16 +178,35 @@ internal sealed class PrivateDirectory : IDisposable
         finally { if (!moved) unlinkat(handle, tmp, 0); }
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    private struct OpenHow { public ulong Flags, Mode, Resolve; }
+    [DllImport("libc", EntryPoint = "syscall", SetLastError = true)]
+    private static extern long OpenAt2(long nr, int dir, string path, ref OpenHow how, nuint size);
+    [DllImport("libc", SetLastError = true)]
+    private static extern int renameat2(SafeFileHandle from, string oldName, SafeFileHandle to, string newName, uint flags);
+
     // Darwin's 64-bit stat layout. Intel names the 64-bit inode entry points explicitly.
     [StructLayout(LayoutKind.Explicit, Size = 144)]
     private struct Stat
     {
-        [FieldOffset(4)] public ushort Mode;
-        [FieldOffset(6)] public ushort Links;
-        [FieldOffset(16)] public uint Owner;
-        [FieldOffset(48)] public long Modified;
-        [FieldOffset(56)] public long Nanoseconds;
-        [FieldOffset(96)] public long Size;
+        [FieldOffset(4)] private ushort macMode;
+        [FieldOffset(24)] private ushort linuxMode;
+        public ushort Mode => Linux ? linuxMode : macMode;
+        [FieldOffset(6)] private ushort macLinks;
+        [FieldOffset(16)] private ulong linuxLinks;
+        public ulong Links => Linux ? linuxLinks : macLinks;
+        [FieldOffset(16)] private uint macOwner;
+        [FieldOffset(28)] private uint linuxOwner;
+        public uint Owner => Linux ? linuxOwner : macOwner;
+        [FieldOffset(48)] private long macModified;
+        [FieldOffset(88)] private long linuxModified;
+        public long Modified => Linux ? linuxModified : macModified;
+        [FieldOffset(56)] private long macNanoseconds;
+        [FieldOffset(96)] private long linuxNanoseconds;
+        public long Nanoseconds => Linux ? linuxNanoseconds : macNanoseconds;
+        [FieldOffset(96)] private long macSize;
+        [FieldOffset(48)] private long linuxSize;
+        public long Size => Linux ? linuxSize : macSize;
     }
 
     private static bool Arm => RuntimeInformation.ProcessArchitecture == Architecture.Arm64;

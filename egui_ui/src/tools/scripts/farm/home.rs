@@ -72,10 +72,10 @@ impl ScriptsWindow {
             if theme::choice_row(ui, "More", "Dailies, bosses, seasonal").clicked() {
                 self.farm.go(Page::More);
             }
-            match theme::link_row(ui, &["Make my own"], &["Search all"]) {
-                Some("Make my own") => {
+            match theme::link_row(ui, &["Bot Maker"], &["Search all"]) {
+                Some("Bot Maker") => {
                     self.templates.restart();
-                    self.farm.go(Page::Make);
+                    self.farm.go(Page::Maker);
                 }
                 Some(_) => self.open_list(Scope::All),
                 None => {}

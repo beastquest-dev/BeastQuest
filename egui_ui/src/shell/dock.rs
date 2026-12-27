@@ -137,7 +137,7 @@ pub(crate) fn show_column(root: &mut Ui, view: &DockView) -> Rect {
 
 /// The grab area on the dock's left edge. The game is resized once, when the drag ends, not on
 /// every frame of the drag (each game resize reallocates its picture).
-fn splitter(ui: &mut Ui, full: Rect, width: f32) {
+fn splitter(ui: &Ui, full: Rect, width: f32) {
     let ctx = ui.ctx().clone();
     let grab = Rect::from_min_max(
         full.left_top() - egui::vec2(SPLITTER_W * 0.5, 0.0),

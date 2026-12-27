@@ -315,7 +315,7 @@ fn grab_quests(bot: &Arc<Bot>, order: GrabOrderBy, detailed: bool) -> Vec<GrabNo
         .collect();
 
     match order {
-        GrabOrderBy::Name => quests.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase())),
+        GrabOrderBy::Name => quests.sort_by_key(|a| a.1.to_lowercase()),
         GrabOrderBy::Id => quests.sort_by_key(|a| a.0),
     }
 
@@ -490,10 +490,10 @@ fn grab_quests(bot: &Arc<Bot>, order: GrabOrderBy, detailed: bool) -> Vec<GrabNo
         .collect()
 }
 
-fn find_reward_meta<'a>(
-    o_rewards: Option<&'a serde_json::Map<String, Value>>,
+fn find_reward_meta(
+    o_rewards: Option<&serde_json::Map<String, Value>>,
     item_id: i32,
-) -> Option<&'a Value> {
+) -> Option<&Value> {
     let map = o_rewards?;
     let key = item_id.to_string();
     if let Some(v) = map.get(&key) {
@@ -576,7 +576,7 @@ fn grab_items(bot: &Arc<Bot>, inventory: bool) -> Vec<GrabNode> {
     } else {
         bot.state.bank.read().clone()
     };
-    items.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    items.sort_by_key(|a| a.name.to_lowercase());
     items
         .into_iter()
         .map(|it| GrabNode {
@@ -631,7 +631,7 @@ fn grab_temp_items(bot: &Arc<Bot>) -> Vec<GrabNode> {
     }
 
     let mut items = bot.state.temp_inventory.read().clone();
-    items.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    items.sort_by_key(|a| a.name.to_lowercase());
     items
         .into_iter()
         .map(|it| GrabNode {
@@ -646,6 +646,8 @@ fn grab_temp_items(bot: &Arc<Bot>) -> Vec<GrabNode> {
 }
 
 fn grab_monsters(bot: &Arc<Bot>, order: GrabOrderBy, all_in_map: bool) -> Vec<GrabNode> {
+    // The type is written out once, where it is used; an alias would only move it.
+    #[allow(clippy::type_complexity)]
     let mut mons: Vec<(i32, i32, String, String, String, i32, i32, i32)> = Vec::new();
 
     if !all_in_map
@@ -717,7 +719,7 @@ fn grab_monsters(bot: &Arc<Bot>, order: GrabOrderBy, all_in_map: bool) -> Vec<Gr
     }
 
     match order {
-        GrabOrderBy::Name => mons.sort_by(|a, b| a.2.to_lowercase().cmp(&b.2.to_lowercase())),
+        GrabOrderBy::Name => mons.sort_by_key(|a| a.2.to_lowercase()),
         GrabOrderBy::Id => mons.sort_by_key(|a| a.1),
     }
 

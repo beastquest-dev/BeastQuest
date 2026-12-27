@@ -124,7 +124,6 @@ fn configure_native_options(native_options: &mut eframe::NativeOptions) {
         }
         if pref.eq_ignore_ascii_case("wgpu") {
             native_options.renderer = eframe::Renderer::Wgpu;
-            return;
         }
     }
 
@@ -152,6 +151,7 @@ fn configure_native_options(native_options: &mut eframe::NativeOptions) {
 }
 
 fn main() -> eframe::Result {
+    grimlite_bot::home_path::keep_new_files_private();
     install_crash_logger();
     // On macOS, passing `None` makes `eframe` fall back to the built-in egui logo, while passing
     // a 64x64 bitmap overwrites the crisp `.app` bundle `BeastQuest.icns` Dock icon. Passing
@@ -169,7 +169,7 @@ fn main() -> eframe::Result {
         centered: cfg!(windows),
         viewport: egui::ViewportBuilder::default()
             .with_title("BeastQuest — Headless")
-            .with_app_id("grimlite-headless")
+            .with_app_id("beastquest-headless")
             .with_inner_size([1080.0, 680.0])
             .with_icon(Arc::new(icon)),
         ..Default::default()
@@ -902,9 +902,8 @@ impl eframe::App for HeadlessApp {
                         .show(ui, |ui| {
                             render_telemetry_card(ui, &id, sess, &snap, running, ready);
 
+                            ui.add_space(6.0);
                             if ready {
-                                ui.add_space(6.0);
-
                                 // 1. Bot Controls card
                                 grimlite_egui::theme::card(ui, "Bot Controls", |ui| {
                                     let bot_running = sess.bot.runner.is_running();
@@ -1103,7 +1102,6 @@ impl eframe::App for HeadlessApp {
                                     });
                                 });
                             } else if running {
-                                ui.add_space(6.0);
                                 grimlite_egui::theme::card(ui, "Status", |ui| {
                                     ui.label(
                                         RichText::new(
@@ -1115,7 +1113,6 @@ impl eframe::App for HeadlessApp {
                                     );
                                 });
                             } else {
-                                ui.add_space(6.0);
                                 grimlite_egui::theme::card(ui, "Disconnected", |ui| {
                                     ui.label(
                                         RichText::new(

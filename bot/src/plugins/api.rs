@@ -91,7 +91,7 @@ pub(super) fn register_api(
             )?;
         }
         {
-            let st = ui_state.clone();
+            let st = ui_state;
             ui_tbl.set(
                 "set",
                 gate.own(lua, move |_, (id, val): (String, Value)| {

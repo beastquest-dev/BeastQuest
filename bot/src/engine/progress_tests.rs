@@ -243,6 +243,7 @@ fn the_goal_comes_from_item_steps_and_chain_lines_not_the_pickup_list() {
                 quantity: "10".into(),
                 is_temp: false,
                 hunt: false,
+                quest_id: 0,
             },
             hunt("fang", "25"),
             hunt("[item]", "5"),
@@ -1021,7 +1022,6 @@ fn the_watch_finishes_while_a_game_call_is_blocked() {
         .expect("the game call started");
     let (done_tx, done_rx) = mpsc::channel();
     {
-        let bot = bot.clone();
         std::thread::Builder::new()
             .name("watch-under-test".into())
             .spawn(move || {
@@ -1076,7 +1076,6 @@ fn a_slow_probe_does_not_hold_the_tracker() {
         .expect("the probe ran");
     let (done_tx, done_rx) = mpsc::channel();
     {
-        let t = t.clone();
         std::thread::spawn(move || {
             let _ = t.snapshot();
             let _ = t.watch(&|| now, &Observation::default);
@@ -1634,10 +1633,10 @@ fn legitimate_waits_and_long_fights_never_start_a_recovery() {
         let s = r.at.get();
         r.set(|o| {
             o.hunt_monster_listed = Some(true);
-            if s % 20 == 0 {
+            if s.is_multiple_of(20) {
                 hit(o);
             }
-            if s % (25 * MIN) == 0 {
+            if s.is_multiple_of(25 * MIN) {
                 o.counts.deaths += 1;
             }
         });
@@ -1653,7 +1652,7 @@ fn legitimate_waits_and_long_fights_never_start_a_recovery() {
     r.hunting("frogzard");
     for _ in 0..6 * 60 * MIN {
         r.at.set(r.at.get() + 1);
-        if r.at.get() % 5 == 0 {
+        if r.at.get().is_multiple_of(5) {
             r.set(kill);
         }
         if let Some(stall) = r.check() {
@@ -1951,6 +1950,7 @@ fn endless_hunt() -> BotCommand {
         quantity: "5".into(),
         is_temp: false,
         hunt: false,
+        quest_id: 0,
     }
 }
 
@@ -1992,4 +1992,35 @@ fn stop_ends_a_step_that_never_ends() {
         assert!(Instant::now() < end, "the step went on after Stop");
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+#[test]
+fn a_stall_names_what_the_quests_still_lack() {
+    let state = GameState::default();
+    let req = |name: &str, required| crate::state::QuestReq {
+        item_id: 0,
+        name: name.into(),
+        required,
+        is_temp: false,
+    };
+    let quest = |id, accepted, reqs| crate::state::QuestInfo { id, name: String::new(), accepted, reqs };
+    {
+        let mut quests = state.quests.write();
+        quests.insert(1, quest(1, true, vec![req("Bone", 5), req("Skull", 2), req("Ash", 1)]));
+        quests.insert(2, quest(2, true, vec![req("Fang", 3), req("", 1)]));
+        quests.insert(3, quest(3, false, vec![req("Claw", 9)]));
+    }
+    state.inventory.write().push(SimpleItem { name: "Fang".into(), qty: 1, ..Default::default() });
+    let lacking = lacking(&state);
+    assert_eq!(
+        lacking_words(&lacking, 0),
+        " Still needed: Fang 1/3 (quest 2), Bone 0/5 (quest 1), Skull 0/2 (quest 1), and 1 more."
+    );
+    assert_eq!(lacking_words(&lacking, 2), " Still needed: Fang 1/3 (quest 2).");
+    assert_eq!(lacking_words(&lacking, 9), "");
+
+    let r = Rig::new(None);
+    r.set(|o| o.lacking = lacking.clone());
+    let (_, stall) = r.run(60 * MIN).expect("nothing happens, so it stalls");
+    assert!(stall.reason.contains("Still needed: Fang 1/3 (quest 2)"), "{}", stall.reason);
 }

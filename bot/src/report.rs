@@ -5,12 +5,19 @@
 //! the app's own warnings, and the report shows our wording of that warning with everything that
 //! varied (names, servers, paths, error text) replaced by `...`. Only the time and short plain
 //! numbers marked `{n}` come from the line. A line that matches nothing is counted, not shown.
+//!
+//! A report always fits one Discord message ([`MAX_LEN`]). Whole lines are left out for that,
+//! never part of one, and the report says how many.
 
 use crate::options::{BotOptions, OptionField};
 use std::fmt::Write as _;
 
 /// How many log lines a report shows, newest last.
 pub const MAX_LOG_LINES: usize = 30;
+
+/// The longest report. A Discord message holds 2,000, which leaves 200 for the player's own words.
+/// Counted in UTF-16 units, so never less than what Discord counts.
+pub const MAX_LEN: usize = 1_800;
 
 /// The app's own error and warning lines, as they stand in the source. `{n}` is a plain number,
 /// shown as it was; `{}` is anything else, shown as `...`.
@@ -59,8 +66,10 @@ const KNOWN_LINES: &[&str] = &[
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Facts {
     pub app_version: String,
-    /// `CFBundleVersion` of the running app; `None` outside an app bundle.
+    /// `CFBundleVersion` of the running app; `None` outside an app bundle. On Linux, which package
+    /// it runs from.
     pub app_build: Option<String>,
+    /// The system's version: macOS's, or the Linux distribution's name and version.
     pub macos_version: Option<String>,
     pub chip: Option<String>,
     pub memory_bytes: Option<u64>,
@@ -83,9 +92,9 @@ impl Facts {
         Self {
             app_version: env!("CARGO_PKG_VERSION").to_owned(),
             app_build: bundle_build(),
-            macos_version: sysctl_text("kern.osproductversion"),
-            chip: sysctl_text("machdep.cpu.brand_string"),
-            memory_bytes: sysctl_u64("hw.memsize"),
+            macos_version: system_version(),
+            chip: chip(),
+            memory_bytes: memory_bytes(),
             ..Self::default()
         }
     }
@@ -124,8 +133,46 @@ pub fn on_off(on: bool) -> &'static str {
     if on { "on" } else { "off" }
 }
 
-/// The whole report. `log` is the debug log, oldest first.
+/// The whole report, at most [`MAX_LEN`] long. `log` is the debug log, oldest first.
 pub fn build(facts: &Facts, log: &[String]) -> String {
+    let safe: Vec<String> = log.iter().filter_map(|line| safe_line(line)).collect();
+    let last = &safe[safe.len().saturating_sub(MAX_LOG_LINES)..];
+    fit(facts, last, log.len() - safe.len())
+}
+
+fn fits(report: &str) -> bool {
+    report.encode_utf16().count() <= MAX_LEN
+}
+
+/// The report with as many of `lines` (already safe to show, oldest first) as fit, the newest
+/// first in line. Settings go only when the report is too long without any log line.
+fn fit(facts: &Facts, lines: &[String], unknown: usize) -> String {
+    let all: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let mut settings = facts.game_options.len() + facts.performance.len();
+    let whole = write(facts, settings, &all, 0, unknown);
+    if fits(&whole) {
+        return whole;
+    }
+    while settings > 0 && !fits(&write(facts, settings, &[], all.len(), unknown)) {
+        settings -= 1;
+    }
+    let with = |kept: &[&str]| write(facts, settings, kept, all.len() - kept.len(), unknown);
+    let mut kept: Vec<&str> = Vec::new();
+    for line in all.iter().rev() {
+        kept.insert(0, line);
+        if !fits(&with(&kept)) {
+            kept.remove(0);
+            // A line too long to show at all is passed over; otherwise the older ones go.
+            if fits(&with(&[line])) {
+                break;
+            }
+        }
+    }
+    with(&kept)
+}
+
+/// The text itself, with the first `settings` settings and `lines` of the log.
+fn write(facts: &Facts, settings: usize, lines: &[&str], lines_dropped: usize, unknown: usize) -> String {
     let known = |text: &Option<String>| text.as_deref().and_then(plain).unwrap_or_else(|| "unknown".to_owned());
     let mut out = String::from("BeastQuest problem report\n\n");
     let _ = writeln!(
@@ -134,7 +181,7 @@ pub fn build(facts: &Facts, log: &[String]) -> String {
         plain(&facts.app_version).unwrap_or_else(|| "unknown".to_owned()),
         known(&facts.app_build)
     );
-    let _ = writeln!(out, "macOS: {}", known(&facts.macos_version));
+    let _ = writeln!(out, "{SYSTEM}: {}", known(&facts.macos_version));
     let _ = writeln!(out, "Chip: {}", known(&facts.chip));
     let _ = writeln!(out, "Memory: {}", size(facts.memory_bytes, 1 << 30, "GB"));
     let _ = writeln!(out, "App memory use: {}", size(facts.app_memory_bytes, 1 << 20, "MB"));
@@ -150,26 +197,32 @@ pub fn build(facts: &Facts, log: &[String]) -> String {
         }
     );
     let _ = writeln!(out, "AI Control: {}", facts.ai_control.map_or("off (not in this build)", on_off));
+    let mut room = settings;
     for (title, rows) in [("Game options (this tab)", &facts.game_options), ("Performance", &facts.performance)] {
         let _ = writeln!(out, "\n{title}");
         if rows.is_empty() {
             out.push_str("unknown\n");
         }
-        for (label, value) in rows {
+        for (label, value) in rows.iter().take(room) {
             let _ = writeln!(out, "{label}: {}", plain(value).unwrap_or_else(|| "unknown".to_owned()));
         }
+        let left_out = rows.len().saturating_sub(room);
+        if left_out > 0 {
+            let _ = writeln!(out, "Settings left out to keep this short: {left_out}");
+        }
+        room = room.saturating_sub(rows.len());
     }
 
-    let shown: Vec<String> = log.iter().filter_map(|line| safe_line(line)).collect();
     out.push_str("\nLast errors and warnings (\"...\" marks details left out)\n");
-    if shown.is_empty() {
+    if lines_dropped > 0 {
+        let _ = writeln!(out, "Older lines left out to keep this short: {lines_dropped}");
+    } else if lines.is_empty() {
         out.push_str("none\n");
     }
-    for line in &shown[shown.len().saturating_sub(MAX_LOG_LINES)..] {
+    for line in lines {
         let _ = writeln!(out, "{line}");
     }
-    let left_out = log.len() - shown.len();
-    let _ = writeln!(out, "Other log lines, not shown: {left_out}");
+    let _ = writeln!(out, "Other log lines, not shown: {unknown}");
     out
 }
 
@@ -233,13 +286,27 @@ fn size(bytes: Option<u64>, unit: u64, name: &str) -> String {
     bytes.map_or_else(|| "unknown".to_owned(), |b| format!("{} {name}", b / unit))
 }
 
+/// What the report calls the system.
+const SYSTEM: &str = if cfg!(target_os = "linux") { "Linux" } else { "macOS" };
+
 /// `CFBundleVersion` from the Info.plist beside the running app.
+#[cfg(not(target_os = "linux"))]
 fn bundle_build() -> Option<String> {
     let exe = std::env::current_exe().ok()?;
     let plist = std::fs::read_to_string(exe.parent()?.parent()?.join("Info.plist")).ok()?;
     plist_build(&plist)
 }
 
+/// The package the running app came in.
+#[cfg(target_os = "linux")]
+fn bundle_build() -> Option<String> {
+    if crate::home_path::appimage().is_some() {
+        return Some("AppImage".to_owned());
+    }
+    std::env::current_exe().ok()?.starts_with("/usr/").then(|| "deb".to_owned())
+}
+
+#[cfg(any(not(target_os = "linux"), test))]
 fn plist_build(plist: &str) -> Option<String> {
     let after = plist.split_once("<key>CFBundleVersion</key>")?.1;
     let value = after.trim_start().strip_prefix("<string>")?.split_once("</string>")?.0;
@@ -262,18 +329,89 @@ fn sysctl_bytes(name: &str) -> Option<Vec<u8>> {
     })
 }
 
-#[cfg(not(target_os = "macos"))]
-fn sysctl_bytes(_name: &str) -> Option<Vec<u8>> {
-    None
-}
-
+#[cfg(target_os = "macos")]
 fn sysctl_text(name: &str) -> Option<String> {
     let bytes = sysctl_bytes(name)?;
     plain(std::str::from_utf8(&bytes).ok()?.trim_end_matches('\0'))
 }
 
+#[cfg(target_os = "macos")]
 fn sysctl_u64(name: &str) -> Option<u64> {
     Some(u64::from_ne_bytes(sysctl_bytes(name)?.try_into().ok()?))
+}
+
+#[cfg(target_os = "macos")]
+fn system_version() -> Option<String> {
+    sysctl_text("kern.osproductversion")
+}
+
+#[cfg(target_os = "macos")]
+fn chip() -> Option<String> {
+    sysctl_text("machdep.cpu.brand_string")
+}
+
+#[cfg(target_os = "macos")]
+fn memory_bytes() -> Option<u64> {
+    sysctl_u64("hw.memsize")
+}
+
+#[cfg(target_os = "linux")]
+fn system_version() -> Option<String> {
+    os_release_name(&std::fs::read_to_string("/etc/os-release").ok()?)
+}
+
+#[cfg(target_os = "linux")]
+fn chip() -> Option<String> {
+    cpuinfo_model(&std::fs::read_to_string("/proc/cpuinfo").ok()?)
+}
+
+#[cfg(target_os = "linux")]
+fn memory_bytes() -> Option<u64> {
+    meminfo_total(&std::fs::read_to_string("/proc/meminfo").ok()?)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn system_version() -> Option<String> {
+    None
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn chip() -> Option<String> {
+    None
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn memory_bytes() -> Option<u64> {
+    None
+}
+
+/// The distribution's name and version, such as "Ubuntu 22.04" (`os-release`). A rolling
+/// distribution has a name only.
+#[cfg(any(target_os = "linux", test))]
+fn os_release_name(text: &str) -> Option<String> {
+    let value = |key: &str| {
+        text.lines()
+            .find_map(|line| line.strip_prefix(key)?.strip_prefix('='))
+            .map(|v| v.trim().trim_matches(['"', '\'']).to_owned())
+            .filter(|v| !v.is_empty())
+    };
+    let name = value("NAME")?;
+    plain(&value("VERSION_ID").map_or_else(|| name.clone(), |version| format!("{name} {version}")))
+}
+
+/// The processor's name from `/proc/cpuinfo`, without what [`plain`] would turn away
+/// ("Intel(R) Core(TM) i5 CPU @ 3.10GHz" keeps everything before the speed).
+#[cfg(any(target_os = "linux", test))]
+fn cpuinfo_model(text: &str) -> Option<String> {
+    let (_, name) = text.lines().find(|line| line.starts_with("model name"))?.split_once(':')?;
+    plain(name.split('@').next()?)
+}
+
+/// All the memory the system has, in bytes, from `/proc/meminfo`.
+#[cfg(any(target_os = "linux", test))]
+fn meminfo_total(text: &str) -> Option<u64> {
+    let kb = text.lines().find_map(|line| line.strip_prefix("MemTotal:"))?;
+    kb.trim().strip_suffix("kB")?.trim().parse::<u64>().ok()?.checked_mul(1024)
 }
 
 #[cfg(test)]
@@ -369,14 +507,100 @@ mod tests {
 
     #[test]
     fn the_last_lines_are_shown_and_the_rest_counted() {
-        let mut log: Vec<String> =
-            (0..MAX_LOG_LINES + 5).map(|i| stamp(&format!("[Quest] Failed to accept {i}: quest not loaded"))).collect();
+        let mut log: Vec<String> = (0..MAX_LOG_LINES + 5).map(|i| stamp(&format!("[Bot] Stopped: {i}"))).collect();
+        log.insert(0, stamp("[Quest] Failed to accept 4: quest not loaded"));
         log.push(stamp("[Login] Connected as Heroname"));
         let report = build(&Facts::default(), &log);
-        assert_eq!(report.matches("quest not loaded").count(), MAX_LOG_LINES);
-        assert!(!report.contains("accept 4:") && report.contains("accept 5:") && report.contains("accept 34:"));
+        assert_eq!(report.matches("[Bot] Stopped: ...").count(), MAX_LOG_LINES, "{report}");
+        assert!(!report.contains("quest not loaded") && !report.contains("left out to keep"), "{report}");
         assert!(report.contains("Other log lines, not shown: 1"));
         assert!(build(&Facts::default(), &[]).contains("none\n"));
+    }
+
+    fn length(report: &str) -> usize {
+        report.encode_utf16().count()
+    }
+
+    fn quest_log(lines: usize) -> Vec<String> {
+        (0..lines).map(|i| stamp(&format!("[Quest] Failed to accept {}: quest not loaded", 100_000 + i))).collect()
+    }
+
+    /// Facts as a full report has them, with every value as long as `value`.
+    fn full_facts(value: &str) -> Facts {
+        let long = |rows: Vec<(&'static str, String)>| rows.into_iter().map(|(l, _)| (l, value.to_owned())).collect();
+        Facts {
+            app_version: value.to_owned(),
+            app_build: Some(value.to_owned()),
+            macos_version: Some(value.to_owned()),
+            chip: Some(value.to_owned()),
+            memory_bytes: Some(u64::MAX),
+            app_memory_bytes: Some(u64::MAX),
+            open_tabs: Some(usize::MAX),
+            game_options: long(game_options(&BotOptions::default())),
+            performance: vec![("Slow down in background", value.to_owned()); 6],
+            helper_ready: false,
+            helper_running: false,
+            ai_control: None,
+        }
+    }
+
+    #[test]
+    fn a_long_log_loses_its_oldest_lines_whole_and_says_how_many() {
+        let facts = full_facts("on");
+        // Five lines more than a report ever shows: those are not in the count.
+        let log = quest_log(MAX_LOG_LINES + 5);
+        let report = build(&facts, &log);
+        assert!(length(&report) <= MAX_LEN, "{}", length(&report));
+        let shown: Vec<&str> = report.lines().filter(|l| l.contains("[Quest]")).collect();
+        let newest: Vec<String> = log[log.len() - shown.len()..].iter().filter_map(|l| safe_line(l)).collect();
+        assert_eq!(shown, newest, "the newest lines, whole and in order");
+        assert!(shown.len() > 5 && shown.len() < MAX_LOG_LINES, "{}", shown.len());
+        let left_out = MAX_LOG_LINES - shown.len();
+        assert!(report.contains(&format!("\nOlder lines left out to keep this short: {left_out}\n")), "{report}");
+        // One more line would not have fit.
+        assert!(length(&report) + newest[0].len() + 1 > MAX_LEN, "room was left: {}", length(&report));
+        assert!(report.contains("Slow down in background: on"), "settings stay");
+        assert!(!report.contains("Settings left out"));
+    }
+
+    #[test]
+    fn the_limit_holds_with_the_longest_values_and_lines() {
+        let longest = "W".repeat(60);
+        assert_eq!(plain(&longest).as_deref(), Some(longest.as_str()));
+        assert_eq!(plain(&"W".repeat(61)), None, "a longer value is never shown");
+        let mut facts = full_facts(&longest);
+        // Many more settings than there are today.
+        facts.performance = vec![("Slow down in background", longest); 60];
+        for lines in [0, 1, MAX_LOG_LINES, 500] {
+            let report = build(&facts, &quest_log(lines));
+            assert!(length(&report) <= MAX_LEN, "{lines} lines: {}", length(&report));
+            assert!(report.contains("App version: WWW") && report.contains("AI Control: "), "{report}");
+            let settings = report.lines().filter(|l| l.ends_with("WWW") && !l.starts_with(SYSTEM) && !l.starts_with("Chip"));
+            let counted: usize = report
+                .lines()
+                .filter_map(|l| l.strip_prefix("Settings left out to keep this short: ")?.parse::<usize>().ok())
+                .sum();
+            assert_eq!(settings.count() + counted, facts.game_options.len() + 60, "every setting shown or counted");
+        }
+        // Every known warning at its longest.
+        for shape in KNOWN_LINES {
+            let line = stamp(&shape.replace("{}", "x").replace("{n}", "999999999"));
+            let report = build(&full_facts("on"), &vec![line; MAX_LOG_LINES]);
+            assert!(length(&report) <= MAX_LEN, "{shape}: {}", length(&report));
+        }
+    }
+
+    #[test]
+    fn a_line_that_can_not_fit_is_left_out_whole_and_counted() {
+        let facts = full_facts("on");
+        let lines = ["12:00:01 first".to_owned(), "12:00:02 second".to_owned(), "x".repeat(MAX_LEN)];
+        let report = fit(&facts, &lines, 3);
+        assert!(length(&report) <= MAX_LEN && !report.contains("xx"), "{report}");
+        assert!(report.contains("short: 1\n12:00:01 first\n12:00:02 second\nOther log lines, not shown: 3"), "{report}");
+        // Counted in UTF-16 units: each of these is two.
+        let emoji = ["\u{1F600}".repeat(MAX_LEN / 2)];
+        let report = fit(&facts, &emoji, 0);
+        assert!(!report.contains('\u{1F600}') && report.contains("short: 1\n"), "{report}");
     }
 
     #[test]
@@ -398,9 +622,10 @@ mod tests {
             ai_control: Some(false),
         };
         let report = build(&facts, &[]);
+        let system = format!("{SYSTEM}: 27.2");
         for row in [
             "App version: 1.0.0 (build 42)",
-            "macOS: 27.2",
+            &system,
             "Chip: Apple M4 Pro",
             "Memory: 24 GB",
             "App memory use: 812 MB",
@@ -425,6 +650,7 @@ mod tests {
         assert_eq!(plist_build("<key>CFBundleVersion</key><string>/Users/x</string>"), None);
     }
 
+    /// Mac only: it asks the real macOS for its version and chip. Linux has its own test.
     #[cfg(target_os = "macos")]
     #[test]
     fn this_mac_answers() {
@@ -432,6 +658,28 @@ mod tests {
         assert!(facts.macos_version.is_some_and(|v| v.starts_with(|c: char| c.is_ascii_digit())));
         assert!(facts.chip.is_some());
         assert!(facts.memory_bytes.is_some_and(|b| b >= 1 << 30));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn this_linux_system_answers() {
+        let facts = Facts::from_system();
+        assert!(facts.macos_version.is_some());
+        assert!(facts.memory_bytes.is_some_and(|b| b >= 1 << 30));
+    }
+
+    #[test]
+    fn linux_facts_are_read_as_plain_words() {
+        let release = "PRETTY_NAME=\"Ubuntu 22.04.5 LTS\"\nNAME=\"Ubuntu\"\nVERSION_ID=\"22.04\"\n";
+        assert_eq!(os_release_name(release).as_deref(), Some("Ubuntu 22.04"));
+        assert_eq!(os_release_name("NAME='Arch Linux'\n").as_deref(), Some("Arch Linux"));
+        assert_eq!(os_release_name("NAME=\"/home/x\"\n"), None);
+        assert_eq!(os_release_name(""), None);
+        let cpu = "processor\t: 0\nmodel name\t: Intel(R) Core(TM) i5-2400 CPU @ 3.10GHz\n";
+        assert_eq!(cpuinfo_model(cpu).as_deref(), Some("Intel(R) Core(TM) i5-2400 CPU"));
+        assert_eq!(cpuinfo_model("processor : 0\n"), None);
+        assert_eq!(meminfo_total("MemTotal:       16384000 kB\nMemFree: 1 kB\n"), Some(16_384_000 * 1024));
+        assert_eq!(meminfo_total("MemFree: 1 kB\n"), None);
     }
 
     /// A warning reworded in the source would silently stop showing up in reports.

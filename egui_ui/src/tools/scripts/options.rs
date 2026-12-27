@@ -909,6 +909,8 @@ impl SavedOptionsStore {
     }
 }
 
+// Each argument is a separate input; a struct would only rename them.
+#[allow(clippy::too_many_arguments)]
 fn opt_field(
     group: &str,
     name: &str,
@@ -2222,9 +2224,9 @@ mod tests {
         let store2 = SavedOptionsStore::default();
         let modal2 = Modal::open_local(
             "Bot".into(),
-            script.clone(),
+            script,
             raw.into(),
-            sha.clone(),
+            sha,
             form2,
             ModalMode::BeforeRun,
         );

@@ -63,6 +63,9 @@ internal static class RunCommand
             return ExitCodes.NoSandbox;
         }
         Sandbox.PrepareHome();
+        // The folder the app started us in is closed to the sandbox, and .NET asks for it before it starts a
+        // process or resolves a relative path: a script's stop handler would die there halfway.
+        Directory.SetCurrentDirectory(cl.DataDir);
 
         HostConnection host;
         bool hostLost = false;
@@ -106,6 +109,7 @@ internal static class RunCommand
             ReportedVersion = cl.ReportedVersion,
             RequestTimeout = cl.RequestTimeout,
             AutoCancelDialogs = cl.CancelDialogs,
+            RestBelow = cl.RestBelow,
             EchoLogs = !cl.Quiet,
         }, host);
         runtimeRef = runtime;
@@ -120,7 +124,7 @@ internal static class RunCommand
         });
         Unsupported.Reporter = member => runtime.LogError($"not supported yet: {member}");
 
-        runtime.LogInfo(Sandbox.State == SandboxState.Host ? "macOS sandbox: on (BeastQuest)" : "macOS sandbox: on");
+        runtime.LogInfo(OperatingSystem.IsLinux() ? "Linux safety box enabled" : Sandbox.State == SandboxState.Host ? "macOS sandbox: on (BeastQuest)" : "macOS sandbox: on");
         if (!host.IsScript)
             runtime.LogWarning(AgentModeNotice(host));
 
@@ -390,7 +394,9 @@ internal static class RunCommand
         }
         if (scriptError)
         {
-            runtime.LogError($"script failed: {failure!.GetType().Name}: {failure.Message}");
+            runtime.LogError(failure is NotAllowedException
+                ? $"This script needs a right it was not given: {failure.Message}"
+                : $"script failed: {failure!.GetType().Name}: {failure.Message}");
             if (failure.StackTrace is string trace)
                 runtime.LogDebug(trace);
             runtime.SendState("failed", $"{failure.GetType().Name}: {failure.Message}");

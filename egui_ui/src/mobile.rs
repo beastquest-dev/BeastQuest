@@ -1583,7 +1583,10 @@ fn paint_mobile_icon(
 
         MobileIcon::Tools => {
             // Sleek symmetrical 45° gamer wrench with crimson core groove
-            let r = |u: f32, v: f32| p((u - v) * 0.7071, (u + v) * 0.7071);
+            let r = |u: f32, v: f32| p(
+                (u - v) * std::f32::consts::FRAC_1_SQRT_2,
+                (u + v) * std::f32::consts::FRAC_1_SQRT_2,
+            );
             let wrench = vec![
                 r(-2.4, -7.0),
                 r(-1.5, -4.0),

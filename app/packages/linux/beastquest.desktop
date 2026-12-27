@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=BeastQuest
+GenericName=AdventureQuest Worlds client
+Comment=Play AdventureQuest Worlds and run bots
+Exec=beastquest
+Icon=beastquest
+Terminal=false
+Categories=Game;
+Keywords=aqw;adventurequest;bot;flash;
+StartupWMClass=beastquest

@@ -63,12 +63,12 @@ impl QuestCoordinator {
     /// Space batches and automatic quest loads on this tab, including consecutive chain steps.
     pub(crate) fn load_quest(&self, flash: &Flash, id: i32, run: &AtomicBool) {
         while run.load(Ordering::Acquire) {
-            let wait = self.reserve_load(Instant::now());
+            let wait = self.reserve_load(crate::clock::now());
             if wait.is_zero() {
                 let _ = flash.call_bool("loadQuest", &[FlashArg::from(id)]);
                 return;
             }
-            std::thread::sleep(wait.min(Duration::from_millis(25)));
+            crate::clock::sleep(wait.min(Duration::from_millis(25)));
         }
     }
 
@@ -88,7 +88,7 @@ impl QuestCoordinator {
                 self.cv.notify_all();
                 return None;
             }
-            self.cv.wait_for(&mut st, Duration::from_millis(50));
+            crate::clock::wait_for(&self.cv, &mut st, Duration::from_millis(50));
         }
         st.waiting_accepts -= 1;
         st.busy = true;
@@ -103,7 +103,7 @@ impl QuestCoordinator {
             if !running.load(Ordering::Acquire) {
                 return None;
             }
-            self.cv.wait_for(&mut st, Duration::from_millis(50));
+            crate::clock::wait_for(&self.cv, &mut st, Duration::from_millis(50));
         }
         st.busy = true;
         Some(QuestGuard { coordinator: self })
@@ -157,11 +157,15 @@ pub fn execute(ctx: &mut CommandContext<'_>, cmd: &BotCommand) -> usize {
             item_id,
             qty,
         } => {
-            complete_quest(ctx, *quest_id, *item_id, *qty);
+            // Our own chains name the reward from facts. A quest without a choice is sent none.
+            let no_choice = ctx.bot.runner.plan().is_some()
+                && ctx.bot.state.quests.read().get(quest_id).is_some_and(|q| !q.reqs.is_empty())
+                && !ctx.bot.state.quest_choices.read().contains_key(quest_id);
+            complete_quest(ctx, *quest_id, if no_choice { 0 } else { *item_id }, *qty);
         }
         BotCommand::AcceptQuestVar { quest_id } => match parse_id(&ctx.resolve(quest_id)) {
             Some(id) => accept_quest(ctx, id),
-            None => ctx.bot.logs.push_script(&format!(
+            None => ctx.bot.logs.push_script(format!(
                 "Skipped: accept quest \"{quest_id}\" is not a quest ID."
             )),
         },
@@ -176,7 +180,7 @@ pub fn execute(ctx: &mut CommandContext<'_>, cmd: &BotCommand) -> usize {
                     };
                     complete_quest(ctx, id, reward, 1);
                 }
-                None => ctx.bot.logs.push_script(&format!(
+                None => ctx.bot.logs.push_script(format!(
                     "Skipped: turn in quest \"{quest_id}\" is not a quest ID."
                 )),
             }
@@ -282,7 +286,7 @@ pub fn is_ready_for_quest_ops(bot: &Bot, flash: &Flash, running: &AtomicBool) ->
 /// Waits up to `timeout_ms` if the client is currently loading a map; returns `false`
 /// immediately if stopped, logged out, or dead.
 fn wait_if_map_loading(bot: &Bot, flash: &Flash, running: &AtomicBool, timeout_ms: u64) -> bool {
-    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    let deadline = crate::clock::now() + Duration::from_millis(timeout_ms);
     while running.load(Ordering::Acquire) {
         if !bot.is_logged_in() {
             return false;
@@ -294,7 +298,7 @@ fn wait_if_map_loading(bot: &Bot, flash: &Flash, running: &AtomicBool, timeout_m
         if !flash.call_bool("isMapLoading", &[]).unwrap_or(false) {
             return true;
         }
-        if Instant::now() >= deadline {
+        if crate::clock::now() >= deadline {
             return false;
         }
         sleep_interruptible(running, 150);
@@ -367,6 +371,8 @@ pub fn accept_all_quests_first(
 ///   before any turn-in is attempted.
 /// - **Phase 2 (Complete + Re-Accept)**: Turns in completable quests one by one (yielding if any
 ///   other thread requests a quest accept) and immediately re-accepts each completed quest.
+// Each argument is a separate input; a struct would only rename them.
+#[allow(clippy::too_many_arguments)]
 pub fn run_auto_quest_cycle(
     bot: &Bot,
     flash: &Flash,
@@ -573,6 +579,22 @@ pub fn complete_quest_direct(
     exit_combat_before_quest: bool,
     bot_delay: u64,
 ) {
+    complete_quest_checked(bot, flash, running, quest_id, item_id, qty, exit_combat_before_quest, bot_delay, &|| true);
+}
+
+/// The coordinator calls may_act after the last combat wait and while awaiting the answer.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn complete_quest_checked(
+    bot: &Bot,
+    flash: &Flash,
+    running: &AtomicBool,
+    quest_id: i32,
+    item_id: i32,
+    qty: i32,
+    exit_combat_before_quest: bool,
+    bot_delay: u64,
+    may_act: &dyn Fn() -> bool,
+) {
     if quest_id <= 0 || !wait_if_map_loading(bot, flash, running, 5000) {
         return;
     }
@@ -591,7 +613,7 @@ pub fn complete_quest_direct(
         qty,
         exit_combat_before_quest,
         bot_delay,
-        &|| true,
+        may_act,
     );
 }
 
@@ -641,7 +663,7 @@ fn complete_quest_locked(
     }
 
     let turn_ins = if qty == 0 { 1 } else { qty };
-    let sent_at = Instant::now();
+    let sent_at = crate::clock::now();
     let _ = flash.call_bool(
         "completeQuest",
         &[
@@ -669,7 +691,7 @@ fn complete_quest_locked(
     // The game's own 1,100 ms between turn-ins, the answer's wait counted.
     let delay = 1100u64
         .saturating_sub(bot_delay)
-        .saturating_sub(u64::try_from(sent_at.elapsed().as_millis()).unwrap_or(u64::MAX));
+        .saturating_sub(u64::try_from(crate::clock::since(sent_at).as_millis()).unwrap_or(u64::MAX));
     if delay > 0 {
         sleep_interruptible(running, delay);
     }
@@ -700,7 +722,7 @@ fn sleep_interruptible(running: &AtomicBool, ms: u64) {
     let mut slept = 0u64;
     while slept < ms && running.load(Ordering::Acquire) {
         let step = (ms - slept).min(50);
-        std::thread::sleep(Duration::from_millis(step));
+        crate::clock::sleep(Duration::from_millis(step));
         slept += step;
     }
 }
@@ -711,12 +733,12 @@ fn wait_until(
     poll_ms: u64,
     mut pred: impl FnMut() -> bool,
 ) -> bool {
-    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    let deadline = crate::clock::now() + Duration::from_millis(timeout_ms);
     while running.load(Ordering::Acquire) {
         if pred() {
             return true;
         }
-        if Instant::now() >= deadline {
+        if crate::clock::now() >= deadline {
             return false;
         }
         sleep_interruptible(running, poll_ms);
@@ -971,8 +993,10 @@ mod tests {
 
     #[test]
     fn auto_quest_skips_while_map_loading_or_dead() {
-        let mut init = MockQuestState::default();
-        init.map_loading = true;
+        let init = MockQuestState {
+            map_loading: true,
+            ..Default::default()
+        };
         let host = MockQuestHost::new(init);
         let bot = logged_in_bot(host.clone());
         let flash = bot.flash().unwrap();
@@ -1006,9 +1030,9 @@ mod tests {
         let host = MockQuestHost::new(MockQuestState::default());
         let bot = logged_in_bot(host.clone());
 
-        let mut cfg = BotConfig::default();
-        cfg.bot_delay = 50;
-        cfg.quests = vec![
+        let cfg = BotConfig {
+            bot_delay: 50,
+            quests: vec![
             QuestEntry {
                 id: 201,
                 item_id: None,
@@ -1019,8 +1043,10 @@ mod tests {
                 item_id: None,
                 safe_relogin: false,
             },
-        ];
-        cfg.commands = vec![BotCommand::SetSpawn, BotCommand::Stop];
+        ],
+            commands: vec![BotCommand::SetSpawn, BotCommand::Stop],
+            ..Default::default()
+        };
         bot.runner.load_config("accept_first_test.gbot".into(), cfg);
         // Steps built in code stand in for steps the owner built in the Bot window.
         bot.runner

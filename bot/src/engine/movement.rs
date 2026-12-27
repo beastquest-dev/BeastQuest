@@ -73,11 +73,11 @@ struct SystemClock(Instant);
 
 impl MoveClock for SystemClock {
     fn now_ms(&self) -> u64 {
-        u64::try_from(self.0.elapsed().as_millis()).unwrap_or(u64::MAX)
+        u64::try_from(crate::clock::since(self.0).as_millis()).unwrap_or(u64::MAX)
     }
 
     fn sleep_ms(&self, ms: u64) {
-        std::thread::sleep(Duration::from_millis(ms));
+        crate::clock::sleep(Duration::from_millis(ms));
     }
 }
 
@@ -236,7 +236,7 @@ impl Default for Movement {
             generation: AtomicU64::new(0),
             in_flight: Mutex::new(()),
             last_send_ms: Mutex::new(None),
-            clock: RwLock::new(Arc::new(SystemClock(Instant::now()))),
+            clock: RwLock::new(Arc::new(SystemClock(crate::clock::now()))),
             pending: Mutex::new(None),
             worker: AtomicBool::new(false),
             hunt_changes: Mutex::new(VecDeque::new()),
@@ -323,7 +323,7 @@ pub fn request(bot: &Arc<Bot>, cell: &str, pad: &str, opts: JumpOpts) {
         return;
     }
     let bot = Arc::clone(bot);
-    let spawned = std::thread::Builder::new()
+    let spawned = crate::clock::Builder::new()
         .name("beastquest-jump".into())
         .spawn(move || press_worker(&bot));
     if spawned.is_err() {

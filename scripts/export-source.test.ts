@@ -151,8 +151,8 @@ describe("export-source", () => {
     const out = join(work, "out-mac-only");
     expect(exportSource(out, { repo, identifiers: IDS, personal: "not checked" }).hits).toEqual([]);
     expect(listTree(out)).toEqual([
-      "Cargo.toml", "ORIGINS.md", "app/packages/macOS/Info.plist", "docs/SECURITY.md", "examples/paths.rs",
-      "ruffle/LICENSE.md", "ruffle/core/src/lib.rs", "scripts/build-macos-app.sh", "src/main.rs",
+      "Cargo.toml", "ORIGINS.md", "app/packages/linux/app.desktop", "app/packages/macOS/Info.plist", "docs/SECURITY.md", "examples/paths.rs",
+      "ruffle/LICENSE.md", "ruffle/core/src/lib.rs", "scripts/build-linux.sh", "scripts/build-macos-app.sh", "src/main.rs",
     ]);
   });
 
@@ -254,6 +254,21 @@ describe("export-source", () => {
     expect(existsSync(join(out, "art"))).toBe(false);
     mkdirSync(join(out, "docs", "fakebuilder"));
     expect(scanTree(out, IDS).join("\n")).toContain('empty folder names: $USER "fakebuilder"');
+  });
+
+  test("a reviewed coincidence is skipped in every reading of its file, and only there", () => {
+    const text = ["", "Users", "quorvex", ""].join("/");
+    const dir = join(work, "reviewed");
+    mkdirSync(dir);
+    writeFileSync(join(dir, "seen.rs"), text);
+    const coincidences = [{ path: "seen.rs", text, reason: "made up" }];
+    // A name with a special letter has every file read a second time, as Unicode.
+    const ids = [...IDS, { source: "computer name", value: "Zoë’s Mac" }];
+    expect(scanTree(dir, ids, { coincidences })).toEqual([]);
+    writeFileSync(join(dir, "other.rs"), text);
+    const hits = scanTree(dir, ids, { coincidences });
+    expect(hits.length).toBeGreaterThan(0);
+    expect(hits.every((h) => h.startsWith("other.rs"))).toBe(true);
   });
 
   test("UTF-16 text in either byte order is read", () => {

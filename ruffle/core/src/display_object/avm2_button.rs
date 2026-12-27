@@ -627,11 +627,20 @@ impl<'gc> TDisplayObject<'gc> for Avm2Button<'gc> {
         include_own_filters: bool,
         view_matrix: &Matrix,
     ) -> Rectangle<Twips> {
+        self.base().note_walked();
         let mut bounds = *matrix * self.self_bounds(BoundsMode::Engine);
 
         if let Some(child) = self.get_state_child(self.0.state.get().into()) {
             let matrix = *matrix * child.base().matrix();
             bounds = bounds.union(&child.render_bounds_with_transform(&matrix, true, view_matrix));
+            // AQW build: a state's object may have been taken by another parent, and then
+            // its changes would not reach this button: keep nothing (see `kept_bounds`).
+            if !child
+                .parent()
+                .is_some_and(|parent| DisplayObject::ptr_eq(parent, self.into()))
+            {
+                self.base().drop_bounds();
+            }
         }
 
         if include_own_filters {

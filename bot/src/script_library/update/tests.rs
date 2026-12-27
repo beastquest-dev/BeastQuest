@@ -541,7 +541,7 @@ fn an_update_rebuilds_the_item_index() {
             source_repo: SKUA_REPO.into(),
             author: String::new(),
             description: String::new(),
-            path: lib_rel.clone(),
+            path: lib_rel,
             original_path: rel.into(),
             sha256: sha256_hex(old.as_bytes()),
             size: old.len() as u64,

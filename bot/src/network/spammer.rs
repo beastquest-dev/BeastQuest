@@ -80,7 +80,7 @@ impl PacketSpammer {
         let running = self.running.clone();
         let delay_ms = self.delay_ms.clone();
         let packets = self.packets.clone();
-        std::thread::Builder::new()
+        crate::clock::Builder::new()
             .name("grimlite-spammer".into())
             .spawn(move || {
                 logs.push_debug("Packet Spammer started");
@@ -110,7 +110,7 @@ impl PacketSpammer {
                     let mut slept = 0u64;
                     while slept < wait && running.load(Ordering::Acquire) {
                         let step = (wait - slept).min(50);
-                        std::thread::sleep(Duration::from_millis(step));
+                        crate::clock::sleep(Duration::from_millis(step));
                         slept += step;
                     }
                 }

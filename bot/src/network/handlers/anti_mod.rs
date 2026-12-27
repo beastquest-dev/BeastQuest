@@ -240,6 +240,8 @@ mod tests {
     fn detects_staff_in_init_user_datas_and_ignores_normal_players() {
         let logs = Arc::new(LogBuffer::default());
         let handler = AntiModHandler::new(logs);
+        // The type is written out once, where it is used; an alias would only move it.
+        #[allow(clippy::type_complexity)]
         let hits: Arc<Mutex<Vec<(String, i32, &'static str)>>> = Arc::new(Mutex::new(Vec::new()));
         let hits_clone = hits.clone();
         handler.set_on_staff_detected(Arc::new(move |name, level, color| {
@@ -259,6 +261,8 @@ mod tests {
     fn detects_staff_in_uotls_using_cached_access_level() {
         let logs = Arc::new(LogBuffer::default());
         let handler = AntiModHandler::new(logs);
+        // The type is written out once, where it is used; an alias would only move it.
+        #[allow(clippy::type_complexity)]
         let hits: Arc<Mutex<Vec<(String, i32, &'static str)>>> = Arc::new(Mutex::new(Vec::new()));
         let hits_clone = hits.clone();
         handler.set_on_staff_detected(Arc::new(move |name, level, color| {
@@ -307,9 +311,8 @@ mod tests {
     fn remembered_levels_stay_bounded_and_keep_the_current_room() {
         let handler = AntiModHandler::new(Arc::new(LogBuffer::default()));
         let hits = Arc::new(Mutex::new(Vec::new()));
-        let hits_clone = hits.clone();
         handler.set_on_staff_detected(Arc::new(move |name, _, _| {
-            hits_clone.lock().push(name.to_string());
+            hits.lock().push(name.to_string());
         }));
         // Many rooms, many players met.
         for room in 0..60 {

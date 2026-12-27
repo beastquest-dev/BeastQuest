@@ -150,6 +150,9 @@ nothing on the command line about the connection:
   adds the same `--cache-dir` to the run, read-only.
 - The scripts root is a per-run copy of exactly the approved bytes (the script and its resolved
   includes), so the runner compiles what the owner approved. Data, home and work are per approved script.
+- A story that AIO Beast plays also gets `--rest-below <percent>` (1 to 99). Before a kill or hunt below
+  that health, and out of combat, the runner rests until full, attacked, stopped, or 15 seconds have
+  passed. A script the player starts never gets it, and any other value is ignored.
 - `<real dotnet>` is the dotnet binary itself (Homebrew's `/opt/homebrew/bin/dotnet` is a shell script
   that execs `.../libexec/dotnet`; the profile allows executing only one file, so launch that one).
 - Environment, cleared to: `HOME`, `TMPDIR=<run tmp>/`, `PATH=/usr/bin:/bin:/usr/sbin:/sbin`,

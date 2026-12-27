@@ -15,6 +15,9 @@ internal sealed record RuntimeSettings
     public required string DataDir { get; init; }
     public string? OptionsDir { get; init; }
 
+    /// <summary>Rest between fights below this health in percent (--rest-below); 0 means never.</summary>
+    public int RestBelow { get; init; }
+
     /// <summary>Where compiled scripts are kept (read-only inside the runner's own sandbox).</summary>
     /// <summary>The compile cache folder (--cache-dir); null means none.</summary>
     public string? CacheDir { get; init; }

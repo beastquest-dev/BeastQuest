@@ -187,6 +187,8 @@ pub struct RunPlan {
     pub farm_lines: usize,
     /// `None` without a farm section; `Some(0)` farms until stopped.
     pub passes: Option<u32>,
+    /// ACs the caller lets this run spend. Nothing hands out more than 0 unless the owner did.
+    pub ac_allowance: u64,
     pub entries: Vec<Option<PlanEntry>>,
     /// Step index of the farm loop's start label; reaching it starts a new pass.
     pub pass_start: Option<usize>,
@@ -290,7 +292,7 @@ impl Default for ProgressTracker {
                     phase_label: Phase::Idle.label().into(),
                     ..ProgressSnapshot::default()
                 },
-                clock: Instant::now(),
+                clock: crate::clock::now(),
                 plan: None,
                 probe: Probe::None,
                 probe_value: 0,
@@ -588,6 +590,9 @@ fn describe(cmd: &BotCommand, entry: Option<&PlanEntry>) -> String {
         BotCommand::AcceptQuest { quest_id } | BotCommand::AddQuestList { quest_id, .. } => {
             format!("Accepting quest {quest_id}")
         }
+        BotCommand::KillFor { monster, quest_id, .. } if *quest_id > 0 => {
+            format!("Hunting {monster} until quest {quest_id} is ready to turn in")
+        }
         BotCommand::KillFor {
             monster,
             item_name,
@@ -712,6 +717,8 @@ pub const MONSTER_MISSING: Duration = Duration::from_secs(90);
 const MAX_QUESTS_TRACKED: usize = 64;
 const MAX_WINDOW_ENTRIES: usize = 64;
 const MAX_NAMES_IN_REASON: usize = 80;
+/// How many missing quest items a stall's reason names.
+const LACKING_NAMED: usize = 3;
 
 /// Why a run counts as stalled.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
@@ -827,6 +834,17 @@ pub struct Observation {
     pub hunt_monster_listed: Option<bool>,
     /// A goal item that asks for more than one stack holds while a full stack is held.
     pub stack_blocked: Option<String>,
+    /// What the accepted quests still lack, the quests closest to done first.
+    pub lacking: Vec<Lacking>,
+}
+
+/// An item an accepted quest still lacks.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Lacking {
+    pub quest: i32,
+    pub item: String,
+    pub have: i32,
+    pub need: i32,
 }
 
 impl Observation {
@@ -869,8 +887,55 @@ impl Observation {
             quests,
             hunt_monster_listed,
             stack_blocked,
+            lacking: if logged_in { lacking(&bot.state) } else { Vec::new() },
         }
     }
+}
+
+/// What the accepted quests still lack: the quests with the fewest missing items first.
+fn lacking(state: &GameState) -> Vec<Lacking> {
+    let mut quests: Vec<Vec<Lacking>> = state
+        .quest_list()
+        .into_iter()
+        .filter(|q| q.accepted)
+        .map(|q| {
+            q.reqs
+                .iter()
+                .filter(|r| !r.name.trim().is_empty())
+                .map(|r| Lacking {
+                    quest: q.id,
+                    item: r.name.trim().to_owned(),
+                    have: state.item_qty(r.item_id, &r.name, r.is_temp),
+                    need: r.required,
+                })
+                .filter(|l| l.have < l.need)
+                .collect()
+        })
+        .collect();
+    quests.sort_by_key(Vec::len);
+    quests.into_iter().flatten().collect()
+}
+
+/// The sentence that names what the accepted quests still lack, or nothing. A refused quest
+/// (`quest` above 0) names only its own items.
+fn lacking_words(lacking: &[Lacking], quest: i32) -> String {
+    let of: Vec<&Lacking> = lacking.iter().filter(|l| quest <= 0 || l.quest == quest).collect();
+    if of.is_empty() {
+        return String::new();
+    }
+    let named: Vec<String> = of
+        .iter()
+        .take(LACKING_NAMED)
+        .map(|l| {
+            let item: String = l.item.chars().take(MAX_NAMES_IN_REASON).collect();
+            format!("{item} {}/{} (quest {})", l.have, l.need, l.quest)
+        })
+        .collect();
+    let more = match of.len().saturating_sub(LACKING_NAMED) {
+        0 => String::new(),
+        n => format!(", and {n} more"),
+    };
+    format!(" Still needed: {}{more}.", named.join(", "))
 }
 
 /// A fingerprint of the accepted quests and which of them are ready to turn in.
@@ -1954,6 +2019,13 @@ impl ProgressTracker {
         let hunt = g.watch.hunt.clone().unwrap_or_default().join(", ");
         let item = obs.stack_blocked.clone().unwrap_or_default();
         let mut reason = stall_reason(due, window, limit, goal_window, &hunt, &item);
+        if matches!(
+            due.cause,
+            StallCause::NoActivity | StallCause::KillsWithoutGoal | StallCause::QuestRefused
+        ) {
+            let quest = if due.cause == StallCause::QuestRefused { due.quest } else { 0 };
+            reason.push_str(&lacking_words(&obs.lacking, quest));
+        }
         let mut stops_run = g.plan.is_some();
         let mut recover = None;
         if g.watch.ladder.rules.is_some() {
@@ -2104,6 +2176,7 @@ mod tests {
             story_lines: 1,
             farm_lines: 1,
             passes: Some(3),
+            ac_allowance: 0,
             entries: vec![line(Section::Story, 1, 5), None, line(Section::Farm, 1, 6)],
             pass_start: Some(1),
         })
@@ -2177,6 +2250,7 @@ mod tests {
                 quantity: "2".into(),
                 is_temp: false,
                 hunt: true,
+                quest_id: 0,
             },
             now,
         );

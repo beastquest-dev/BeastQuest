@@ -13,7 +13,8 @@
 use crate::context::RenderContext;
 use crate::display_object::graphic::Graphic;
 use crate::display_object::{
-    DisplayObject, DisplayObjectBase, RenderOptions, TDisplayObject, interp, render_base,
+    DisplayObject, DisplayObjectBase, RenderOptions, TDisplayObject, drop_bounds_from, interp,
+    render_base,
 };
 use crate::tessellation_cache::{Measure, TessellationCache};
 use gc_arena::Collect;
@@ -209,6 +210,18 @@ impl Note {
 /// nothing below it that changed since that was begun. (Nothing is ever cleaned: a walk that
 /// doesn't reach an object, hidden or behind a cached picture, leaves nothing to go stale.)
 pub(crate) fn mark_dirty(base: &DisplayObjectBase<'_>) {
+    base.drop_bounds();
+    mark_lean(base);
+}
+
+/// `mark_dirty`, for a change of the object's own transform or looks: its own bounds stand,
+/// those of the objects above it may not (see `kept_bounds`).
+pub(crate) fn mark_moved(base: &DisplayObjectBase<'_>) {
+    drop_bounds_from(base.parent());
+    mark_lean(base);
+}
+
+fn mark_lean(base: &DisplayObjectBase<'_>) {
     if !lean_tracking() {
         return;
     }

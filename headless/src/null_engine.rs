@@ -137,7 +137,7 @@ impl HeadlessEngine {
 
         let run_flag = running.clone();
         let engine_sender = sender.clone();
-        let bot_engine = bot.clone();
+        let bot_engine = bot;
 
         let _ = std::thread::Builder::new()
             .name(format!("grimlite-null-ruffle-{}", sanitize_dir_name(&username)))

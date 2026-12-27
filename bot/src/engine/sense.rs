@@ -196,12 +196,12 @@ impl Sense {
             mask,
             Arc::new(move |event: &BotEvent| {
                 if let (Some(sense), Some(bot)) = (me.upgrade(), tab.upgrade()) {
-                    sense.on_event(&bot, event, Instant::now());
+                    sense.on_event(&bot, event, crate::clock::now());
                 }
             }),
         );
         if let Some(run) = bot.runner.runs().current() {
-            sense.on_event(bot, &BotEvent { kind: EventKind::BotStarted, data: run.started_payload() }, Instant::now());
+            sense.on_event(bot, &BotEvent { kind: EventKind::BotStarted, data: run.started_payload() }, crate::clock::now());
         }
         sense
     }
@@ -412,7 +412,7 @@ impl Sense {
         let runs = bot.runner.runs();
         if runs.store().is_some() {
             let dir = runs.resolved_dir();
-            let _ = std::thread::Builder::new().name("beast-sense-save".into()).spawn(move || {
+            let _ = crate::clock::Builder::new().name("beast-sense-save".into()).spawn(move || {
                 if let Err(e) = keep(&dir, &saved) {
                     tracing::warn!("[Beast Sense] the run's timeline was not saved: {e}");
                 }

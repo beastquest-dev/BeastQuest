@@ -279,7 +279,7 @@ impl BotManagerWindow {
         dirty
     }
 
-    fn card_drop_bank_rules(&mut self, ui: &mut Ui, cfg: &mut BotConfig) -> bool {
+    fn card_drop_bank_rules(&self, ui: &mut Ui, cfg: &mut BotConfig) -> bool {
         let mut dirty = false;
         group_box(ui, "Drop & Bank Rules", |ui| {
             dirty |= theme::checkbox(ui, &mut cfg.enable_pickup, "Enable pickup")

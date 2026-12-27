@@ -1,4 +1,4 @@
-//! Farm > Make my own: what to do, which, and when to stop, one page each, with help from the
+//! Farm > Bot Maker > Templates: what to do, which, and when to stop, one page each, with help from the
 //! reference data in `~/Documents/BeastQuest/Data/`. The answers make a quest chain to start,
 //! save or edit. The merge shop planner only lists what a merge needs and where it drops.
 
@@ -14,7 +14,6 @@ use std::sync::{Arc, Mutex};
 /// How many quests or drops a search shows.
 const FOUND: usize = 12;
 
-pub const DATA_IMPORT_COMMAND: &str = "bun scripts/import-reference-data.ts";
 
 /// The first question's answers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -230,14 +229,8 @@ impl TemplatesWindow {
             DataState::Ready(d) => d.clone(),
             DataState::Failed(e) => {
                 let e = e.clone();
-                theme::card(ui, "No reference data", |ui| {
+                theme::card(ui, "Your lists could not be read", |ui| {
                     ui.label(RichText::new(e).small());
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(DATA_IMPORT_COMMAND).monospace());
-                        if ui.small_button("Copy").clicked() {
-                            ui.ctx().copy_text(DATA_IMPORT_COMMAND.into());
-                        }
-                    });
                     if ui.button("Try again").clicked() {
                         self.data = DataState::NotStarted;
                     }
@@ -849,9 +842,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn missing_data_shows_the_import_command_instead_of_failing() {
+    fn damaged_data_is_said_instead_of_failing() {
         let dir = std::env::temp_dir().join(format!("bq-tpl-none-{}", std::process::id()));
-        let mut w = TemplatesWindow::with_data_dir(dir.clone(), dir.join("no-data"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("quests.csv"), "nothing\n").unwrap();
+        let mut w = TemplatesWindow::with_data_dir(dir.clone(), dir.clone());
         let ctx = Context::default();
         for _ in 0..50 {
             let mut out = ctx.run_ui(Default::default(), |ui| {
@@ -864,10 +859,11 @@ mod tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
+        std::fs::remove_dir_all(&dir).unwrap();
         let DataState::Failed(msg) = &w.data else {
             panic!("data should have failed to load");
         };
-        assert!(msg.contains("import-reference-data"), "{msg}");
+        assert!(msg.contains("items.csv is missing"), "{msg}");
     }
 
     fn small_data() -> RefData {

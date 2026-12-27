@@ -176,6 +176,12 @@ internal sealed partial class RemoteFlash : IFlashUtil
                 return null;
             case "world.maximumQuestTurnIns":
                 return _bot.QuestsImpl.MaxTurnIns(ArgInt(args, 0)).ToString(CultureInfo.InvariantCulture);
+            case "world.sendBuyItemRequestWithQuantity" when args.Length > 0 && args[0] is not null:
+                // CoreBots buys this way. It goes through the same shop.buy and checks as Bot.Shops.BuyItem.
+                JObject order = JObject.FromObject(args[0]);
+                JToken? sel = order["iSel"];
+                _bot.ShopsImpl.BuyItem(sel?.Value<int?>("ItemID") ?? 0, sel?.Value<int?>("ShopItemID") is > 0 and int listed ? listed : -1, order.Value<int?>("iQty") ?? -1);
+                return null;
             case "world.acceptQuest":
                 _bot.QuestsImpl.Accept(ArgInt(args, 0));
                 return null;

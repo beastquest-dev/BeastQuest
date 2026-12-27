@@ -14,6 +14,8 @@ public sealed class RunnerProcess : IDisposable
     private const short SetPGroup = 0x0002;
     private const short CloexecDefault = 0x4000;
     private const int ORdOnly = 0;
+    // macOS keeps a pointer in these two structures; glibc keeps them whole (80 and 336 bytes).
+    private const int SpawnStructSize = 512;
 
     private readonly StringBuilder _stdout = new();
     private readonly StringBuilder _stderr = new();
@@ -61,33 +63,36 @@ public sealed class RunnerProcess : IDisposable
         int[] stderr = new int[2];
         Check(pipe(stdout), "pipe");
         Check(pipe(stderr), "pipe");
-        IntPtr actions = IntPtr.Zero;
-        IntPtr attr = IntPtr.Zero;
-        Check(posix_spawn_file_actions_init(ref actions), "file_actions_init");
-        Check(posix_spawnattr_init(ref attr), "spawnattr_init");
+        byte[] actions = new byte[SpawnStructSize];
+        byte[] attr = new byte[SpawnStructSize];
+        Check(posix_spawn_file_actions_init(actions), "file_actions_init");
+        Check(posix_spawnattr_init(attr), "spawnattr_init");
         int pid;
         try
         {
-            Check(posix_spawn_file_actions_addopen(ref actions, 0, "/dev/null", ORdOnly, 0), "addopen");
+            Check(posix_spawn_file_actions_addopen(actions, 0, "/dev/null", ORdOnly, 0), "addopen");
+            Check(posix_spawn_file_actions_adddup2(actions, stdout[1], 1), "adddup2 stdout");
+            Check(posix_spawn_file_actions_adddup2(actions, stderr[1], 2), "adddup2 stderr");
+            if (controlFd is int fd)
+                Check(posix_spawn_file_actions_adddup2(actions, fd, 3), "adddup2 control");
+            // Linux has no CLOEXEC_DEFAULT; closing the rest by hand does the same.
+            if (OperatingSystem.IsLinux())
+                Check(posix_spawn_file_actions_addclosefrom_np(actions, controlFd is null ? 3 : 4), "addclosefrom");
             if (extraInput)
             {
-                Check(posix_spawn_file_actions_addopen(ref actions, 0, "/dev/zero", ORdOnly, 0), "stdin");
-                Check(posix_spawn_file_actions_adddup2(ref actions, 0, 203), "extra input");
+                Check(posix_spawn_file_actions_addopen(actions, 0, "/dev/zero", ORdOnly, 0), "stdin");
+                Check(posix_spawn_file_actions_adddup2(actions, 0, 203), "extra input");
             }
-            Check(posix_spawn_file_actions_adddup2(ref actions, stdout[1], 1), "adddup2 stdout");
-            Check(posix_spawn_file_actions_adddup2(ref actions, stderr[1], 2), "adddup2 stderr");
-            if (controlFd is int fd)
-                Check(posix_spawn_file_actions_adddup2(ref actions, fd, 3), "adddup2 control");
             if (cwd is not null)
-                Check(posix_spawn_file_actions_addchdir_np(ref actions, cwd), "addchdir");
-            Check(posix_spawnattr_setflags(ref attr, (short)(SetPGroup | CloexecDefault)), "setflags");
-            Check(posix_spawnattr_setpgroup(ref attr, 0), "setpgroup");
-            Check(posix_spawn(out pid, argv[0], ref actions, ref attr, argv.Append(null).ToArray(), env.Append(null).ToArray()), "posix_spawn");
+                Check(posix_spawn_file_actions_addchdir_np(actions, cwd), "addchdir");
+            Check(posix_spawnattr_setflags(attr, OperatingSystem.IsLinux() ? SetPGroup : (short)(SetPGroup | CloexecDefault)), "setflags");
+            Check(posix_spawnattr_setpgroup(attr, 0), "setpgroup");
+            Check(posix_spawn(out pid, argv[0], actions, attr, argv.Append(null).ToArray(), env.Append(null).ToArray()), "posix_spawn");
         }
         finally
         {
-            posix_spawn_file_actions_destroy(ref actions);
-            posix_spawnattr_destroy(ref attr);
+            posix_spawn_file_actions_destroy(actions);
+            posix_spawnattr_destroy(attr);
             close(stdout[1]);
             close(stderr[1]);
         }
@@ -175,34 +180,37 @@ public sealed class RunnerProcess : IDisposable
     private static extern int waitpid(int pid, out int status, int options);
 
     [DllImport("libc")]
-    private static extern int posix_spawn(out int pid, [MarshalAs(UnmanagedType.LPUTF8Str)] string path, ref IntPtr fileActions, ref IntPtr attr,
+    private static extern int posix_spawn(out int pid, [MarshalAs(UnmanagedType.LPUTF8Str)] string path, byte[] fileActions, byte[] attr,
         [MarshalAs(UnmanagedType.LPArray, ArraySubType = UnmanagedType.LPStr)] string?[] argv,
         [MarshalAs(UnmanagedType.LPArray, ArraySubType = UnmanagedType.LPStr)] string?[] envp);
 
     [DllImport("libc")]
-    private static extern int posix_spawn_file_actions_init(ref IntPtr actions);
+    private static extern int posix_spawn_file_actions_init(byte[] actions);
 
     [DllImport("libc")]
-    private static extern int posix_spawn_file_actions_destroy(ref IntPtr actions);
+    private static extern int posix_spawn_file_actions_destroy(byte[] actions);
 
     [DllImport("libc")]
-    private static extern int posix_spawn_file_actions_adddup2(ref IntPtr actions, int fd, int newFd);
+    private static extern int posix_spawn_file_actions_adddup2(byte[] actions, int fd, int newFd);
 
     [DllImport("libc")]
-    private static extern int posix_spawn_file_actions_addopen(ref IntPtr actions, int fd, [MarshalAs(UnmanagedType.LPUTF8Str)] string path, int oflag, ushort mode);
+    private static extern int posix_spawn_file_actions_addopen(byte[] actions, int fd, [MarshalAs(UnmanagedType.LPUTF8Str)] string path, int oflag, ushort mode);
 
     [DllImport("libc")]
-    private static extern int posix_spawn_file_actions_addchdir_np(ref IntPtr actions, [MarshalAs(UnmanagedType.LPUTF8Str)] string path);
+    private static extern int posix_spawn_file_actions_addclosefrom_np(byte[] actions, int from);
 
     [DllImport("libc")]
-    private static extern int posix_spawnattr_init(ref IntPtr attr);
+    private static extern int posix_spawn_file_actions_addchdir_np(byte[] actions, [MarshalAs(UnmanagedType.LPUTF8Str)] string path);
 
     [DllImport("libc")]
-    private static extern int posix_spawnattr_destroy(ref IntPtr attr);
+    private static extern int posix_spawnattr_init(byte[] attr);
 
     [DllImport("libc")]
-    private static extern int posix_spawnattr_setflags(ref IntPtr attr, short flags);
+    private static extern int posix_spawnattr_destroy(byte[] attr);
 
     [DllImport("libc")]
-    private static extern int posix_spawnattr_setpgroup(ref IntPtr attr, int pgroup);
+    private static extern int posix_spawnattr_setflags(byte[] attr, short flags);
+
+    [DllImport("libc")]
+    private static extern int posix_spawnattr_setpgroup(byte[] attr, int pgroup);
 }

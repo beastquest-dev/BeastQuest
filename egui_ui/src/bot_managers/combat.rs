@@ -134,6 +134,7 @@ impl BotManagerWindow {
                         quantity: non_empty_or(&self.kf_qty, "*"),
                         is_temp: self.kf_is_temp,
                         hunt: self.kf_hunt,
+                        quest_id: 0,
                     },
                 );
                 dirty = true;

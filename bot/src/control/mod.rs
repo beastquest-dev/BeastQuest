@@ -6,6 +6,7 @@
 //! tests give it fake hosts.
 
 pub mod actions;
+pub mod aio_cmd;
 pub mod app_events;
 pub mod bridge;
 pub mod caps;
@@ -20,9 +21,11 @@ pub mod prompt;
 pub mod protocol;
 pub mod redact;
 pub mod registry;
+pub mod relogin_cmd;
 pub mod script_cmds;
 pub mod shot;
 pub mod state_view;
+mod wiki_cmd;
 
 #[cfg(all(unix, not(target_os = "android")))]
 pub mod server;
@@ -32,6 +35,7 @@ pub mod launcher;
 
 #[cfg(all(unix, not(target_os = "android")))]
 pub mod helper_cache;
+#[cfg_attr(all(target_os = "linux", target_arch = "x86_64"), path = "helper_sandbox_linux.rs")]
 pub mod helper_sandbox;
 
 #[cfg(test)]

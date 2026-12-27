@@ -310,7 +310,11 @@ fn records_go_to_the_runs_folder_in_the_app_data_folder() {
     // Never the cache folder (which a cache clear empties), which is where the options live.
     if let Some(cache) = dirs::cache_dir().filter(|c| Some(c) != dirs::data_dir().as_ref()) {
         assert!(!dir.starts_with(&cache), "{} is in the cache folder", dir.display());
+        #[cfg(not(target_os = "linux"))]
         assert!(!dir.starts_with(crate::options::app_data_dir()), "{}", dir.display());
+        // On Linux nothing of the app's own is in the cache folder but files it can fetch again.
+        #[cfg(target_os = "linux")]
+        assert!(!crate::options::app_data_dir().starts_with(&cache));
     }
     #[cfg(target_os = "macos")]
     assert!(dir.ends_with("Library/Application Support/BeastQuest/runs"), "{}", dir.display());
@@ -928,6 +932,7 @@ fn totals_count_kills_drops_deaths_and_the_hunt_goal() {
         quantity: "5".into(),
         is_temp: false,
         hunt: false,
+        quest_id: 0,
     }]);
     // Seen before the run: not counted.
     rig.bot.state.add_kill_for_test();
@@ -1198,6 +1203,7 @@ fn the_hunt_goal_is_the_last_hunt_step_done_whatever_step_the_run_ends_on() {
             quantity: "[count]".into(),
             is_temp: false,
             hunt: false,
+            quest_id: 0,
         },
         BotCommand::Log { text: "done".into(), debug: false },
         BotCommand::Stop,
@@ -1236,6 +1242,7 @@ fn a_hunt_goal_is_told_once_and_only_when_the_run_reached_it() {
         quantity: count.into(),
         is_temp: false,
         hunt: false,
+        quest_id: 0,
     };
     // Claw was there from the start, and the pair is no single goal. Fang is hunted once, so it
     // must be seen right after its own step.

@@ -1,0 +1,27 @@
+{
+  "version": 1,
+  "spots": [
+    {"id":"battlegrounda-r2","map":"battlegrounda","room":"r2","pad":"Left","monsters":["*"],"monster_levels":[5,7],"quest":3988,"min_level":1,"max_level":15,"members":false,"measured":null},
+    {"id":"battlegrounda-r3","map":"battlegrounda","room":"r3","pad":"Left","monsters":["*"],"monster_levels":[9,11],"quest":3988,"min_level":5,"max_level":15,"members":false,"measured":{"xp_per_min":460,"gold_per_min":443,"level":14,"with":"level 14, starter sword, measured 20261223","minutes":5}},
+    {"id":"battlegrounda-r4","map":"battlegrounda","room":"r4","pad":"Left","monsters":["*"],"monster_levels":[13,15],"quest":3988,"min_level":9,"max_level":15,"members":false,"measured":null},
+    {"id":"battlegrounda-r5","map":"battlegrounda","room":"r5","pad":"Left","monsters":["*"],"monster_levels":[24,13],"quest":3988,"min_level":14,"max_level":15,"members":false,"measured":null},
+    {"id":"battlegrounda-r6","map":"battlegrounda","room":"r6","pad":"Left","monsters":["*"],"monster_levels":[20],"quest":3988,"min_level":14,"max_level":15,"members":false,"measured":null},
+    {"id":"icestormarena-r4","map":"icestormarena","room":"r4","pad":"Left","monsters":["*"],"monster_levels":[5],"quest":null,"min_level":1,"max_level":14,"members":false,"measured":null},
+    {"id":"icestormarena-r5","map":"icestormarena","room":"r5","pad":"Left","monsters":["*"],"monster_levels":[10],"quest":null,"min_level":4,"max_level":19,"members":false,"measured":{"xp_per_min":299,"gold_per_min":180,"level":14,"with":"level 14, starter sword, measured 20261223","minutes":1.7}},
+    {"id":"icestormarena-r6","map":"icestormarena","room":"r6","pad":"Left","monsters":["*"],"monster_levels":[15],"quest":null,"min_level":9,"max_level":24,"members":false,"measured":{"xp_per_min":448,"gold_per_min":269,"level":14,"with":"level 14, starter sword, measured 20261223","minutes":1.7}},
+    {"id":"icestormarena-r7","map":"icestormarena","room":"r7","pad":"Left","monsters":["*"],"monster_levels":[20],"quest":null,"min_level":14,"max_level":29,"members":false,"measured":{"xp_per_min":358,"gold_per_min":215,"level":14,"with":"level 14, starter sword, measured 20261223","minutes":1.7}},
+    {"id":"icestormarena-r8","map":"icestormarena","room":"r8","pad":"Left","monsters":["*"],"monster_levels":[25],"quest":null,"min_level":19,"max_level":34,"members":false,"measured":null},
+    {"id":"icestormarena-r9","map":"icestormarena","room":"r9","pad":"Left","monsters":["*"],"monster_levels":[30],"quest":null,"min_level":24,"max_level":39,"members":false,"measured":null},
+    {"id":"icestormarena-r10","map":"icestormarena","room":"r10","pad":"Left","monsters":["*"],"monster_levels":[35],"quest":null,"min_level":29,"max_level":44,"members":false,"measured":null},
+    {"id":"icestormarena-r11","map":"icestormarena","room":"r11","pad":"Left","monsters":["*"],"monster_levels":[40],"quest":null,"min_level":34,"max_level":49,"members":false,"measured":null},
+    {"id":"icestormarena-r12","map":"icestormarena","room":"r12","pad":"Left","monsters":["*"],"monster_levels":[45],"quest":null,"min_level":39,"max_level":54,"members":false,"measured":null},
+    {"id":"icestormarena-r13","map":"icestormarena","room":"r13","pad":"Left","monsters":["*"],"monster_levels":[50],"quest":null,"min_level":44,"max_level":59,"members":false,"measured":null},
+    {"id":"icestormarena-r14","map":"icestormarena","room":"r14","pad":"Left","monsters":["*"],"monster_levels":[55],"quest":null,"min_level":49,"max_level":64,"members":false,"measured":null},
+    {"id":"icestormarena-r16","map":"icestormarena","room":"r16","pad":"Left","monsters":["*"],"monster_levels":[65],"quest":null,"min_level":59,"max_level":74,"members":false,"measured":null},
+    {"id":"icestormarena-r17","map":"icestormarena","room":"r17","pad":"Left","monsters":["*"],"monster_levels":[70],"quest":null,"min_level":64,"max_level":79,"members":false,"measured":null},
+    {"id":"icestormarena-r18","map":"icestormarena","room":"r18","pad":"Left","monsters":["*"],"monster_levels":[75],"quest":null,"min_level":69,"max_level":84,"members":false,"measured":null},
+    {"id":"icestormarena-r20","map":"icestormarena","room":"r20","pad":"Left","monsters":["*"],"monster_levels":[85],"quest":null,"min_level":79,"max_level":94,"members":false,"measured":null},
+    {"id":"icestormarena-r21","map":"icestormarena","room":"r21","pad":"Left","monsters":["*"],"monster_levels":[90],"quest":null,"min_level":84,"max_level":100,"members":false,"measured":null},
+    {"id":"icestormarena-r22","map":"icestormarena","room":"r22","pad":"Left","monsters":["*"],"monster_levels":[95],"quest":null,"min_level":89,"max_level":100,"members":false,"measured":null}
+  ]
+}

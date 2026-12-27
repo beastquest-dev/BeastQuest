@@ -140,7 +140,7 @@ pub fn fetch_game_release() -> Result<GameRelease, String> {
         .send()
         .and_then(|r| r.error_for_status())
         .map_err(|e| e.to_string())
-        .and_then(|r| read_release(r))?;
+        .and_then(read_release)?;
     parse_game_release(&body)
 }
 

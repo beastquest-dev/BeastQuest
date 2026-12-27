@@ -1,0 +1,37 @@
+{
+ "licence": "CC BY-SA 3.0, from the AQW Wiki; see CREDITS.md",
+ "quests": [
+  {
+   "id": 3423,
+   "name": "Save the Princess",
+   "map": "breakstone",
+   "monsters": [
+    "Dread Dragon"
+   ],
+   "items": [
+    {
+     "name": "Dragon Defeated",
+     "count": 1
+    }
+   ],
+   "url": "https://aqwwiki.wikidot.com/galanoth-s-quests",
+   "read": "2026-12-24"
+  },
+  {
+   "id": 10435,
+   "name": "Noxus' Gift",
+   "map": "castleparty",
+   "monsters": [
+    "Noxus' Gift"
+   ],
+   "items": [
+    {
+     "name": "Noxus' Bait",
+     "count": 1
+    }
+   ],
+   "url": "https://aqwwiki.wikidot.com/tara-s-quests",
+   "read": "2026-12-24"
+  }
+ ]
+}

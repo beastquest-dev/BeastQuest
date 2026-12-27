@@ -62,6 +62,28 @@ public sealed partial class FakeWorld
     /// <summary>Damage dealt to the target every 50 ms tick while the player attacks it.</summary>
     public int DamagePerTick { get; set; } = 400;
 
+    /// <summary>How often the runner asked the character to rest.</summary>
+    public int Rests { get; private set; }
+
+    /// <summary>Runs on every rest, for example to heal the player with <see cref="SetHp"/>.</summary>
+    public Action? OnRest { get; set; }
+
+    /// <summary>Sets the player's health (of 2500).</summary>
+    public void SetHp(int hp)
+    {
+        lock (_lock)
+        {
+            Game["world"]!["myAvatar"]!["dataLeaf"]!["intHP"] = hp;
+            Game["world"]!["uoTree"]![Username.ToLowerInvariant()]!["intHP"] = hp;
+        }
+    }
+
+    /// <summary>Puts the player in or out of combat, as a monster that attacks on its own does.</summary>
+    public void SetCombat(bool fighting)
+    {
+        lock (_lock) SetPlayerState(fighting ? 2 : 1);
+    }
+
     public int RespawnMs { get; set; } = 300;
 
     /// <summary>Delay before the "server" answers a packet.</summary>
@@ -651,7 +673,9 @@ public sealed partial class FakeWorld
                     ["tempitems"] = new JsonArray(),
                     ["houseitems"] = new JsonArray(),
                     ["factions"] = new JsonArray(),
-                    ["objData"] = new JsonObject
+                    // Achievement fields (ia0, ip6, ...) are all there on a real character, with no bit set here.
+                    ["objData"] = new JsonObject(Enumerable.Range(0, 32).Select(n => $"ip{n}").Concat(new[] { "ia0", "ia1", "id0", "im0" })
+                        .Select(key => KeyValuePair.Create(key, (JsonNode?)0)))
                     {
                         ["strUsername"] = Username,
                         ["intGold"] = 100000,

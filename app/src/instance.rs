@@ -267,8 +267,20 @@ mod tests {
         #[cfg(not(unix))]
         assert!(owner.wake.is_file());
         drop(owner);
-        assert!(Instance::claim(&path)?.is_some());
+        assert!(claim_released(&path)?.is_some());
         Ok(())
+    }
+
+    /// Claims a folder whose owner just went. A child another test starts holds a copy of the
+    /// lock until it runs its own program, so this tries for a second.
+    fn claim_released(path: &Path) -> io::Result<Option<Instance>> {
+        let give_up = Instant::now() + Duration::from_secs(1);
+        let mut next = Instance::claim(path)?;
+        while next.is_none() && Instant::now() < give_up {
+            std::thread::sleep(Duration::from_millis(10));
+            next = Instance::claim(path)?;
+        }
+        Ok(next)
     }
 
     #[test]
@@ -350,7 +362,7 @@ mod tests {
             }
         }
         assert_eq!(winners, 1);
-        assert!(Instance::claim(&dir.join("s"))?.is_some());
+        assert!(claim_released(&dir.join("s"))?.is_some());
         Ok(())
     }
 
@@ -372,7 +384,7 @@ mod tests {
         // A pipe left by a crashed owner (no reader) is replaced too.
         drop(owner);
         assert!(request_reopen(&wake).is_err(), "nobody reads a pipe whose owner exited");
-        let owner = Instance::claim(&dir)?.expect("owner after a stale pipe");
+        let owner = claim_released(&dir)?.expect("owner after a stale pipe");
         // A duplicate closing its end is not end-of-file for the owner, and the next
         // request still arrives.
         assert!(Instance::claim(&dir)?.is_none());

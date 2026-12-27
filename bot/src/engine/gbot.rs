@@ -128,6 +128,13 @@ pub struct BotConfig {
     /// so files without it stay byte-compatible with other `.gbot` readers.
     #[serde(rename = "DropFilter", skip_serializing_if = "Option::is_none")]
     pub drop_filter: Option<crate::drop_filter::DropFilter>,
+    /// Rest before the next kill when HP is under this percentage and nothing attacks. 0 is off.
+    /// Set by the app for its own chains and never saved.
+    #[serde(skip)]
+    pub rest_below: u8,
+    /// No rest before this time, because the last one did not help. Never saved.
+    #[serde(skip)]
+    pub no_rest_until: Option<std::time::Instant>,
     /// Settings this app does not know (another client's), written back as they were read.
     #[serde(flatten)]
     pub extra: serde_json::Map<String, Value>,
@@ -136,6 +143,8 @@ pub struct BotConfig {
 impl Default for BotConfig {
     fn default() -> Self {
         Self {
+            rest_below: 0,
+            no_rest_until: None,
             author: String::new(),
             description: String::new(),
             commands: Vec::new(),
@@ -209,8 +218,26 @@ impl BotConfig {
         }
     }
 
+    pub fn has_chain_steps(&self) -> bool {
+        self.commands
+            .iter()
+            .any(|c| matches!(c, BotCommand::ChainAct { .. }))
+    }
+
     /// Serializes into Grimlite-Li compatible `.gbot` JSON (`$type` + `$values`).
+    /// Refuses quest chain steps, which no `.gbot` file can hold.
     pub fn to_gbot_json(&self) -> Result<String, serde_json::Error> {
+        if self.has_chain_steps() {
+            return Err(serde::ser::Error::custom(
+                "These steps come from a quest chain (buy, merge, bank or wear) and cannot be saved as a .gbot file.",
+            ));
+        }
+        self.to_hash_json()
+    }
+
+    /// [`Self::to_gbot_json`] with quest chain steps written as markers, for the approval hash
+    /// and the risk report only. Loading the result back does not restore those steps.
+    pub(crate) fn to_hash_json(&self) -> Result<String, serde_json::Error> {
         let commands: Vec<Value> = self
             .commands
             .iter()
@@ -392,6 +419,11 @@ pub fn straight_quotes(text: &str) -> std::borrow::Cow<'_, str> {
 /// Whether two item, monster, player or set names match: case and quote style are ignored.
 pub fn same_name(a: &str, b: &str) -> bool {
     straight_quotes(a).eq_ignore_ascii_case(&straight_quotes(b))
+}
+
+/// Equal for two names exactly when [`same_name`] holds, to look names up by.
+pub fn name_key(name: &str) -> String {
+    straight_quotes(name).to_ascii_lowercase()
 }
 
 /// A switch written as `true`/`false`, `1`/`0` or their text; anything else is off.
@@ -652,6 +684,8 @@ pub enum BotCommand {
         quantity: String,
         is_temp: bool,
         hunt: bool,
+        /// Over 0: kill until this quest can be turned in. The item is then not looked at.
+        quest_id: i32,
     },
     ShortHunt {
         map: String,
@@ -728,6 +762,10 @@ pub enum BotCommand {
     // Item
     GetDrop {
         item_name: String,
+    },
+    /// A quest chain's buy, merge, bank, wear or rank step. Only the chain compiler makes it.
+    ChainAct {
+        action: super::chain_act::ChainAction,
     },
     LoadShop {
         shop_id: i32,
@@ -908,6 +946,10 @@ impl BotCommand {
     pub fn to_gbot_value(&self) -> Value {
         use serde_json::json;
         match self {
+            Self::ChainAct { action } => json!({
+                "$type": "BeastQuest.ChainStep, BeastQuest",
+                "Action": action,
+            }),
             Self::Kill { monster, hunt } => json!({
                 "$type": "Grimoire.Botting.Commands.Combat.CmdKill, Grimoire",
                 "Monster": monster,
@@ -919,14 +961,21 @@ impl BotCommand {
                 quantity,
                 is_temp,
                 hunt,
-            } => json!({
-                "$type": "Grimoire.Botting.Commands.Combat.CmdKillFor, Grimoire",
-                "Monster": monster,
-                "ItemName": item_name,
-                "Quantity": quantity,
-                "ItemType": if *is_temp { 1 } else { 0 },
-                "Hunt": hunt,
-            }),
+                quest_id,
+            } => {
+                let mut step = json!({
+                    "$type": "Grimoire.Botting.Commands.Combat.CmdKillFor, Grimoire",
+                    "Monster": monster,
+                    "ItemName": item_name,
+                    "Quantity": quantity,
+                    "ItemType": if *is_temp { 1 } else { 0 },
+                    "Hunt": hunt,
+                });
+                if *quest_id > 0 {
+                    step["QuestId"] = json!(quest_id.to_string());
+                }
+                step
+            }
             Self::ShortHunt {
                 map,
                 cell,
@@ -1421,8 +1470,12 @@ impl fmt::Display for BotCommand {
                 quantity,
                 is_temp,
                 hunt,
+                quest_id,
             } => {
                 let verb = if *hunt { "Hunt" } else { "Kill" };
+                if *quest_id > 0 {
+                    return write!(f, "{verb} {monster} until quest {quest_id} is done");
+                }
                 let kind = if *is_temp { "temp" } else { "item" };
                 write!(f, "{verb} for {kind}: {monster} -> {item_name} x{quantity}")
             }
@@ -1471,6 +1524,10 @@ impl fmt::Display for BotCommand {
             Self::SetSpawn => write!(f, "Set spawn point"),
             Self::Yulgar => write!(f, "Join Yulgar"),
             Self::GetDrop { item_name } => write!(f, "Get drop: {item_name}"),
+            Self::ChainAct { action } => match action.shop() {
+                Some(shop) => write!(f, "{} at shop {shop}", action.describe()),
+                None => f.write_str(&action.describe()),
+            },
             Self::LoadShop { shop_id } => write!(f, "Load shop {shop_id}"),
             Self::Buy {
                 shop_id,
@@ -1720,6 +1777,7 @@ impl<'de> Deserialize<'de> for BotCommand {
                 quantity: str_field(&v, &["Quantity"]),
                 is_temp: int_field(&v, &["ItemType"], 0) == 1,
                 hunt: bool_field(&v, &["Hunt"], false),
+                quest_id: int_field(&v, &["QuestId", "QID"], 0),
             },
             "CmdShortHunt" => Self::ShortHunt {
                 map: str_field(&v, &["Map"]),

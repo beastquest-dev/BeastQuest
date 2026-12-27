@@ -10,7 +10,7 @@ use crate::flash::Flash;
 use crate::gbot::{BotCommand, SkillEntry};
 use crate::host::FlashArg;
 use parking_lot::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 pub fn execute(ctx: &mut CommandContext<'_>, cmd: &BotCommand) -> usize {
     match cmd {
@@ -102,7 +102,7 @@ pub fn execute(ctx: &mut CommandContext<'_>, cmd: &BotCommand) -> usize {
             ctx.sleep(1000);
         }
         BotCommand::Rest { full } => {
-            // 1. Always leave combat by cancelling target and jumping to Blank before resting
+            // 1. Always leave combat by cancelling target and jumping to the entrance before resting
             {
                 let snap = ctx.bot.player_snapshot();
                 let prev_cell = if snap.cell.is_empty() {
@@ -116,7 +116,7 @@ pub fn execute(ctx: &mut CommandContext<'_>, cmd: &BotCommand) -> usize {
                     snap.pad
                 };
 
-                ctx.exit_combat_to_blank(450);
+                ctx.exit_combat_to_entrance(450);
 
                 // 2. Jump back to previous cell before resting
                 if !prev_cell.eq_ignore_ascii_case("Blank") {
@@ -147,6 +147,9 @@ pub fn execute(ctx: &mut CommandContext<'_>, cmd: &BotCommand) -> usize {
             if *hunt {
                 hunt_monster_cell_if_needed(ctx, &m, "Spawn");
             }
+            if rest_if_low(ctx) && !ctx.is_alive_and_logged_in() {
+                return ctx.idx + 1;
+            }
             kill_once(ctx, &m);
         }
         BotCommand::KillFor {
@@ -155,12 +158,23 @@ pub fn execute(ctx: &mut CommandContext<'_>, cmd: &BotCommand) -> usize {
             quantity,
             is_temp,
             hunt,
+            quest_id,
         } => {
             let m = ctx.resolve_name(monster);
             let items = ctx.resolve_name(item_name);
             let qtys = ctx.resolve(quantity);
-            while ctx.is_alive_and_logged_in() && !has_all_items(ctx, &items, &qtys, *is_temp) {
+            let done = |ctx: &CommandContext<'_>| {
+                if *quest_id > 0 {
+                    ctx.flash.call_bool("canCompleteQuest", &[FlashArg::from(*quest_id)]).unwrap_or(false)
+                } else {
+                    has_all_items(ctx, &items, &qtys, ctx.part_is_temp(&items, *is_temp))
+                }
+            };
+            while ctx.is_alive_and_logged_in() && !done(ctx) {
                 if *hunt && hunt_monster_cell_if_needed(ctx, &m, "Spawn") {
+                    continue;
+                }
+                if rest_if_low(ctx) {
                     continue;
                 }
                 kill_once(ctx, &m);
@@ -306,7 +320,7 @@ fn hunt_monster_cell_if_needed(ctx: &CommandContext<'_>, monster: &str, pad: &st
         if ctx.flash.call_bool("hasTarget", &[]).unwrap_or(false) {
             let _ = ctx.flash.call_bool("cancelTarget", &[]);
         }
-        map::move_to_cell_loop(ctx, &hunt_cell, pad);
+        map::hunt_to_cell(ctx, &hunt_cell, pad);
         ctx.sleep(1000);
         return true;
     }
@@ -413,6 +427,42 @@ fn active_skill_range(skills: &[SkillEntry], active_set: &str) -> (usize, usize)
     (0, skills.len())
 }
 
+/// The longest rest between two kills.
+const REST_MS: u64 = 15_000;
+/// How long the last fight may take to end before a rest is skipped.
+const FIGHT_ENDS_MS: u64 = 1_000;
+/// A rest that gave back less than this percentage of the HP did not help.
+const REST_HELPED: i64 = 10;
+/// The pause after a rest that did not help.
+const REST_AGAIN: Duration = Duration::from_secs(120);
+
+/// Rests until HP is full when it is under the script's `rest_below` and nothing attacks.
+/// Says whether it rested.
+fn rest_if_low(ctx: &mut CommandContext<'_>) -> bool {
+    let percent = |hp: i32, max: i32| i64::from(hp) * 100 / i64::from(max.max(1));
+    let hp = |ctx: &CommandContext<'_>| ctx.bot.read_player(|p| (p.hp, p.max_hp));
+    let (before, max) = hp(ctx);
+    if max <= 0 || before <= 0 || percent(before, max) >= i64::from(ctx.config.rest_below) {
+        return false;
+    }
+    if ctx.config.no_rest_until.is_some_and(|until| crate::clock::now() < until) {
+        return false;
+    }
+    if !ctx.wait_until(FIGHT_ENDS_MS, 100, || !ctx.is_in_combat()) {
+        return false;
+    }
+    let _ = ctx.flash.call_bool("rest", &[FlashArg::Bool(true)]);
+    ctx.wait_until(REST_MS, 250, || {
+        let (now, max) = hp(ctx);
+        now >= max || ctx.is_in_combat() || !ctx.is_alive_and_logged_in()
+    });
+    let (after, max) = hp(ctx);
+    if percent(after, max) < percent(before, max) + REST_HELPED {
+        ctx.config.no_rest_until = Some(crate::clock::now() + REST_AGAIN);
+    }
+    true
+}
+
 pub fn kill_once(ctx: &mut CommandContext<'_>, monster: &str) {
     let _ = ctx.flash.call_bool("setSpawnPoint", &[]);
 
@@ -429,11 +479,11 @@ pub fn kill_once(ctx: &mut CommandContext<'_>, monster: &str) {
     let _ = ctx
         .flash
         .call_bool("attackMonster", &[FlashArg::from(monster)]);
-    let start = Instant::now();
+    let start = crate::clock::now();
     let skill_delay = ctx.config.skill_delay.max(150);
     let lower_mon = monster.trim().to_ascii_lowercase();
 
-    while ctx.is_alive_and_logged_in() && start.elapsed() < Duration::from_secs(40) {
+    while ctx.is_alive_and_logged_in() && crate::clock::since(start) < Duration::from_secs(40) {
         // Respect Anti Counter Attack (mirrors Grimlite-Li CmdKill.AntiCounterHandler)
         if (ctx.config.anti_counter || ctx.bot.options.get().anti_counter)
             && ctx.bot.anti_counter.is_paused()
@@ -573,11 +623,11 @@ pub fn force_use_skill_with_pause(
 ) {
     let pause_guard = bot.auto_attack.pause_guard();
     if pause_guard.is_some() || always_wait {
-        std::thread::sleep(std::time::Duration::from_millis(700));
+        crate::clock::sleep(std::time::Duration::from_millis(700));
     }
     let _ = flash.call_bool("forceUseSkill", &[FlashArg::from(idx)]);
     if pause_guard.is_some() || always_wait {
-        std::thread::sleep(std::time::Duration::from_millis(250));
+        crate::clock::sleep(std::time::Duration::from_millis(250));
     }
 }
 
@@ -864,5 +914,106 @@ mod tests {
 
         s.ready = vec![true, true, true, true, true, false];
         assert_ne!(smart.choose_skill_with(&s, Some(&prof)), Some(5));
+    }
+
+    /// A game that answers a rest as told: how much HP it gives, and whether it is broken off.
+    struct RestGame {
+        state: std::sync::Arc<crate::state::GameState>,
+        gives: i32,
+        attacked: bool,
+        stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+        calls: Mutex<Vec<String>>,
+    }
+
+    impl crate::host::FlashHost for RestGame {
+        fn call(&self, name: &str, _: &[FlashArg]) -> Result<String, crate::host::BotError> {
+            self.calls.lock().push(name.into());
+            if name == "rest" {
+                let mut p = self.state.snapshot();
+                p.hp += self.gives;
+                p.state = if self.attacked { 2 } else { 1 };
+                self.state.update_player(p);
+                if let Some(running) = &self.stop {
+                    running.store(false, std::sync::atomic::Ordering::Release);
+                }
+            }
+            Ok("true".into())
+        }
+    }
+
+    /// Tries to rest `tries` times at 40 of 100 HP; says how often it rested and how long it took.
+    fn rests(below: u8, in_combat: bool, gives: i32, attacked: bool, stop: bool, tries: usize) -> (usize, Duration) {
+        let bot = crate::Bot::new();
+        let running = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let game = std::sync::Arc::new(RestGame {
+            state: bot.state.clone(),
+            gives,
+            attacked,
+            stop: stop.then(|| running.clone()),
+            calls: Mutex::default(),
+        });
+        bot.set_host(game.clone());
+        let flash = bot.flash().unwrap();
+        let mut config = crate::gbot::BotConfig { rest_below: below, ..Default::default() };
+        let mut vars = crate::runner::BotVars::default();
+        let (mut cursor, mut set, mut stack, mut dir) = (0usize, String::new(), Vec::new(), None);
+        let mut ctx = CommandContext {
+            bot: &bot,
+            flash: &flash,
+            config: &mut config,
+            idx: 0,
+            vars: &mut vars,
+            skill_cursor: &mut cursor,
+            active_skill_set: &mut set,
+            call_stack: &mut stack,
+            grant: None,
+            current_bot_dir: &mut dir,
+            running: &running,
+            username: "Hero".into(),
+        };
+        let start = std::time::Instant::now();
+        for _ in 0..tries {
+            bot.state.update_player(crate::state::PlayerSnapshot {
+                logged_in: true,
+                alive: true,
+                hp: 40,
+                max_hp: 100,
+                state: if in_combat { 2 } else { 1 },
+                ..Default::default()
+            });
+            rest_if_low(&mut ctx);
+        }
+        let n = game.calls.lock().iter().filter(|c| *c == "rest").count();
+        (n, start.elapsed())
+    }
+
+    #[test]
+    fn rests_under_the_percentage_when_nothing_attacks() {
+        assert_eq!(rests(50, false, 60, false, false, 2).0, 2);
+        assert_eq!(rests(40, false, 60, false, false, 1).0, 0, "40 is not under 40");
+    }
+
+    #[test]
+    fn does_not_rest_in_combat() {
+        assert_eq!(rests(50, true, 60, false, false, 1).0, 0);
+    }
+
+    #[test]
+    fn a_script_without_the_setting_never_rests() {
+        assert_eq!(crate::gbot::BotConfig::default().rest_below, 0);
+        assert_eq!(rests(0, false, 60, false, false, 1).0, 0);
+    }
+
+    #[test]
+    fn a_rest_that_did_not_help_is_not_tried_again_soon() {
+        assert_eq!(rests(50, false, 5, true, false, 3).0, 1);
+        assert_eq!(rests(50, false, 30, true, false, 3).0, 3, "this one helped");
+    }
+
+    #[test]
+    fn stop_ends_a_rest_at_once() {
+        let (n, took) = rests(50, false, 0, false, true, 1);
+        assert_eq!(n, 1);
+        assert!(took < Duration::from_secs(2), "{took:?}");
     }
 }

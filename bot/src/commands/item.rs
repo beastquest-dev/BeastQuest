@@ -2,6 +2,7 @@
 //! (aligned with Grimlite-Li `Grimoire/Botting/Commands/Item/`).
 
 use super::CommandContext;
+use crate::bank;
 use crate::engine::pace::ms;
 use crate::gbot::{BoostEntry, BotCommand, BotConfig, WhitelistAction};
 use crate::host::FlashArg;
@@ -21,7 +22,7 @@ pub fn execute(ctx: &mut CommandContext<'_>, cmd: &BotCommand) -> usize {
                 .collect();
             let bag = crate::drop_filter::bag(ctx.bot);
             let waiting: Vec<i32> = ctx.bot.state.drop_list().iter().map(|d| d.id).collect();
-            if let Some(id) = ctx.bot.drop_governor.ask(&wanted, &waiting, bag, ctx.config.drop_delay_ms(), std::time::Instant::now()) {
+            if let Some(id) = ctx.bot.drop_governor.ask(&wanted, &waiting, bag, ctx.config.drop_delay_ms(), crate::clock::now()) {
                 let _ = ctx
                     .bot
                     .capture
@@ -97,7 +98,12 @@ pub fn execute(ctx: &mut CommandContext<'_>, cmd: &BotCommand) -> usize {
                 if ctx.is_running()
                     && !ctx.flash.call_bool("isEquipped", &[FlashArg::from(item.as_str())]).unwrap_or(false)
                 {
-                    ctx.bot.logs.push_script(format!("Not equipped: the game did not put on {item}."));
+                    let why = if find_inventory_item(ctx.flash, &item).is_none() {
+                        format!("Not equipped: {item} is not in your bag.")
+                    } else {
+                        format!("Not equipped: the game did not put on {item}.")
+                    };
+                    ctx.bot.logs.push_script(why);
                 }
             }
         }
@@ -131,6 +137,7 @@ pub fn execute(ctx: &mut CommandContext<'_>, cmd: &BotCommand) -> usize {
                     ctx.bot.logs.push_script(format!("Not banked: {item} is not in your inventory."));
                 }
             } else {
+                ensure_bank_loaded(ctx.bot, ctx.flash, Some(ctx.running));
                 let in_bank = ctx
                     .flash
                     .call_bool(
@@ -159,16 +166,7 @@ pub fn execute(ctx: &mut CommandContext<'_>, cmd: &BotCommand) -> usize {
             }
         }
         BotCommand::MapItem { item_id } => {
-            ctx.bot.pace.wait_for_map_item(ctx.running);
-            if !ctx.is_running() {
-                return ctx.idx + 1;
-            }
-            let _ = ctx
-                .flash
-                .call_bool("getMapItem", &[FlashArg::from(*item_id)]);
-            ctx.bot.pace.map_settling();
-            // Grimlite-Li CmdMapItem.cs uses 1500ms delay to avoid server rate limit
-            ctx.sleep(ms::MAP_ITEM_AFTER);
+            click_map_item(ctx, *item_id);
         }
         BotCommand::Whitelist { item_name, action } => {
             let name = ctx.resolve_name(item_name);
@@ -177,6 +175,18 @@ pub fn execute(ctx: &mut CommandContext<'_>, cmd: &BotCommand) -> usize {
         _ => {}
     }
     ctx.idx + 1
+}
+
+/// One paced map click and the pause after it.
+pub(super) fn click_map_item(ctx: &CommandContext<'_>, id: i32) {
+    ctx.bot.pace.wait_for_map_item(ctx.running);
+    if !ctx.is_running() {
+        return;
+    }
+    let _ = ctx.flash.call_bool("getMapItem", &[FlashArg::from(id)]);
+    ctx.bot.pace.map_settling();
+    // Grimlite-Li CmdMapItem.cs uses 1500ms delay to avoid server rate limit
+    ctx.sleep(ms::MAP_ITEM_AFTER);
 }
 
 /// Only `On` turns pickup on.
@@ -197,12 +207,12 @@ fn apply_whitelist(config: &mut BotConfig, action: WhitelistAction, item: &str) 
 /// Stops the run when `shop_id` is on the blocked list, with the reason shown to the owner.
 /// This runs after a step's variables are resolved, so a shop ID worked out while the script
 /// runs is held to the same list as one written in the file. True when the run was stopped.
-fn refuse_blocked_shop(ctx: &CommandContext<'_>, shop_id: i32) -> bool {
+pub(super) fn refuse_blocked_shop(ctx: &CommandContext<'_>, shop_id: i32) -> bool {
     let Some(blocked) = crate::script_library::risk::blocked_shop(shop_id) else {
         return false;
     };
     let why = format!("Step {} would open shop {shop_id}. {}", ctx.idx + 1, blocked.reason);
-    ctx.bot.logs.push_script(&format!("Stopped: {why}"));
+    ctx.bot.logs.push_script(format!("Stopped: {why}"));
     ctx.bot.logs.push_debug(format!("[Bot] Stopped: {why}"));
     ctx.bot.publish_progress(&ctx.bot.progress.fail(why));
     ctx.running.store(false, std::sync::atomic::Ordering::Release);
@@ -216,7 +226,7 @@ pub(super) fn resolved_shop_id(ctx: &CommandContext<'_>, text: &str) -> Option<i
     match resolved.trim().parse::<i32>() {
         Ok(id) => Some(id),
         Err(_) => {
-            ctx.bot.logs.push_script(&format!(
+            ctx.bot.logs.push_script(format!(
                 "Skipped step {}: shop ID \"{}\" is not a number.",
                 ctx.idx + 1,
                 resolved.trim()
@@ -226,7 +236,7 @@ pub(super) fn resolved_shop_id(ctx: &CommandContext<'_>, text: &str) -> Option<i
     }
 }
 
-fn load_shop(ctx: &CommandContext<'_>, shop_id: i32) {
+pub(super) fn load_shop(ctx: &CommandContext<'_>, shop_id: i32) {
     if !ctx.is_running() {
         return;
     }
@@ -244,6 +254,34 @@ fn load_shop(ctx: &CommandContext<'_>, shop_id: i32) {
 /// How many of `item` the tab's bag holds, by ID when one is known.
 fn owned(ctx: &CommandContext<'_>, item_id: i32, item: &str) -> i32 {
     ctx.bot.state.item_qty(item_id, item, false)
+}
+
+/// Takes this one item's count from the game's own bag. The game puts a purchase there itself:
+/// no message with the new count is known to follow.
+pub(super) fn reread_owned(ctx: &CommandContext<'_>, item_id: i32, item: &str) {
+    let Ok(items) = ctx
+        .flash
+        .call_json::<Vec<serde_json::Value>>("getGameObject", &[FlashArg::from("world.myAvatar.items")])
+    else {
+        return;
+    };
+    let mut bag = ctx.bot.state.inventory.write();
+    for held in items.iter().filter_map(crate::state::parse_simple_item) {
+        let wanted = if item_id > 0 { held.id == item_id } else { held.name.eq_ignore_ascii_case(item.trim()) };
+        if !wanted {
+            continue;
+        }
+        let known = bag
+            .iter_mut()
+            .find(|i| i.id == held.id && (i.char_item_id == held.char_item_id || i.char_item_id <= 0));
+        match known {
+            Some(known) => {
+                known.qty = held.qty;
+                known.char_item_id = held.char_item_id;
+            }
+            None => bag.push(held),
+        }
+    }
 }
 
 fn sell_item(ctx: &CommandContext<'_>, item: &str) {
@@ -276,7 +314,7 @@ fn sell_item(ctx: &CommandContext<'_>, item: &str) {
 }
 
 /// Least time a purchase or a sale holds the run, whatever the answer.
-const SHOP_ACTION_MIN_MS: u64 = 600;
+pub(super) const SHOP_ACTION_MIN_MS: u64 = 600;
 
 /// Buys `item` from a shop, opening the shop first when it is not open. `by_id` is the item
 /// and shop-item IDs for a buy by ID.
@@ -314,7 +352,15 @@ fn buy_item(
             return;
         }
         let id = by_id.map_or(0, |(item_id, _)| item_id);
+        reread_owned(ctx, id, item);
         let before = owned(ctx, id, item);
+        let listed = if id > 0 {
+            id
+        } else {
+            crate::engine::world::shop_item(&ctx.bot.state, item, None, None).map_or(0, |listing| listing.item_id)
+        };
+        let confirmed = || ctx.bot.progress.signals().confirmed_buys(listed);
+        let confirmed_before = confirmed();
         if let Some((item_id, shop_item_id)) = by_id {
             let _ = ctx.flash.call_bool(
                 "buyItemQtyById",
@@ -331,9 +377,28 @@ fn buy_item(
             );
         }
         ctx.sleep(SHOP_ACTION_MIN_MS);
-        let arrived = ctx.wait_until(ms::BUY_ANSWER - SHOP_ACTION_MIN_MS, 150, || owned(ctx, id, item) > before);
+        // The count can stay the same after a good buy: a craft sent just before takes one while
+        // the buy brings one. So the game's own yes counts too, one look later, when the bag has it.
+        let mut answered = false;
+        let arrived = ctx.wait_until(ms::BUY_ANSWER - SHOP_ACTION_MIN_MS, 500, || {
+            reread_owned(ctx, id, item);
+            owned(ctx, id, item) > before || std::mem::replace(&mut answered, confirmed() > confirmed_before)
+        });
         if !arrived && ctx.is_running() {
-            ctx.bot.logs.push_script(format!("Not bought: the game did not put {item} in your inventory."));
+            let stack = crate::engine::world::shop_item(
+                &ctx.bot.state,
+                item,
+                by_id.map(|(item_id, _)| item_id),
+                by_id.map(|(_, shop_item_id)| shop_item_id).filter(|id| *id > 0),
+            )
+            .map_or(0, |listing| listing.max_stack);
+            ctx.bot.logs.push_script(if ctx.bot.state.shop.read().is_none() {
+                format!("Not bought: no shop is open. Open the shop that sells {item} before you start this script.")
+            } else if before > 0 && stack > 0 && before.saturating_add(buy_qty.max(1)) > stack {
+                format!("Nothing to buy: you already hold {before} {item}, and one stack holds {stack}.")
+            } else {
+                format!("Not bought: the game did not put {item} in your inventory.")
+            });
         }
     }
 }
@@ -345,6 +410,7 @@ pub(super) fn bank_swap(ctx: &CommandContext<'_>, bank: &str, inventory: &str) {
         ctx.bot.logs.push_script(format!("Not swapped: {inventory} is not in your inventory."));
         return;
     };
+    ensure_bank_loaded(ctx.bot, ctx.flash, Some(ctx.running));
     let Some(bank_item) = find_item(ctx.flash, "world.bankinfo.items", bank) else {
         ctx.bot.logs.push_script(format!("Not swapped: {bank} is not in your bank."));
         return;
@@ -430,7 +496,7 @@ pub fn list_inventory_boosts(flash: &crate::flash::Flash) -> Vec<BoostEntry> {
             boosts.push(entry);
         }
     }
-    boosts.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+    boosts.sort_by_key(|a| a.name.to_ascii_lowercase());
     boosts
 }
 
@@ -531,7 +597,7 @@ pub fn check_and_use_boosts(bot: &crate::Bot, boosts: &[BoostEntry]) {
             .send_to_server(&format!("%xt%zm%serverUseItem%{room_id}%+%{item_id}%"));
         bot.logs
             .push_debug(format!("[Bot] Activated boost: {display_name} (ID {item_id})"));
-        std::thread::sleep(std::time::Duration::from_millis(200));
+        crate::clock::sleep(std::time::Duration::from_millis(200));
     }
 }
 
@@ -590,7 +656,7 @@ pub fn equip_potion_by_name(flash: &crate::flash::Flash, item_name: &str) {
                 FlashArg::from(name),
             ],
         );
-        std::thread::sleep(std::time::Duration::from_millis(250));
+        crate::clock::sleep(std::time::Duration::from_millis(250));
     }
 }
 
@@ -645,16 +711,17 @@ fn is_bank_cache_loaded(flash: &crate::flash::Flash) -> bool {
         .is_ok_and(|items| !items.is_empty())
 }
 
-fn ensure_bank_loaded(
-    bot: &std::sync::Arc<crate::Bot>,
+/// Downloads the bank when the game has not yet. Until then the game answers that nothing is in it.
+pub(super) fn ensure_bank_loaded(
+    bot: &crate::Bot,
     flash: &crate::flash::Flash,
     running: Option<&std::sync::atomic::AtomicBool>,
 ) {
-    if is_bank_cache_loaded(flash) {
+    if bank::read(&bot.state, flash) || is_bank_cache_loaded(flash) {
         return;
     }
     bot.logs.push_debug("[Bot] Loading bank items...");
-    bot.spawn_flash_action("openBank", vec![]);
+    bank::ask(flash);
     for _ in 0..20 {
         if let Some(flag) = running
             && !flag.load(std::sync::atomic::Ordering::Acquire)
@@ -664,9 +731,9 @@ fn ensure_bank_loaded(
         if let Some(flag) = running {
             super::sleep_interruptible(150, flag);
         } else {
-            std::thread::sleep(std::time::Duration::from_millis(150));
+            crate::clock::sleep(std::time::Duration::from_millis(150));
         }
-        if is_bank_cache_loaded(flash) {
+        if bank::read(&bot.state, flash) || is_bank_cache_loaded(flash) {
             return;
         }
     }
@@ -674,13 +741,13 @@ fn ensure_bank_loaded(
 
 /// Sleeps `ms`, or until the list is to end.
 fn sleep_while(ms: u64, alive: &dyn Fn() -> bool) {
-    let end = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+    let end = crate::clock::now() + std::time::Duration::from_millis(ms);
     while alive() {
-        let left = end.saturating_duration_since(std::time::Instant::now());
+        let left = end.saturating_duration_since(crate::clock::now());
         if left.is_zero() {
             break;
         }
-        std::thread::sleep(left.min(std::time::Duration::from_millis(50)));
+        crate::clock::sleep(left.min(std::time::Duration::from_millis(50)));
     }
 }
 
@@ -707,13 +774,13 @@ fn move_listed(
             return true;
         }
         let _ = flash.call_bool(call, &[FlashArg::from(name)]);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(ms::BANK_MOVE);
+        let deadline = crate::clock::now() + std::time::Duration::from_millis(ms::BANK_MOVE);
         while alive() {
             if held(flash) != out {
                 sleep_while(ms::BANK_NEXT, alive);
                 return true;
             }
-            if std::time::Instant::now() >= deadline {
+            if crate::clock::now() >= deadline {
                 break;
             }
             sleep_while(50, alive);

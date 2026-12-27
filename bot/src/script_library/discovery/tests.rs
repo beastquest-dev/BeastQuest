@@ -602,6 +602,8 @@ fn entries_are_filed_by_what_they_are_for() {
         c.commands.push(BotCommand::AcceptQuest { quest_id: 7551 });
         c.to_gbot_json().unwrap()
     };
+    // The type is written out once, where it is used; an alias would only move it.
+    #[allow(clippy::type_complexity)]
     let rows: Vec<(&str, &str, &str, Vec<Goal>, Option<ItemKind>)> = vec![
         ("Farm/Leveling.cs", "Leveling [1-100]", "level, xp, farm", vec![Xp], None),
         ("Other/FreeBoosts/XPBoost.cs", "XPBoost", "", vec![Xp], None),

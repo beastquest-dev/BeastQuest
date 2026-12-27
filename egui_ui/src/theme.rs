@@ -2609,11 +2609,13 @@ mod tests {
         let ctx = Context::default();
         let mut rect = None;
         for _ in 0..4 {
-            let mut input = egui::RawInput::default();
-            input.screen_rect = Some(egui::Rect::from_min_size(
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
                 egui::vec2(1280.0, 800.0),
-            ));
+            )),
+                ..Default::default()
+            };
             let mut out = ctx.run_ui(input, |ui| {
                 let _ = confirm_dialog(
                     ui.ctx(),
@@ -2737,12 +2739,14 @@ mod tests {
         let items = ["Alpha", "Beta", "Gamma"];
         let indices = [0usize, 1, 2];
         let run_frame = |events: Vec<egui::Event>| -> (Option<ReorderEvent>, Vec<egui::Pos2>) {
-            let mut input = egui::RawInput::default();
-            input.screen_rect = Some(egui::Rect::from_min_size(
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
                 egui::pos2(0.0, 0.0),
                 egui::vec2(400.0, 300.0),
-            ));
-            input.events = events;
+            )),
+                events,
+                ..Default::default()
+            };
             let mut evt = None;
             let mut grip_centers = Vec::new();
             let mut output = ctx.run_ui(input, |ui| {
@@ -3190,12 +3194,11 @@ mod tests {
             .map(|(i, l)| {
                 let mut joined = (*l).to_owned();
                 let mut carried = String::new();
-                if l.trim_end().ends_with(['(', '[']) {
-                    if let Some(next) = lines.get(i + 1) {
+                if l.trim_end().ends_with(['(', '['])
+                    && let Some(next) = lines.get(i + 1) {
                         joined.push_str(next.trim());
                         carried = next.trim().to_owned();
                     }
-                }
                 (i + 1, joined, carried)
             })
             .collect()

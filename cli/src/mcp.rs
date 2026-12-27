@@ -28,7 +28,7 @@ const NOT_OVER_MCP: [&str; 2] = ["events.subscribe", "events.unsubscribe"];
 
 const INSTRUCTIONS: &str ="Controls a running BeastQuest (an AdventureQuest Worlds client) that the owner is logged in to. \
 Use find_commands to see what is possible, call_command to run one, state to read the game without touching it, and screenshot to see the window. \
-Logging in is not possible: ask the owner. Shops, buying, selling, bank moves and raw packets are refused unless the owner allowed risky actions in Settings > AI Control. ";
+session.relogin can log a tab back in on the character it last played; for any other login ask the owner. Shops, buying, selling, bank moves and raw packets are refused unless the owner allowed risky actions in Settings > AI Control. ";
 
 pub fn serve(input: impl BufRead, mut output: impl Write) {
     let mut session = Session { client: None };
@@ -48,11 +48,10 @@ pub fn serve(input: impl BufRead, mut output: impl Write) {
             Ok(message) => session.handle(&message),
             Err(e) => Some(rpc_error(Value::Null, -32700, &format!("parse error: {e}"))),
         };
-        if let Some(reply) = reply {
-            if writeln!(output, "{reply}").and_then(|()| output.flush()).is_err() {
+        if let Some(reply) = reply
+            && writeln!(output, "{reply}").and_then(|()| output.flush()).is_err() {
                 return;
             }
-        }
     }
 }
 

@@ -1808,3 +1808,13 @@ fn conflict_needs_the_current_class() {
         );
     }
 }
+
+#[test]
+fn only_a_proven_home_is_given() {
+    for shop in [141, 142, 144, 145] {
+        assert_eq!(shops::proven_home(facts(), shop), Some("trainers"), "{shop}");
+    }
+    for shop in [143, 146, 147, 763, 768] {
+        assert_eq!(shops::proven_home(facts(), shop), None, "{shop}");
+    }
+}

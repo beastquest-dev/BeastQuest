@@ -669,12 +669,12 @@ fn unpad(data: &[u8], width: u32, height: u32, padded: u32, bgra: bool) -> Vec<u
         out.extend_from_slice(&data[start..start + row]);
     }
     if bgra {
-        for px in out.chunks_exact_mut(4) {
+        for px in out.as_chunks_mut::<4>().0 {
             px.swap(0, 2);
         }
     }
     // The window is opaque: a cleared alpha would make viewers show it see-through.
-    for px in out.chunks_exact_mut(4) {
+    for px in out.as_chunks_mut::<4>().0 {
         px[3] = 255;
     }
     out
@@ -1054,7 +1054,7 @@ mod tests {
             let mut asked = Vec::new();
             let screen = read_game_screen_by(
                 |name, args| {
-                    asked.push((name.to_string(), args.clone()));
+                    asked.push((name.to_string(), args));
                     match name {
                         "getPlayerState" => ExternalValue::String(in_map.into()),
                         "isNull" => ExternalValue::String(login_object_null.into()),

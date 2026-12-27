@@ -4,8 +4,10 @@
 //! dashes, one idea per line.
 
 use crate::shell::icons::{self, Icon};
+use crate::system::this_computer;
 use crate::theme::{self, Palette, Space, Type};
 use egui::{Context, Id, RichText, Ui};
+use grimlite_bot::aio::wiki::WIKI_CREDIT;
 
 /// One tool's guide.
 pub struct Guide {
@@ -46,13 +48,31 @@ const GUIDES: &[(&str, Guide)] = &[
             steps: &[
                 "Pick a goal. Scripts that worked here or were updated lately come first.",
                 "Press Run and it starts at once. Library tools shows a script's steps and risks first if you want them.",
-                "Make my own asks what to do, which, and when to stop. Edit the steps changes the details.",
+                "Bot Maker turns a goal into a plan. Choose Change to edit a step, then check the plan before starting.",
                 "Search all finds any script. Library tools there has filters, collections and suggestions near you.",
                 "Step editor, also there, loads and saves .gbot files and edits single steps, drops and quests.",
                 "If a script fails, its message stays here with Run again, Show full log and Copy.",
             ],
             note: Some(
                 "Scripts only run while you are logged in. Shops known to get accounts flagged stay blocked.",
+            ),
+        },
+    ),
+    (
+        "beastquest_aio",
+        Guide {
+            title: "AIO Beast",
+            summary: "Set your goals and see how far along you are and what to do first.",
+            steps: &[
+                "Log in first. It reads your character to see what is already done, and Scan again reads it once more.",
+                "Pick a goal and press Add goal. Choose, on a class goal, picks which classes.",
+                "The top goal goes first. Drag a goal or use its arrows to move it. Pause leaves a goal out until you resume it.",
+                "Press Start to play the plan and Stop to end it. Goals change only while it is stopped. Start again plans from where you are now.",
+                "Fastest order sorts your goals by time saved, once some have been timed. Times stay on this computer.",
+                "Skipped for now lists what can't be done yet, and why.",
+            ],
+            note: Some(
+                "Start plays levels, gold, reputations, classes and stories. It buys gear enhancements and class steps with gold, and spends ACs only on what you tick, up to your limit. It never sells, trades or deletes.",
             ),
         },
     ),
@@ -292,13 +312,13 @@ const GUIDES: &[(&str, Guide)] = &[
         "beastquest_ai_control",
         Guide {
             title: "AI Control",
-            summary: "Lets AI agents and script helpers on this Mac drive BeastQuest.",
+            summary: this_computer!("Lets AI agents and script helpers on ", " drive BeastQuest."),
             steps: &[
                 "Turn it on to allow connections from this computer only.",
                 "Risky actions (shops, buying, selling, raw messages) need their own switch.",
                 "Turn it off to cut every connection at once.",
             ],
-            note: Some("Nothing outside this Mac can connect. No command ever takes a password."),
+            note: Some(this_computer!("Nothing outside ", " can connect. No command ever takes a password.")),
         },
     ),
     (
@@ -312,7 +332,7 @@ const GUIDES: &[(&str, Guide)] = &[
                 "Tick several accounts and press Launch to open a tab for each one.",
             ],
             note: Some(
-                "Saved passwords are only lightly protected on this Mac. Typing yours each time is safer.",
+                this_computer!("Saved passwords are only lightly protected on ", ". Typing yours each time is safer."),
             ),
         },
     ),
@@ -417,6 +437,19 @@ fn guide_body(ui: &mut Ui, guide: &Guide) {
                 .color(Palette::TEXT_MUTED),
         );
     }
+    if let Some(credit) = credit(guide) {
+        ui.add_space(Space::XS);
+        ui.label(
+            RichText::new(credit)
+                .size(Type::CAPTION)
+                .color(Palette::TEXT_MUTED),
+        );
+    }
+}
+
+/// Where a tool's facts come from, for the one tool that shows the wiki's.
+fn credit(guide: &Guide) -> Option<&'static str> {
+    (guide.title == "AIO Beast").then_some(WIKI_CREDIT)
 }
 
 const STEP_NUMBERS: [&str; 6] = ["1.", "2.", "3.", "4.", "5.", "6."];
@@ -424,6 +457,16 @@ const STEP_NUMBERS: [&str; 6] = ["1.", "2.", "3.", "4.", "5.", "6."];
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_aio_beast_guide_credits_the_wiki() {
+        let credited: Vec<_> = GUIDES
+            .iter()
+            .filter(|(_, g)| credit(g).is_some())
+            .map(|(id, _)| *id)
+            .collect();
+        assert_eq!(credited, ["beastquest_aio"]);
+    }
 
     /// Owner rules for every word a user reads: no em dashes, never the old project names.
     #[test]

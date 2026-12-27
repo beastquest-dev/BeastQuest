@@ -52,6 +52,14 @@ mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
 cp "$BIN_PATH" "$MACOS_DIR/$BIN_NAME"
 chmod +x "$MACOS_DIR/$BIN_NAME"
 cp "$ROOT_DIR/headless/packages/macOS/Contents/Info.plist" "$CONTENTS_DIR/Info.plist"
+# Finder, the zip and the dmg name the version in Info.plist, the app itself the one in Cargo.toml.
+CARGO_VERSION="$(sed -n 's/^version = "\(.*\)"$/\1/p' "$ROOT_DIR/Cargo.toml" | head -1)"
+for key in CFBundleShortVersionString CFBundleVersion; do
+    if [[ "$(/usr/libexec/PlistBuddy -c "Print :$key" "$CONTENTS_DIR/Info.plist")" != "$CARGO_VERSION" ]]; then
+        echo "Error: $key in headless/packages/macOS/Contents/Info.plist is not $CARGO_VERSION, the version in Cargo.toml" >&2
+        exit 1
+    fi
+done
 printf 'APPL????' > "$CONTENTS_DIR/PkgInfo"
 
 # Reuse pre-generated .icns icon from app/assets

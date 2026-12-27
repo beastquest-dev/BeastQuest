@@ -32,6 +32,8 @@ pub mod ms {
     pub const SHOP_OPEN: u64 = 5_000;
     /// Longest wait for one item to reach or leave the bank (rank 9).
     pub const BANK_MOVE: u64 = 3_000;
+    /// The client downloads the whole bank over the web, once for each login.
+    pub const BANK_LOAD: u64 = 10_000;
     /// Pause between two items of a bank list (rank 9).
     pub const BANK_NEXT: u64 = 70;
     /// Pause before the second try of a bank move (rank 9).
@@ -66,11 +68,11 @@ struct SystemClock(Instant);
 
 impl PaceClock for SystemClock {
     fn now_ms(&self) -> u64 {
-        u64::try_from(self.0.elapsed().as_millis()).unwrap_or(u64::MAX)
+        u64::try_from(crate::clock::since(self.0).as_millis()).unwrap_or(u64::MAX)
     }
 
     fn sleep_ms(&self, ms: u64) {
-        std::thread::sleep(Duration::from_millis(ms));
+        crate::clock::sleep(Duration::from_millis(ms));
     }
 }
 
@@ -94,7 +96,7 @@ pub struct Pace {
 
 impl Default for Pace {
     fn default() -> Self {
-        Self { clock: Mutex::new(Arc::new(SystemClock(Instant::now()))), not_before: Mutex::new(0), map_item_after: Mutex::new(0) }
+        Self { clock: Mutex::new(Arc::new(SystemClock(crate::clock::now()))), not_before: Mutex::new(0), map_item_after: Mutex::new(0) }
     }
 }
 
@@ -230,6 +232,13 @@ impl DropAsks {
         Some(id)
     }
 
+    /// The game gave this drop: the next one of the same item is a new drop, however soon it falls.
+    pub fn given(&mut self, id: i32) {
+        self.asked.take_if(|(asked, _)| *asked == id);
+        self.seen.remove(&id);
+        self.held.remove(&id);
+    }
+
     /// Whether the game did not give this drop and it now waits for the bag to change.
     pub fn is_held(&self, id: i32) -> bool {
         self.held.contains_key(&id)
@@ -275,6 +284,20 @@ mod tests {
         assert_eq!(asks.next(&[1], &[1], bag, 9_000, 3_000), Some(1));
         assert_eq!(asks.next(&[2], &[2], bag, 0, 3_500), None, "1 s between requests");
         assert_eq!(asks.next(&[2], &[2], bag, 0, 4_000), Some(2));
+    }
+
+    /// A farmed item falls again right after it was picked up. That is a new drop, not a refusal.
+    #[test]
+    fn an_item_that_falls_again_after_it_was_given_is_asked_for_again() {
+        let mut asks = DropAsks::default();
+        let bag = (5, 30);
+        assert_eq!(asks.next(&[1], &[1], bag, 0, 0), Some(1));
+        asks.given(1);
+        assert_eq!(asks.next(&[1], &[1], bag, 0, 500), None, "still 1 s between requests");
+        assert_eq!(asks.next(&[1], &[1], bag, 0, 1_000), Some(1));
+        asks.given(2);
+        assert_eq!(asks.next(&[1], &[1], bag, 0, 4_000), None, "1 got no answer this time");
+        assert!(asks.is_held(1));
     }
 
     #[test]

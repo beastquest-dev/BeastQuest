@@ -3,6 +3,22 @@
 
 use std::time::{Duration, Instant};
 
+/// What the app's text calls the machine it runs on.
+pub const THIS_COMPUTER: &str = if cfg!(target_os = "linux") { "this computer" } else { "this Mac" };
+
+/// Text that names the machine, for places that need a fixed string: the pieces are joined
+/// with the same words as [`THIS_COMPUTER`].
+macro_rules! this_computer {
+    ($first:literal $(, $rest:literal)+) => {
+        if cfg!(target_os = "linux") {
+            concat!($first $(, "this computer", $rest)+)
+        } else {
+            concat!($first $(, "this Mac", $rest)+)
+        }
+    };
+}
+pub(crate) use this_computer;
+
 #[derive(Clone, Debug)]
 pub struct ResourceSnapshot {
     pub cpu_percent: f32,

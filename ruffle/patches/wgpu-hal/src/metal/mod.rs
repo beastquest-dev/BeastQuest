@@ -32,6 +32,7 @@ mod transfer;
 // AQW build: texture uploads and copies drawn in render passes.
 mod copy;
 mod upload;
+pub use copy::{aqw_draw_texture_copies, aqw_set_draw_texture_copies, aqw_texture_copy_runs};
 
 use alloc::{
     string::{String, ToString as _},
@@ -446,8 +447,7 @@ impl AdapterShared {
             .as_ref()
     }
 
-    /// AQW build: the same for texture copies (see `copy`). Only asked for with a destination
-    /// that has an `upload` target, so on Apple7 and later.
+    /// Prepared with the first upload target on Apple7 and later.
     fn copy_pipelines(&self) -> Option<&copy::Pipelines> {
         self.copy_pipelines
             .get_or_init(|| copy::Pipelines::build(&self.device))
@@ -1344,6 +1344,8 @@ struct CommandState {
     blit: Option<Retained<ProtocolObject<dyn MTLBlitCommandEncoder>>>,
     /// AQW build: the open render pass buffer copies and clears are drawn in (see `transfer`).
     transfer: Option<transfer::TransferPass>,
+    /// AQW build: a texture copy was recorded since the last pass (see `copy`).
+    in_copy_run: bool,
     acceleration_structure_builder:
         Option<Retained<ProtocolObject<dyn MTLAccelerationStructureCommandEncoder>>>,
     render: Option<Retained<ProtocolObject<dyn MTLRenderCommandEncoder>>>,

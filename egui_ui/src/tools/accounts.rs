@@ -885,11 +885,11 @@ fn hex_encode(bytes: &[u8]) -> String {
 
 fn hex_decode(hex: &str) -> Option<Vec<u8>> {
     let bytes = hex.trim().as_bytes();
-    if bytes.len() % 2 != 0 {
+    if !bytes.len().is_multiple_of(2) {
         return None;
     }
     let mut out = Vec::with_capacity(bytes.len() / 2);
-    for pair in bytes.chunks_exact(2) {
+    for pair in bytes.as_chunks::<2>().0 {
         let hi = (pair[0] as char).to_digit(16)?;
         let lo = (pair[1] as char).to_digit(16)?;
         out.push(((hi << 4) | lo) as u8);
@@ -962,11 +962,10 @@ fn load_accounts() -> Vec<SavedAccount> {
 
     // Legacy plaintext migration: read once and immediately re-save encrypted.
     let legacy = parse_accounts_json(trimmed);
-    if !legacy.is_empty() {
-        if let Err(e) = save_accounts(&legacy) {
+    if !legacy.is_empty()
+        && let Err(e) = save_accounts(&legacy) {
             eprintln!("saved accounts are still unencrypted: {e}");
         }
-    }
     legacy
 }
 
@@ -1153,7 +1152,7 @@ mod tests {
         assert_eq!(parsed, accounts);
 
         // Tampering a single hex char must fail MAC verification.
-        let mut tampered = enc1.clone();
+        let mut tampered = enc1;
         let last = tampered.pop().unwrap();
         tampered.push(if last == '0' { '1' } else { '0' });
         assert!(decrypt_payload(&key, &tampered).is_none());
@@ -1178,11 +1177,13 @@ mod tests {
 
         let mut heights = Vec::new();
         for _ in 0..10 {
-            let mut input = egui::RawInput::default();
-            input.screen_rect = Some(egui::Rect::from_min_size(
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
                 egui::vec2(1280.0, 800.0),
-            ));
+            )),
+                ..Default::default()
+            };
             let mut out = ctx.run_ui(input, |ui| {
                 win.show(ui.ctx());
             });

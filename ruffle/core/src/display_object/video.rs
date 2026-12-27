@@ -200,6 +200,8 @@ impl<'gc> Video<'gc> {
 
     pub fn set_size(self, width: i32, height: i32) {
         self.0.size.set((width, height));
+        // AQW build: its bounds (see `kept_bounds`).
+        self.base().drop_bounds();
     }
 
     /// The size of the most recently decoded frame, or `(0, 0)` if no frame

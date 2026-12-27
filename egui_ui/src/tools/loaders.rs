@@ -5,6 +5,7 @@
 //! - Grabber controls: Shop items, Quest IDs, Quest items/drop rates, Inventory, Temp, Bank, Monsters, All Monsters
 
 use crate::show_detached_window_sized;
+use crate::system::{THIS_COMPUTER, this_computer};
 use crate::theme;
 use egui::{Context, OpenUrl, RichText, ScrollArea, TextEdit, Ui};
 use grimlite_bot::Bot;
@@ -60,16 +61,18 @@ fn known_ids(dir: &Path) -> Result<KnownIds, String> {
 }
 
 fn ids_from(data: &RefData) -> KnownIds {
+    // The app's own lists have no folder. Their facts are the wiki's, which its licence has us say.
+    let ours = data.dir.as_os_str().is_empty().then_some("From the lists in BeastQuest (AQW Wiki, CC BY-SA 3.0).");
     let quests = data.quests.values()
-        .map(|q| IdRow::new(q.id, &q.name, String::new(), "From the quest list on this Mac.".to_owned()))
+        .map(|q| IdRow::new(q.id, &q.name, String::new(), ours.unwrap_or(this_computer!("From the quest list on ", ".")).to_owned()))
         .collect();
     let mut shops: Vec<IdRow> = data.shops.iter()
         .map(|s| {
             let script = s.example_source.rsplit('/').next().unwrap_or("").trim_end_matches(".cs");
             let source = if script.is_empty() {
-                "From the shop list on this Mac.".to_owned()
+                ours.unwrap_or(this_computer!("From the shop list on ", ".")).to_owned()
             } else {
-                format!("From the shop list on this Mac. Used by the script {script}.")
+                format!("From the shop list on {THIS_COMPUTER}. Used by the script {script}.")
             };
             let mut row = IdRow::new(s.id, "", shop_place(&s.items_seen, script, &s.maps), source);
             // Every item is searchable, not only the ones that fit on the row.
@@ -751,7 +754,7 @@ impl LoadersWindow {
         }
     }
 
-    fn show_context_menu(&mut self, ui: &mut Ui, action: &GrabNodeAction, fallback_label: &str) {
+    fn show_context_menu(&self, ui: &mut Ui, action: &GrabNodeAction, fallback_label: &str) {
         match action {
             GrabNodeAction::None => {
                 if ui.button("Copy Text").on_hover_text("Copy this line to the clipboard").clicked() {
@@ -940,7 +943,7 @@ impl LoadersWindow {
         }
     }
 
-    fn menu_wiki_and_copy(&mut self, ui: &mut Ui, name: &str) {
+    fn menu_wiki_and_copy(&self, ui: &mut Ui, name: &str) {
         if ui.button("Copy Name to Clipboard").on_hover_text("Copy the name to the clipboard").clicked() {
             ui.ctx().copy_text(name.to_string());
             self.set_status(format!("Copied: {name}"));
@@ -961,7 +964,7 @@ impl LoadersWindow {
         }
     }
 
-    fn trigger_load(&mut self) {
+    fn trigger_load(&self) {
         let raw = self.load_input.trim().to_string();
         match self.load_kind {
             LoadKind::HairShop => {
@@ -1002,7 +1005,7 @@ impl LoadersWindow {
         }
     }
 
-    fn trigger_force_accept(&mut self) {
+    fn trigger_force_accept(&self) {
         let ids = parse_quest_ids(self.load_input.trim(), self.quest_count);
         if ids.is_empty() {
             self.set_status("Invalid Quest ID");
@@ -1239,7 +1242,7 @@ mod tests {
     }
 
     #[test]
-    fn missing_files_leave_empty_lists_that_say_so() {
+    fn without_a_folder_the_lists_in_the_app_are_shown_with_their_source() {
         let mut s = Window::new();
         s.w.lists = IdLists::new(std::env::temp_dir().join("bq-loaders-no-such-folder"));
         let start = Instant::now();
@@ -1247,6 +1250,25 @@ mod tests {
             assert!(start.elapsed() < Duration::from_secs(20));
             s.frame(Vec::new());
         }
+        s.frames();
+        assert!(s.shows("Chipped Tooth"), "{:?}", s.texts);
+        let known = known_ids(Path::new("/no/such/folder")).unwrap();
+        assert!(known.quests.iter().chain(&known.shops).all(|r| r.source.contains("AQW Wiki, CC BY-SA 3.0")));
+    }
+
+    #[test]
+    fn damaged_files_leave_empty_lists_that_say_so() {
+        let dir = std::env::temp_dir().join(format!("bq-loaders-damaged-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("quests.csv"), "nothing\n").unwrap();
+        let mut s = Window::new();
+        s.w.lists = IdLists::new(dir.clone());
+        let start = Instant::now();
+        while !matches!(s.w.lists.reading, Reading::Done) {
+            assert!(start.elapsed() < Duration::from_secs(20));
+            s.frame(Vec::new());
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
         s.frames();
         assert!(s.shows("No quest IDs yet. Each quest you load in the game is added here."), "{:?}", s.texts);
     }

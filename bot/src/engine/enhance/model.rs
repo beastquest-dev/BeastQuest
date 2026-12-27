@@ -551,6 +551,15 @@ pub struct SlotWords {
     pub helm: String,
 }
 
+/// Where a normal enhancement shop is opened from.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct HomeFact {
+    pub shop: i32,
+    pub map: String,
+    /// It was seen to open and sell there in the live game.
+    pub proven: bool,
+}
+
 /// How a shop listing is matched to a pick (unconfirmed against the live game; see the file).
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 pub struct ListingFacts {
@@ -582,6 +591,8 @@ pub struct Facts {
     pub forge: ForgeFacts,
     pub unlocks: Vec<UnlockFact>,
     pub listings: ListingFacts,
+    #[serde(default)]
+    pub homes: Vec<HomeFact>,
 }
 
 impl Facts {
@@ -623,6 +634,13 @@ impl Facts {
                     "type {} needs both normal shops or neither",
                     t.name
                 ));
+            }
+        }
+        let mut homes = BTreeSet::new();
+        for h in &self.homes {
+            let sells = |t: &TypeFact| t.shop == Some(h.shop) || t.shop_from_switch == Some(h.shop);
+            if h.map.trim().is_empty() || !homes.insert(h.shop) || !self.types.iter().any(sells) {
+                return Err(format!("the home of shop {} is wrong or repeats", h.shop));
             }
         }
         let unlocks: BTreeSet<&str> = self.unlocks.iter().map(|u| u.name.as_str()).collect();

@@ -35,6 +35,7 @@ fi
 send '{"t":"hello","protocol":1,"client":"fake-helper/1","role":"script"}'
 IFS= read -r hello <&3
 echo "hello: $hello"
+case "$*" in *"--rest-below 50"*) echo "rests below 50";; esac
 case "$mode" in
   farm|sleeper)
     send '{"t":"note","op":"script.status","params":{"state":"running","name":"FrogFarm.cs"}}'
@@ -311,7 +312,7 @@ impl Fixture {
             &SkuaStart {
                 path: self.script.clone(),
                 sha256: sha,
-                may_trade, relogin: false,
+                may_trade, relogin: false, hold_back: Rights::NONE, rest_below: None,
             },
         )
     }
@@ -394,7 +395,7 @@ fn split_approval_reaches_checked_start_and_a_late_edit_still_blocks() {
     assert!(state.needs_preview(&record.key));
     let gate::CsCheck::Approved { may_trade, .. } = gate::check_cs(&state, &record) else { panic!() };
     assert!(!may_trade);
-    let start = SkuaStart { path: f.script.clone(), sha256: record.key, may_trade, relogin: false };
+    let start = SkuaStart { path: f.script.clone(), sha256: record.key, may_trade, relogin: false, hold_back: Rights::NONE, rest_below: None };
     assert!(f.launcher.checked_start(&f.bot, &start).is_ok());
     std::fs::write(helper, "class CoreBots {}").unwrap();
     assert!(f.launcher.checked_start(&f.bot, &start).is_err());
@@ -438,6 +439,8 @@ fn launch_gives_a_working_connection_a_clean_environment_and_private_folders() {
     for flag in ["--scripts-root", "--data-dir", "--quiet"] {
         assert!(lines.contains(&format!("Helper: arg: {flag}")), "{lines}");
     }
+    // Only AIO Beast asks for rests between fights: a script the player runs is left alone.
+    assert!(!lines.contains("--rest-below"), "{lines}");
     // The script it compiles is the staged copy in the run's `src` folder, not the library file.
     let staged = lines.lines().find_map(|l| l.strip_prefix("Helper: arg: ")).unwrap();
     assert!(staged.contains("/tmp/tab1-") && staged.ends_with("/src/Farm/FrogFarm.cs"), "{staged}");
@@ -785,7 +788,7 @@ fn starts_are_refused_in_plain_words() {
     let f = Fixture::new("env");
     let err = f
         .launcher
-        .start(&f.bot, &SkuaStart { path: f.script.clone(), sha256: "0".repeat(64), may_trade: false, relogin: false })
+        .start(&f.bot, &SkuaStart { path: f.script.clone(), sha256: "0".repeat(64), may_trade: false, relogin: false, hold_back: Rights::NONE, rest_below: None })
         .unwrap_err();
     assert!(err.contains("changed since you approved it"), "{err}");
     // A second script on the same tab.
@@ -796,7 +799,7 @@ fn starts_are_refused_in_plain_words() {
     let stranger = bot(true);
     let err = f
         .launcher
-        .start(&stranger, &SkuaStart { path: f.script.clone(), sha256: String::new(), may_trade: false, relogin: false })
+        .start(&stranger, &SkuaStart { path: f.script.clone(), sha256: String::new(), may_trade: false, relogin: false, hold_back: Rights::NONE, rest_below: None })
         .unwrap_err();
     assert!(err.contains("not ready"), "{err}");
     // The helper missing: the probe's words reach the owner.
@@ -825,6 +828,124 @@ fn trade_needs_the_grant() {
     assert_eq!(caps, ["read", "act", "packets.read", "script", "shop", "trade", "bank", "packet.send"]);
     assert!(!caps.contains(&"plugins"));
     assert!(lines.contains("may buy, sell and use the bank"), "{lines}");
+}
+
+fn caps_of(f: &Fixture) -> Vec<String> {
+    let line = f.status().lines.iter().find(|l| l.contains("hello: ")).cloned().unwrap_or_else(|| panic!("{}", f.lines()));
+    let hello: Value = serde_json::from_str(line.split_once("hello: ").unwrap().1).unwrap();
+    hello["caps"].as_array().unwrap().iter().filter_map(Value::as_str).map(str::to_string).collect()
+}
+
+/// Starts the fixture's script without some rights, for as long as `still` says so.
+fn start_without(f: &Fixture, may_trade: bool, hold_back: Rights, still: &dyn Fn() -> bool) -> Result<String, String> {
+    let start = SkuaStart { path: f.script.clone(), sha256: f.key(), may_trade, relogin: false, hold_back, rest_below: None };
+    f.launcher.start_wanted(&f.bot, &start, RunOrigin::Owner, still)
+}
+
+#[test]
+fn a_run_goes_without_the_rights_it_was_started_without() {
+    let all = crate::aio::run::HELD_BACK;
+    // Even a script the owner lets trade.
+    let f = Fixture::new("env");
+    start_without(&f, true, all, &|| true).unwrap();
+    f.wait_done(Duration::from_secs(5));
+    assert_eq!(caps_of(&f), ["read", "act", "packets.read", "script"]);
+    assert!(f.lines().contains("may not buy, sell, use the bank or send raw game messages"), "{}", f.lines());
+
+    // It only takes away: a right the owner never gave is not handed out, and the rest stay.
+    let f = Fixture::new("env");
+    start_without(&f, true, Rights::of(&[Right::Bank]), &|| true).unwrap();
+    f.wait_done(Duration::from_secs(5));
+    assert_eq!(caps_of(&f), ["read", "act", "packets.read", "script", "shop", "trade", "packet.send"]);
+    assert_eq!(helper_caps(false, Rights::of(&[Right::Bank])), helper_caps(false, Rights::NONE));
+}
+
+#[test]
+fn a_message_a_run_may_not_send_is_named_once_in_the_log_and_never_shown() {
+    let f = Fixture::new("env");
+    let approved = skua::cs_approval(&f.script, &f.dir.join("library")).unwrap().record();
+    let start = SkuaStart { path: f.script.clone(), sha256: approved.key.clone(), may_trade: false, relogin: false, hold_back: Rights::NONE, rest_below: None };
+    let connect = |permit| {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        f.server.serve_stream_watched(theirs, 1, Caps::helper_default(), permit, None).unwrap();
+        let mut c = Client { r: BufReader::new(ours.try_clone().unwrap()), w: ours };
+        c.send(json!({"t":"hello","protocol":1,"client":"late-test","role":"script"}));
+        c.recv_where(Duration::from_secs(2), |v| v["t"] == "hello").unwrap();
+        c
+    };
+    let refused = |c: &mut Client, id: i64, packet: &str| {
+        c.send(json!({"t":"req","id":id,"op":"packet.send","params":{"packet":packet}}));
+        let answer = c.recv_where(Duration::from_secs(2), |v| v["id"] == id).unwrap();
+        assert_eq!(answer["error"]["code"], "forbidden", "{answer}");
+    };
+    let noted = || -> Vec<String> {
+        f.bot.logs.script_lines().into_iter().filter(|l| l.contains("Not sent in this run")).collect()
+    };
+    // A connection that belongs to no run is refused the same way and logs nothing.
+    refused(&mut connect(None), 1, "%xt%zm%buyItem%1%");
+    assert!(noted().is_empty());
+
+    let mut c = connect(Some(cs_permit(&f.bot, permit::ticket(), 1, &start, &approved).unwrap()));
+    refused(&mut c, 1, "%xt%zm%buyItem%1%SECRET%");
+    refused(&mut c, 2, "%xt%zm%buyItem%1%OTHERSECRET%");
+    refused(&mut c, 3, "SECRET without a name");
+    refused(&mut c, 4, &format!("%xt%zm%{}%SECRET%", "SECRET".repeat(20)));
+    let lines = noted();
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert!(lines[0].contains("Not sent in this run: buyItem"), "{lines:?}");
+    assert!(lines[1].contains("a message without a clear name"), "{lines:?}");
+    for id in 5..45 {
+        refused(&mut c, id, &format!("%xt%zm%name{id}%SECRET%"));
+    }
+    assert_eq!(noted().len(), 20);
+    assert!(!f.bot.logs.script_lines().join(" ").contains("SECRET"));
+    // Another run has its own list.
+    let mut c = connect(Some(cs_permit(&f.bot, permit::ticket(), 2, &start, &approved).unwrap()));
+    refused(&mut c, 1, "%xt%zm%buyItem%1%");
+    assert_eq!(noted().len(), 21);
+}
+
+#[test]
+fn a_script_the_owner_starts_keeps_the_rights_it_always_had() {
+    for may_trade in [false, true] {
+        let mut before = Caps::helper_default().with(Cap::PacketSend);
+        if may_trade {
+            before = before.with(Cap::Shop).with(Cap::Trade).with(Cap::Bank);
+        }
+        assert_eq!(helper_caps(may_trade, Rights::NONE), before);
+        let f = Fixture::new("env");
+        f.start(may_trade).unwrap();
+        f.wait_done(Duration::from_secs(5));
+        let caps = caps_of(&f);
+        assert!(caps.iter().any(|c| c == "packet.send"), "{caps:?}");
+        assert_eq!(caps.iter().any(|c| c == "trade"), may_trade, "{caps:?}");
+    }
+}
+
+#[test]
+fn a_stop_while_the_start_is_prepared_wins() {
+    // Before the helper starts: no process at all.
+    let f = Fixture::with("stubborn", Duration::from_millis(300), true);
+    let reached = Arc::new(Mutex::new(Vec::new()));
+    let seen = reached.clone();
+    *f.launcher.hook.lock() = Some(Arc::new(move |_: &HelperLauncher, at: &'static str| seen.lock().push(at)));
+    let err = start_without(&f, false, Rights::NONE, &|| false).unwrap_err();
+    assert!(err.contains("not started"), "{err}");
+    assert!(!reached.lock().contains(&"registering"), "a process was started");
+    assert!(!f.launcher.any_running());
+
+    // Between the start of the process and the moment a stop can find it.
+    let f = Fixture::with("stubborn", Duration::from_millis(300), true);
+    let stopped = Arc::new(AtomicBool::new(false));
+    let set = stopped.clone();
+    *f.launcher.hook.lock() = Some(Arc::new(move |_: &HelperLauncher, at: &'static str| {
+        if at == "registering" {
+            set.store(true, Ordering::Release);
+        }
+    }));
+    let _ = start_without(&f, false, Rights::NONE, &|| !stopped.load(Ordering::Acquire));
+    f.wait_done(Duration::from_secs(5));
+    assert_eq!(f.launcher.report(&f.bot).unwrap().state, SkuaRunState::Stopped);
 }
 
 #[test]
@@ -1222,7 +1343,7 @@ fn installed_skua_starts_alpine_on_a_fake_tab() {
         ..LauncherConfig::app_default()
     };
     f.launcher = HelperLauncher::new(&f.server, config);
-    let start = SkuaStart { path: file, may_trade: false, relogin: false, sha256: approval.key };
+    let start = SkuaStart { path: file, may_trade: false, relogin: false, sha256: approval.key, hold_back: Rights::NONE, rest_below: None };
     f.launcher.start(&f.bot, &start).unwrap();
     let until = Instant::now() + Duration::from_secs(60);
     // The real helper runs with --quiet. Its notes arrive over the tab socket.
@@ -1432,7 +1553,7 @@ fn the_helper_gets_the_bytes_that_were_approved_not_a_later_swap() {
     });
     let msg = f
         .launcher
-        .start(&f.bot, &SkuaStart { path: f.script.clone(), sha256: key, may_trade: false, relogin: false })
+        .start(&f.bot, &SkuaStart { path: f.script.clone(), sha256: key, may_trade: false, relogin: false, hold_back: Rights::NONE, rest_below: None })
         .unwrap();
     assert!(msg.starts_with("Started"), "{msg}");
     f.wait_done(Duration::from_secs(10));
@@ -1665,7 +1786,7 @@ fn a_cs_run_has_a_record_from_start_to_end() {
     f.bot.runner.runs().set_dir(Some(runs.clone()));
     let got = run_events(&f.bot);
     let key = f.key();
-    let start = SkuaStart { path: f.script.clone(), sha256: key.clone(), may_trade: false, relogin: false };
+    let start = SkuaStart { path: f.script.clone(), sha256: key.clone(), may_trade: false, relogin: false, hold_back: Rights::NONE, rest_below: None };
 
     let record = begin_cs_record(&f.bot, cs_run_start(&f.bot, RunOrigin::Queue, &start, &f.launcher.config));
     f.bot.state.add_kill_for_test();
@@ -1737,7 +1858,7 @@ fn refused_cs_starts_are_recorded_once_with_who_asked() {
     f.bot.runner.runs().set_dir(Some(runs.clone()));
     let got = run_events(&f.bot);
     let key = f.key();
-    let start = SkuaStart { path: f.script.clone(), sha256: key.clone(), may_trade: false, relogin: false };
+    let start = SkuaStart { path: f.script.clone(), sha256: key.clone(), may_trade: false, relogin: false, hold_back: Rights::NONE, rest_below: None };
     for origin in RunOrigin::ALL {
         let err = f.launcher.start_from(&f.bot, &start, *origin).unwrap_err();
         assert!(err.contains("sandbox"), "{err}");
@@ -1912,7 +2033,7 @@ impl Run2 {
     }
 
     fn start(&self, relogin: bool) {
-        let start = SkuaStart { path: self.f.script.clone(), sha256: self.f.key(), may_trade: false, relogin };
+        let start = SkuaStart { path: self.f.script.clone(), sha256: self.f.key(), may_trade: false, relogin, hold_back: Rights::NONE, rest_below: None };
         self.f.launcher.start(&self.f.bot, &start).unwrap();
         self.ups(1);
     }
@@ -2000,7 +2121,7 @@ fn a_restart_that_lost_its_trading_says_why() {
             state.save(&saved).unwrap();
         };
         change(&|s| s.grant_trade_cs(&record()));
-        let start = SkuaStart { path: r.f.script.clone(), sha256: r.f.key(), may_trade: true, relogin: true };
+        let start = SkuaStart { path: r.f.script.clone(), sha256: r.f.key(), may_trade: true, relogin: true, hold_back: Rights::NONE, rest_below: None };
         r.f.launcher.start(&r.f.bot, &start).unwrap();
         r.ups(1);
         match what {
@@ -2024,6 +2145,70 @@ fn a_restart_that_lost_its_trading_says_why() {
         }
         r.stop();
     }
+}
+
+#[test]
+fn a_restart_goes_without_the_same_rights_again() {
+    let r = Run2::new("farm", CALM);
+    let start = SkuaStart {
+        path: r.f.script.clone(),
+        sha256: r.f.key(),
+        may_trade: false,
+        relogin: true,
+        hold_back: crate::aio::run::HELD_BACK,
+        rest_below: Some(50),
+    };
+    r.f.launcher.start(&r.f.bot, &start).unwrap();
+    r.ups(1);
+    r.drop_out();
+    r.ups(2);
+    let status = r.f.status();
+    let hellos: Vec<Value> = status
+        .lines
+        .iter()
+        .filter_map(|l| l.split_once("hello: "))
+        .map(|(_, json)| serde_json::from_str(json).unwrap())
+        .collect();
+    assert_eq!(hellos.len(), 2, "{}", r.f.lines());
+    for hello in hellos {
+        assert_eq!(hello["caps"], serde_json::json!(["read", "act", "packets.read", "script"]));
+    }
+    assert_eq!(status.lines.iter().filter(|l| l.ends_with("rests below 50")).count(), 2, "{}", r.f.lines());
+    r.stop();
+}
+
+/// The game's own message about the character's HP, during a script and after its restart.
+#[test]
+fn aio_beast_sees_every_death_in_a_script_once() {
+    let r = Run2::new("farm", CALM);
+    r.start(true);
+    let seen = || crate::aio::run::deaths_seen(&r.f.bot);
+    let hp = |hp: i32| {
+        let packet = format!(r#"{{"t":"xt","b":{{"r":-1,"o":{{"cmd":"ct","p":{{"hero":{{"intHP":{hp}}}}}}}}}}}"#);
+        let _ = r.f.bot.capture.process(packet.as_bytes(), false);
+    };
+    let wait = |deaths: u32| {
+        let t0 = Instant::now();
+        while seen() != Some(deaths) {
+            assert!(t0.elapsed() < LIMIT, "{:?} deaths, not {deaths}", seen());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    assert_eq!(seen(), Some(0));
+    hp(0);
+    wait(1);
+    hp(0);
+    hp(900);
+    hp(0);
+    wait(2);
+    hp(900);
+    r.drop_out();
+    r.ups(2);
+    assert_eq!(seen(), Some(2));
+    hp(0);
+    wait(3);
+    r.stop();
+    assert_eq!(seen(), None);
 }
 
 #[test]
@@ -2130,7 +2315,7 @@ fn only_the_tab_that_lost_the_game_starts_over() {
     other.set_scripts_state_path(Some(r.f.dir.join("scripts-state.json")));
     r.f.registry.register(2, &other);
     r.start(true);
-    let start = SkuaStart { path: r.f.script.clone(), sha256: r.f.key(), may_trade: false, relogin: true };
+    let start = SkuaStart { path: r.f.script.clone(), sha256: r.f.key(), may_trade: false, relogin: true, hold_back: Rights::NONE, rest_below: None };
     r.f.launcher.start(&other, &start).unwrap();
     r.drop_out();
     r.ups(2);
@@ -2183,7 +2368,7 @@ fn a_declared_sleep_is_not_stuck_and_its_line_is_not_shown() {
 impl Run2 {
     /// Runs `act` once, the next time a start reaches `stage`. Returns the stages reached from now on.
     fn once_at(&self, stage: &'static str, act: impl Fn(&HelperLauncher, &Run2Parts) + Send + Sync + 'static) -> Arc<Mutex<Vec<&'static str>>> {
-        let parts = Run2Parts { bot: self.f.bot.clone(), script: self.f.script.clone(), state: self.f.dir.join("scripts-state.json") };
+        let parts = Run2Parts { bot: self.f.bot.clone(), state: self.f.dir.join("scripts-state.json") };
         let done = std::sync::atomic::AtomicBool::new(false);
         let reached = Arc::new(Mutex::new(Vec::new()));
         let noted = reached.clone();
@@ -2207,7 +2392,6 @@ impl Run2 {
 
 struct Run2Parts {
     bot: Arc<Bot>,
-    script: PathBuf,
     state: PathBuf,
 }
 
@@ -2295,7 +2479,7 @@ fn a_start_holds_the_start_lock_until_the_new_run_is_registered() {
 /// A helper connected with the permit a run on `f` starts with, and that permit.
 fn permitted(f: &Fixture, may_trade: bool) -> (Client, Arc<Permit>, CsRecord) {
     let approved = skua::cs_approval(&f.script, &f.dir.join("library")).unwrap().record();
-    let start = SkuaStart { path: f.script.clone(), sha256: approved.key.clone(), may_trade, relogin: false };
+    let start = SkuaStart { path: f.script.clone(), sha256: approved.key.clone(), may_trade, relogin: false, hold_back: Rights::NONE, rest_below: None };
     let permit = cs_permit(&f.bot, permit::ticket(), 1, &start, &approved).unwrap();
     let mut caps = Caps::helper_default().with(Cap::PacketSend);
     if may_trade {
@@ -2354,7 +2538,7 @@ fn a_csharp_run_does_not_act_on_another_character() {
 fn a_permission_taken_back_while_a_csharp_run_starts_is_not_in_its_permit() {
     let f = Fixture::new("env");
     let approved = skua::cs_approval(&f.script, &f.dir.join("library")).unwrap().record();
-    let start = SkuaStart { path: f.script.clone(), sha256: approved.key.clone(), may_trade: true, relogin: false };
+    let start = SkuaStart { path: f.script.clone(), sha256: approved.key.clone(), may_trade: true, relogin: false, hold_back: Rights::NONE, rest_below: None };
     let ticket = permit::ticket();
     permit::take_back_script(&approved.key, crate::script_library::gate::trade_rights());
     let late = cs_permit(&f.bot, ticket, 1, &start, &approved);
@@ -2404,7 +2588,7 @@ fn a_restart_does_not_log_in_once_that_right_was_taken_back() {
 fn unasked(relogin: bool) -> Run2 {
     let r = Run2::new("farm", CALM);
     r.approve(false);
-    let start = SkuaStart { path: r.f.script.clone(), sha256: r.f.key(), may_trade: true, relogin };
+    let start = SkuaStart { path: r.f.script.clone(), sha256: r.f.key(), may_trade: true, relogin, hold_back: Rights::NONE, rest_below: None };
     r.f.launcher.start(&r.f.bot, &start).unwrap();
     r.ups(1);
     r
@@ -2449,7 +2633,7 @@ fn an_unasked_restart_still_refuses_a_changed_file_and_another_character() {
 fn an_unasked_start_of_a_changed_file_does_not_mention_an_approval() {
     let _off = crate::script_library::gate::switch::as_released();
     let r = Run2::new("farm", CALM);
-    let start = SkuaStart { path: r.f.script.clone(), sha256: r.f.key(), may_trade: true, relogin: false };
+    let start = SkuaStart { path: r.f.script.clone(), sha256: r.f.key(), may_trade: true, relogin: false, hold_back: Rights::NONE, rest_below: None };
     std::fs::write(&r.f.script, "// something else\n").unwrap();
     let why = r.f.launcher.start(&r.f.bot, &start).unwrap_err();
     assert!(why.contains("changed since it was read") && !why.contains("pprove"), "{why}");

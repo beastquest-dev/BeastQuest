@@ -222,9 +222,7 @@ internal sealed partial class ConfigPart : IScriptOptionContainer
 [MissingNote("Login", "logging in is the host's job; the runner never handles a password")]
 [MissingNote("ConnectIP", "logging in is the host's job; the runner never handles a password")]
 [MissingNote("Reconnect", "logging in is the host's job; the runner never handles a password")]
-[MissingNote("Relogin", "logging in is the host's job; the runner never handles a password")]
 [MissingNote("ReloginIP", "logging in is the host's job; the runner never handles a password")]
-[MissingNote("EnsureRelogin", "logging in is the host's job; the runner never handles a password")]
 internal sealed partial class ServersPart : BotPart, IScriptServers
 {
     public ServersPart(SkuaBot bot) : base(bot) { }
@@ -249,26 +247,61 @@ internal sealed partial class ServersPart : BotPart, IScriptServers
     [Partial("BeastQuest's logout; logging back in is the owner's job in BeastQuest")]
     public void Logout() => Host.Flash("logout");
 
+    [Partial("the runner never logs in: true while logged in; after a disconnect it waits for BeastQuest's auto relogin, only with auto relogin on")]
+    public bool Relogin(string? serverName = null) => AwaitLogin(CancellationToken.None);
+
+    [Partial("see Relogin")]
+    public bool EnsureRelogin(string serverName) => AwaitLogin(CancellationToken.None);
+
+    [Partial("see Relogin")]
+    public Task<bool> EnsureRelogin(CancellationToken token) => Task.FromResult(AwaitLogin(token));
+
+    private bool AwaitLogin(CancellationToken token)
+    {
+        if (Bot.Player.LoggedIn)
+            return true;
+        if (!Bot.Options.AutoRelogin)
+        {
+            Bot.Log("Logged out: BeastQuest logs back in only when the script has auto relogin on.");
+            return false;
+        }
+        for (int i = 0; i < 120 && !token.IsCancellationRequested && !Bot.ShouldExit; i++)
+        {
+            Bot.Sleep(500);
+            if (Bot.Player.LoggedIn)
+                return true;
+        }
+        Bot.Log("Still logged out after 60 s: BeastQuest did not log back in.");
+        return false;
+    }
+
     internal void RaiseChanged(string name) => PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
 }
 
 /// <summary>
 /// Account tags. The runner never holds passwords, so it keeps only the tags, in account-tags.json in the
 /// data folder (username to tag list). Writing tags for a username that has none yet creates its entry, and
-/// the full account list with passwords (GetAllAccounts) is not available.
+/// GetAllAccounts answers an empty list: a script is never given account names or logins.
 /// </summary>
 [CoverMembersOf(typeof(IScriptAccounts))]
-[MissingNote("GetAllAccounts", "the runner never holds account passwords, so it has no managed-account list to return")]
 internal sealed partial class AccountsPart : IScriptAccounts
 {
     private readonly object _lock = new();
     private readonly Func<string> _username;
     private readonly string _file;
+    private readonly Action<string> _log;
 
-    public AccountsPart(Func<string> username, string file)
+    public AccountsPart(Func<string> username, string file, Action<string> log)
     {
         _username = username;
         _file = file;
+        _log = log;
+    }
+
+    public List<ManagedAccount> GetAllAccounts()
+    {
+        _log("BeastQuest never gives scripts your saved accounts or logins, so the account list is empty.");
+        return new List<ManagedAccount>();
     }
 
     private Dictionary<string, List<string>> Load()

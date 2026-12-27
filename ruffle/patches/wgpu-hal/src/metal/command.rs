@@ -15,7 +15,9 @@ use objc2_metal::{
 
 use super::{
     adapter::{self, MAX_BUFFERS},
-    conv, TimestampQuerySupport,
+    conv,
+    copy::Fallback,
+    TimestampQuerySupport,
 };
 use crate::CommandEncoder as _;
 use alloc::{
@@ -44,6 +46,7 @@ impl Default for super::CommandState {
         Self {
             blit: None,
             transfer: None,
+            in_copy_run: false,
             acceleration_structure_builder: None,
             render: None,
             compute: None,
@@ -343,14 +346,20 @@ impl super::CommandEncoder {
         &mut self,
         copier: &super::copy::Copier<'_>,
         copy: &crate::TextureCopy,
-    ) -> bool {
-        if !self.state.pending_timer_queries.is_empty() || !copier.can_draw(copy) {
-            return false;
+    ) -> Result<(), Fallback> {
+        if !self.state.pending_timer_queries.is_empty() {
+            return Err(Fallback::TimerQuery);
+        }
+        if !copier.can_draw(copy) {
+            return Err(Fallback::Region);
         }
         self.leave_blit();
         self.leave_transfer();
         self.leave_acceleration_structure_builder();
-        copier.record(self.raw_cmd_buf.as_ref().unwrap(), copy)
+        copier
+            .record(self.raw_cmd_buf.as_ref().unwrap(), copy)
+            .then_some(())
+            .ok_or(Fallback::Encoder)
     }
 
     fn enter_acceleration_structure_builder(
@@ -395,6 +404,7 @@ impl super::CommandEncoder {
 
     fn begin_pass(&mut self) {
         self.state.reset();
+        self.state.in_copy_run = false;
         self.leave_blit();
         self.leave_transfer();
         self.leave_acceleration_structure_builder();
@@ -626,6 +636,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
         debug_assert!(self.state.pending_timer_queries.is_empty());
 
         self.raw_cmd_buf = Some(raw);
+        self.state.in_copy_run = false;
 
         Ok(())
     }
@@ -746,15 +757,21 @@ impl crate::CommandEncoder for super::CommandEncoder {
     {
         // AQW build: one render pass per region where it can be drawn (see `copy`); a region
         // that can't goes to a blit pass, in order.
+        if !core::mem::replace(&mut self.state.in_copy_run, true) {
+            super::copy::count_run();
+        }
         let shared = Arc::clone(&self.shared);
-        let copier = super::copy::Copier::new(&shared, src, dst);
+        let copier =
+            super::aqw_draw_texture_copies().then(|| super::copy::Copier::new(&shared, src, dst));
         let mut blit_target = None;
         for copy in regions {
-            if copier
-                .as_ref()
-                .is_some_and(|copier| self.record_texture_copy(copier, &copy))
-            {
-                continue;
+            match &copier {
+                Some(Ok(copier)) => match self.record_texture_copy(copier, &copy) {
+                    Ok(()) => continue,
+                    Err(reason) => reason.count(),
+                },
+                Some(Err(reason)) => reason.count(),
+                None => {}
             }
             let dst_texture = &*blit_target.get_or_insert_with(|| {
                 if src.format != dst.format {

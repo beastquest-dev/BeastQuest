@@ -281,8 +281,9 @@ mod tests {
     #[test]
     fn real_library_census() {
         let dir = crate::script_library::default_library_root().join("gbot");
-        if !dir.is_dir() {
-            eprintln!("no library at {}; census skipped", dir.shown());
+        // macOS can keep a remote session out of Documents.
+        if std::fs::read_dir(&dir).is_err() {
+            eprintln!("no readable library at {}; census skipped", dir.shown());
             return;
         }
         let c = census(&dir);

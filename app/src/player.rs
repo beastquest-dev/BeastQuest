@@ -1162,8 +1162,13 @@ mod device_loss_tests {
     fn lose_and_go_on(gpu: &Arc<Descriptors>, player: &mut Player) -> Arc<Descriptors> {
         gpu.device.destroy();
         player.render();
-        // (As the app does, see `GuiController::device_lost`.)
-        let _ = gpu.device.poll(wgpu::PollType::Poll);
+        // As the app does before each frame (see `GuiController::device_lost`): on a busy computer the
+        // word comes a moment later.
+        let until = std::time::Instant::now() + Duration::from_secs(5);
+        while !gpu.loss.is_lost() && std::time::Instant::now() < until {
+            let _ = gpu.device.poll(wgpu::PollType::Poll);
+            std::thread::sleep(Duration::from_millis(5));
+        }
         assert!(gpu.loss.is_lost());
         player.render();
         let next = self::gpu();

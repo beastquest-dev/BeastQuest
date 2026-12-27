@@ -570,15 +570,14 @@ impl SmartCombatWindow {
         if changed {
             self.dirty = true;
         }
-        if reset_this_class {
-            if let Some(def) = find_matching_profile(default_class_profiles(), &prof_name).cloned()
+        if reset_this_class
+            && let Some(def) = find_matching_profile(default_class_profiles(), &prof_name).cloned()
             {
                 self.profiles[self.selected_idx] = def;
                 self.last_selected_for_buf = None;
                 self.dirty = true;
                 self.status = format!("Reset `{prof_name}` (click Save to apply).");
             }
-        }
         if save_clicked {
             match self.bot.smart_combat_store.save_profiles(self.profiles.clone()) {
                 Ok(()) => {

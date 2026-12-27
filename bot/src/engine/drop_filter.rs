@@ -408,7 +408,7 @@ impl Default for DropGovernor {
             pacer: Mutex::new(DropPacer::default()),
             acted: Mutex::new(HashMap::new()),
             asks: Mutex::default(),
-            born: Instant::now(),
+            born: crate::clock::now(),
             file_delay: AtomicU64::new(0),
             worker_started: AtomicBool::new(false),
             actions_sent: std::sync::atomic::AtomicU64::new(0),
@@ -535,6 +535,11 @@ impl DropGovernor {
         self.asks.lock().next(wanted, waiting, bag, delay_ms, now)
     }
 
+    /// Hears that the game gave this drop.
+    pub(crate) fn given(&self, id: i32) {
+        self.asks.lock().given(id);
+    }
+
     /// Whether the game did not give this drop and it now waits for the bag to change.
     pub(crate) fn is_held(&self, id: i32) -> bool {
         self.asks.lock().is_held(id)
@@ -547,11 +552,11 @@ impl DropGovernor {
             return;
         }
         let weak: Weak<Bot> = Arc::downgrade(bot);
-        let spawned = std::thread::Builder::new()
+        let spawned = crate::clock::Builder::new()
             .name("beastquest-drop-filter".into())
             .spawn(move || {
                 loop {
-                    std::thread::sleep(TICK);
+                    crate::clock::sleep(TICK);
                     let Some(bot) = weak.upgrade() else {
                         break;
                     };
@@ -568,7 +573,7 @@ impl DropGovernor {
                     bot.drop_governor.file_delay.store(file_delay(&bot), Ordering::Release);
                     // A temp item takes no bag slot.
                     let room = |d: &DropItem| d.temp || crate::engine::world::has_room_for(&bot.state, &d.name);
-                    if let Some(action) = bot.drop_governor.next_action_with_room(&drops, Instant::now(), bag(&bot), room) {
+                    if let Some(action) = bot.drop_governor.next_action_with_room(&drops, crate::clock::now(), bag(&bot), room) {
                         apply(&bot, &action);
                     }
                 }
@@ -625,7 +630,21 @@ pub fn is_slow_down_warning(text: &str) -> bool {
     is_warning && t.to_ascii_lowercase().contains(SLOW_DOWN_TEXT)
 }
 
-/// Watches inbound messages for the server's slow-down warning and tells the governor.
+/// The drop this message says the game gave, if it is that answer.
+fn given_drop(message: &crate::capture::MessageInfo) -> Option<i32> {
+    if !message.content.contains("getDrop") {
+        return None;
+    }
+    let o = message.parsed_json()?.pointer("/b/o")?;
+    let number = |key: &str| o.get(key).and_then(|v| v.as_i64().or_else(|| v.as_str()?.trim().parse().ok()));
+    if o.get("cmd")?.as_str()? != "getDrop" || number("bSuccess") == Some(0) {
+        return None;
+    }
+    i32::try_from(number("ItemID")?).ok()
+}
+
+/// Watches inbound messages for the server's slow-down warning and for the drops it gave, and
+/// tells the governor.
 pub struct SlowDownWatcher {
     governor: Arc<DropGovernor>,
 }
@@ -642,11 +661,17 @@ impl crate::capture::Interceptor for SlowDownWatcher {
     }
 
     fn intercept(&self, message: &mut crate::capture::MessageInfo, outbound: bool) {
-        if outbound || !message.content.contains("arning") {
+        if outbound {
+            return;
+        }
+        if let Some(id) = given_drop(message) {
+            self.governor.given(id);
+        }
+        if !message.content.contains("arning") {
             return;
         }
         if is_slow_down_warning(&message.content) {
-            self.governor.signal_slow_down(Instant::now());
+            self.governor.signal_slow_down(crate::clock::now());
         }
     }
 }
@@ -672,6 +697,15 @@ mod tests {
             reject: reject.iter().map(|s| s.to_string()).collect(),
             reject_others: others,
         }
+    }
+
+    #[test]
+    fn the_answer_to_a_pickup_is_read_from_the_game_message() {
+        let id = |s: &str| given_drop(&crate::capture::MessageInfo::new(s));
+        assert_eq!(id(r#"{"t":"xt","b":{"r":-1,"o":{"cmd":"getDrop","ItemID":77,"bSuccess":1,"iQty":4}}}"#), Some(77));
+        assert_eq!(id(r#"{"t":"xt","b":{"r":-1,"o":{"cmd":"getDrop","ItemID":"77","bSuccess":"1"}}}"#), Some(77));
+        assert_eq!(id(r#"{"t":"xt","b":{"r":-1,"o":{"cmd":"getDrop","ItemID":77,"bSuccess":0}}}"#), None);
+        assert_eq!(id(r#"{"t":"xt","b":{"r":-1,"o":{"cmd":"dropItem","items":{"77":{}}}}}"#), None);
     }
 
     #[test]

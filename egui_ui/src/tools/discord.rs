@@ -180,7 +180,9 @@ impl DiscordWindow {
             }
             muted(
                 ui,
-                if home.can_keep() {
+                if home.can_keep() && cfg!(target_os = "linux") {
+                    "Use a webhook from a channel you own. It is kept in your desktop's keyring and never shown in full."
+                } else if home.can_keep() {
                     "Use a webhook from a channel you own. It is kept in your Mac's Keychain and never shown in full."
                 } else {
                     "Use a webhook from a channel you own. On this system it is kept only until BeastQuest quits, \
@@ -389,7 +391,7 @@ fn state_lines(ui: &mut Ui, home: &Home, view: &View, on: bool) {
         warn("No alerts are sent until you add a webhook.".into());
     }
     if let Kept::Failed(why) = home.kept() {
-        warn(format!("Keychain: {why}. The address is not saved for the next launch."));
+        warn(format!("{}: {why}. The address is not saved for the next launch.", home.store()));
     }
     if home.unsaved() {
         warn("Your choices could not be saved. They last until BeastQuest quits.".into());

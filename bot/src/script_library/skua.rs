@@ -13,6 +13,7 @@ mod analyze;
 mod upstream;
 
 pub use analyze::analyze_cs;
+use crate::control::permit::Rights;
 use crate::home_path::HomeDisplay;
 use crate::script_library::risk::{RiskCounts, RiskFlag, RiskKind, RiskLevel, ScriptReport, TradeStep};
 use crate::script_library::state::{CsRecord, MISSING_INCLUDE};
@@ -193,6 +194,12 @@ pub struct SkuaStart {
     /// The owner asked for this run to log in again and start over after a disconnect or when
     /// stuck. Off unless the owner ticks it.
     pub relogin: bool,
+    /// Rights this run goes without, whatever the owner granted the script. It only ever takes
+    /// rights away, and its restarts go without them too. Empty when the owner starts a script.
+    pub hold_back: Rights,
+    /// Rest between the script's fights below this health in percent, restarts included. Only AIO
+    /// Beast sets it; `None` when the owner starts a script, which then keeps its own timing.
+    pub rest_below: Option<u8>,
 }
 
 /// One tab's C# run as the Scripts window shows it.
@@ -310,6 +317,21 @@ pub trait SkuaLauncher: Send + Sync {
         let _ = origin;
         self.start(bot, start)
     }
+
+    /// Like `start_from`, for a start that may be called off while it is being prepared: once
+    /// `still` says no, nothing is left running. A launcher whose starts take no time asks once.
+    fn start_wanted(
+        &self,
+        bot: &Arc<Bot>,
+        start: &SkuaStart,
+        origin: crate::engine::run_record::RunOrigin,
+        still: &dyn Fn() -> bool,
+    ) -> Result<String, String> {
+        if !still() {
+            return Err(format!("{} not started.", file_name(&start.path)));
+        }
+        self.start_from(bot, start, origin)
+    }
     /// Asks the tab's running script to stop (a `stop` frame), then ends the helper after a grace
     /// period. Returns false when nothing was running.
     fn stop(&self, bot: &Arc<Bot>, reason: &str) -> bool;
@@ -396,6 +418,21 @@ pub fn start_skua_script_from(
         return Err(format!("{name} not started: C# scripts run only in the BeastQuest desktop app."));
     };
     launcher.start_from(bot, start, origin)
+}
+
+/// [`start_skua_script_from`] for a start that may be called off while it is being prepared
+/// ([`SkuaLauncher::start_wanted`]).
+pub fn start_skua_script_wanted(
+    bot: &Arc<Bot>,
+    start: &SkuaStart,
+    origin: crate::engine::run_record::RunOrigin,
+    still: &dyn Fn() -> bool,
+) -> Result<String, String> {
+    let name = file_name(&start.path);
+    let Some(launcher) = launcher() else {
+        return Err(format!("{name} not started: C# scripts run only in the BeastQuest desktop app."));
+    };
+    launcher.start_wanted(bot, start, origin, still)
 }
 
 /// Asks the tab's C# script to stop. False when none was running.

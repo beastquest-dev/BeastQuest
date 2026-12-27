@@ -66,7 +66,7 @@ impl AutoAttack {
         let pause_count = self.pause_count.clone();
         let generation = self.generation.clone();
         let mine = generation.fetch_add(1, Ordering::AcqRel) + 1;
-        let _ = std::thread::Builder::new()
+        let _ = crate::clock::Builder::new()
             .name("grimlite-auto-attack".into())
             .spawn(move || {
                 let current = || generation.load(Ordering::Acquire) == mine;
@@ -158,7 +158,7 @@ fn sleep_step(ms: u64, alive: &dyn Fn() -> bool) {
     let mut slept = 0u64;
     while slept < ms && alive() {
         let step = (ms - slept).min(50);
-        std::thread::sleep(Duration::from_millis(step));
+        crate::clock::sleep(Duration::from_millis(step));
         slept += step;
     }
 }

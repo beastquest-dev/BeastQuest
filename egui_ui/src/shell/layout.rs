@@ -33,6 +33,7 @@ pub const DOCK_MAX_SHARE: f32 = 0.6;
 
 /// Everything the layout file holds.
 #[derive(Clone, Debug, PartialEq)]
+#[derive(Default)]
 pub struct LayoutState {
     /// Sidebar shows icons only.
     pub sidebar_collapsed: bool,
@@ -160,23 +161,6 @@ impl CourseProgress {
     }
 }
 
-impl Default for LayoutState {
-    fn default() -> Self {
-        Self {
-            sidebar_collapsed: false,
-            show_advanced: false,
-            floating: BTreeSet::new(),
-            dock_widths: BTreeMap::new(),
-            tour_seen: 0,
-            upgraded_from_top_bar: false,
-            setup_seen: 0,
-            tour_next_start: false,
-            tour_style: TourStyle::default(),
-            tour_audience: Audience::default(),
-            course: CourseProgress::default(),
-        }
-    }
-}
 
 /// How a load went, for the log.
 #[derive(Clone, Debug, PartialEq, Eq)]

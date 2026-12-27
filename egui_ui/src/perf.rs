@@ -211,10 +211,13 @@ fn clamp_warn_mb(mb: u32) -> u32 {
 
 /// The level the warning really uses: below the memory limit, so the player hears about it
 /// before the limit has to free things (0 when the warning is off).
+///
+/// A limit under the smallest one offered is a target to free memory at (640 MB on a computer
+/// without a graphics chip), and every session passes it: it leaves the level alone.
 pub fn effective_warn_mb(warn_mb: u32, limit_mb: u32) -> u32 {
     if warn_mb == 0 {
         0
-    } else if limit_mb != 0 && warn_mb >= limit_mb {
+    } else if limit_mb >= MEMORY_CHOICES_MB[1] && warn_mb >= limit_mb {
         limit_mb * 9 / 10
     } else {
         warn_mb
@@ -458,6 +461,8 @@ mod tests {
         assert_eq!(effective_warn_mb(2048, 2048), 1843);
         assert_eq!(effective_warn_mb(4096, 2048), 1843);
         assert_eq!(effective_warn_mb(4096, 0), 4096);
+        assert_eq!(effective_warn_mb(1536, 640), 1536);
+        assert_eq!(effective_warn_mb(1536, 1024), 921);
         assert_eq!(effective_warn_mb(0, 2048), 0);
     }
 

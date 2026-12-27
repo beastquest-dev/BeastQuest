@@ -208,7 +208,7 @@ impl MobileQolSettings {
         s
     }
 
-    fn to_json_pretty(&self) -> String {
+    fn to_json_pretty(self) -> String {
         serde_json::to_string_pretty(&serde_json::json!({
             "alert_disconnect": self.alert_disconnect,
             "alert_bot_stopped": self.alert_bot_stopped,
@@ -1316,7 +1316,7 @@ impl GrimliteUi {
         text_menu::show(ctx);
     }
 
-    pub(crate) fn show_staff_alert_window(&mut self, ctx: &Context) {
+    pub(crate) fn show_staff_alert_window(&self, ctx: &Context) {
         let Some(alert) = self.bot.anti_mod.active_alert() else {
             return;
         };
@@ -1423,11 +1423,18 @@ impl GrimliteUi {
         for req in self.tools.scripts.take_requests() {
             match req {
                 ScriptsRequest::Run { path, raw, options } => {
-                    let name = path
-                        .file_name()
-                        .map_or_else(|| path.shown().to_string(), |n| n.to_string_lossy().into_owned());
                     let is_chain = path.extension().and_then(|e| e.to_str())
                         == Some(grimlite_bot::script_library::chain::CHAIN_EXTENSION);
+                    // A shared or test copy has a made-up file name; the chain has its own.
+                    let own = is_chain
+                        .then(|| grimlite_bot::script_library::chain::QuestChain::parse(&raw).ok())
+                        .flatten()
+                        .map(|chain| chain.name)
+                        .filter(|name| !name.trim().is_empty());
+                    let name = own.unwrap_or_else(|| {
+                        path.file_name()
+                            .map_or_else(|| path.shown().to_string(), |n| n.to_string_lossy().into_owned())
+                    });
                     let loaded = if is_chain {
                         self.bot_manager
                             .load_checked_chain_with(&raw, |chain| {

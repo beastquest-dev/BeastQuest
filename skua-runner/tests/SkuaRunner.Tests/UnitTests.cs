@@ -345,7 +345,7 @@ public sealed class UnitTests
         _output.WriteLine($"{rows.Length} rows: " + string.Join(", ", rows.GroupBy(r => r.Status).Select(g => $"{g.Key} {g.Count()}")));
         Assert.True(rows.Length > 400);
         Assert.Equal(rows.Length, rows.Select(r => (r.Root, r.Interface, r.Member)).Distinct().Count());
-        Assert.Contains(rows, r => r.Member.StartsWith("Relogin", StringComparison.Ordinal) && r.Status == CoverageStatus.Missing);
+        Assert.Contains(rows, r => r.Member.StartsWith("RestartScriptAsync", StringComparison.Ordinal) && r.Status == CoverageStatus.Missing);
         Assert.Contains(rows, r => r.Interface == "IScriptPlayer" && r.Member == "Cell" && r.Status == CoverageStatus.Implemented);
     }
 }

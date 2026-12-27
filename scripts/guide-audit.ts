@@ -10,6 +10,11 @@ const INSTALLED = join(homedir(), "Library", "Application Support", "BeastQuest"
 /** The game's own item table (import-reference-data.ts). It is reference data, never guide text. */
 const ITEMS = join(homedir(), "Documents", "BeastQuest", "Data", "items.csv");
 
+/** The player's item table goes with the installed pack. Any other pack brings its own, or excuses nothing. */
+function itemsFor(packPath: string): string {
+  return packPath === INSTALLED ? ITEMS : join(dirname(packPath), "items.csv");
+}
+
 function installed(path: string): Pack | undefined {
   const dir = lstatSync(dirname(path), { throwIfNoEntry: false });
   if (dir && !dir.isDirectory()) throw new Error("Invalid guide folder");
@@ -72,7 +77,7 @@ export interface GuideCheck {
   hits: string[];
 }
 
-export function checkGuide(root: string, files: readonly string[], packPath = INSTALLED, itemsPath = ITEMS): GuideCheck {
+export function checkGuide(root: string, files: readonly string[], packPath = INSTALLED, itemsPath = itemsFor(packPath)): GuideCheck {
   const hits: string[] = [];
   try {
     const pack = installed(packPath);

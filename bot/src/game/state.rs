@@ -127,6 +127,31 @@ pub struct SimpleItem {
     pub raw: Option<std::sync::Arc<serde_json::Value>>,
 }
 
+impl SimpleItem {
+    /// Takes over the enhancement an `enhanceItemShop` answer put on this item.
+    fn enhanced(&mut self, answer: &serde_json::Value) {
+        let Some(level) = json_i64(answer.get("EnhLvl")) else { return };
+        self.enh_level = level as i32;
+        let Some(raw) = self.raw.as_mut().and_then(|raw| std::sync::Arc::make_mut(raw).as_object_mut()) else {
+            return;
+        };
+        for (ours, theirs) in [
+            ("EnhLvl", "EnhLvl"),
+            ("EnhPatternID", "EnhPID"),
+            ("iEnh", "EnhID"),
+            ("EnhDPS", "EnhDPS"),
+            ("EnhRng", "EnhRng"),
+            ("EnhRty", "EnhRty"),
+        ] {
+            if let Some(value) = answer.get(theirs) {
+                raw.insert(ours.into(), value.clone());
+            }
+        }
+        // A normal enhancement replaces an Awe one, and the answer then names no special.
+        raw.insert("ProcID".into(), answer.get("ProcID").cloned().unwrap_or(0.into()));
+    }
+}
+
 /// The shop the game has open (`loadShop` `shopinfo`).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ShopInfo {
@@ -161,6 +186,8 @@ pub struct ShopItem {
     /// `iQSindex`, `iQSvalue`: a quest progress slot and the value it must reach.
     pub quest_slot: i32,
     pub quest_value: i32,
+    /// `PatternID`: the type an enhancement gives (0: none sent).
+    pub pattern: i32,
 }
 
 #[derive(Clone, Debug)]
@@ -221,6 +248,10 @@ pub struct GameState {
     pub(crate) inventory_favorites: RwLock<HashMap<i32, bool>>,
     /// Last server-confirmed sale (sequence, CharItemID, quantity).
     pub(crate) last_sale: RwLock<(u64, i64, i32)>,
+    /// Items a `turnIn` already took off since the last quest result, so the result takes them once.
+    used_up: RwLock<HashSet<i32>>,
+    /// Rewards the player has to choose one of, by quest: item ID and name. Not listed: no choice.
+    pub quest_choices: RwLock<HashMap<i32, Vec<(i32, String)>>>,
     pub equipped_ids: RwLock<HashSet<i32>>,
     pub temp_inventory: RwLock<Vec<SimpleItem>>,
     pub bank: RwLock<Vec<SimpleItem>>,
@@ -241,6 +272,9 @@ pub struct GameState {
     /// Items in the bank as the game counts them (`loadInventoryBig` `bankCount`), kept current
     /// by `bankFromInv` and `bankToInv`. `None` until the game sent it.
     pub bank_count: RwLock<Option<i32>>,
+    /// Bag, bank and house slots from the login message. The player is read from the game again
+    /// and again, and that read does not know them, so [`GameState::update_player`] puts them back.
+    slots: RwLock<[i32; 3]>,
     logged_in: std::sync::atomic::AtomicBool,
     /// Monsters seen going from alive to 0 HP since start; the progress watchdog reads it.
     kills: std::sync::atomic::AtomicU64,
@@ -303,14 +337,27 @@ impl GameState {
         }
     }
 
-    pub fn update_player(&self, snap: PlayerSnapshot) {
-        if !snap.logged_in {
+    pub fn update_player(&self, mut snap: PlayerSnapshot) {
+        if snap.logged_in {
+            [snap.bag_slots, snap.bank_slots, snap.house_slots] = *self.slots.read();
+        } else {
             self.set_afk(false);
             self.inventory_favorites.write().clear();
         }
         self.logged_in
             .store(snap.logged_in, std::sync::atomic::Ordering::Release);
         *self.player.write() = snap;
+    }
+
+    /// Bag, bank and house slots from the player's own `initUserData` data, when present.
+    fn read_slots(&self, p: &mut PlayerSnapshot, data: &serde_json::Value) {
+        let mut slots = self.slots.write();
+        for (key, slot) in ["iBagSlots", "iBankSlots", "iHouseSlots"].into_iter().zip(slots.iter_mut()) {
+            if let Some(n) = json_i64(data.get(key)).and_then(|n| i32::try_from(n).ok()) {
+                *slot = n;
+            }
+        }
+        [p.bag_slots, p.bank_slots, p.house_slots] = *slots;
     }
 
     pub fn user_id(&self) -> i32 {
@@ -347,6 +394,11 @@ impl GameState {
 
     pub fn bank_loaded(&self) -> bool {
         self.bank_loaded.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(crate) fn set_bank(&self, items: &[serde_json::Value]) {
+        *self.bank.write() = items.iter().filter_map(parse_simple_item).collect();
+        self.bank_loaded.store(true, std::sync::atomic::Ordering::Release);
     }
 
     pub fn quest_list(&self) -> Vec<QuestInfo> {
@@ -410,6 +462,21 @@ impl GameState {
         lookup(&self.temp_inventory.read())
     }
 
+    /// Whether the game keeps this part of a quest with the quest items or in the bag. A quest
+    /// item can share its name with an ordinary one, so facts by name can be wrong and the
+    /// game's own quest data decides. `guess` stands until that is known.
+    pub fn quest_part_is_temp(&self, quest: i32, name: &str, guess: bool) -> bool {
+        let told = self.quests.read().get(&quest).and_then(|q| {
+            q.reqs.iter().find(|r| crate::gbot::same_name(&r.name, name)).map(|r| r.is_temp)
+        });
+        match told {
+            None => guess,
+            Some(true) => true,
+            // "Not a quest item" is also what a part without its details says.
+            Some(false) => guess && self.has_temp_item(name, 1),
+        }
+    }
+
     pub fn has_item(&self, name: &str, qty: i32) -> bool {
         self.inventory
             .read()
@@ -455,7 +522,7 @@ impl GameState {
         let Some(exp) = auras.get(&key) else {
             return 0;
         };
-        let now = std::time::Instant::now();
+        let now = crate::clock::now();
         if *exp > now {
             (*exp - now).as_millis() as i32
         } else {
@@ -529,7 +596,7 @@ impl Interceptor for StatePacketInterceptor {
 }
 
 impl StatePacketInterceptor {
-    fn handle_json_packet(&self, v: &serde_json::Value) {
+    pub(crate) fn handle_json_packet(&self, v: &serde_json::Value) {
         let Some(o) = v.get("b").and_then(|b| b.get("o")) else {
             return;
         };
@@ -804,7 +871,7 @@ impl StatePacketInterceptor {
                         if let Some(gold) = json_i64(data.get("intGold")) {
                             p.gold = gold;
                         }
-                        read_slots(&mut p, data);
+                        self.state.read_slots(&mut p, data);
                         drop(p);
                         if let Some(eqp) = data.get("eqp").and_then(|e| e.as_object()) {
                             let mut eq_set = self.state.equipped_ids.write();
@@ -863,7 +930,7 @@ impl StatePacketInterceptor {
                             if let Some(gold) = json_i64(data.get("intGold")) {
                                 p.gold = gold;
                             }
-                            read_slots(&mut p, data);
+                            self.state.read_slots(&mut p, data);
                             drop(p);
                             if let Some(eqp) = data.get("eqp").and_then(|e| e.as_object()) {
                                 let mut eq_set = self.state.equipped_ids.write();
@@ -929,6 +996,30 @@ impl StatePacketInterceptor {
                 let mut sale = self.state.last_sale.write();
                 *sale = (sale.0.wrapping_add(1), cid, qty);
             }
+            // What a merge or a quest used up, as "item:count,item:count". A quest sends it just
+            // before its result; a merge sends no other word of the parts it took.
+            "turnIn" => {
+                let mut inv = self.state.inventory.write();
+                let mut temp = self.state.temp_inventory.write();
+                let mut used_up = self.state.used_up.write();
+                for part in o.get("sItems").and_then(|s| s.as_str()).unwrap_or_default().split(',') {
+                    let Some((Ok(id), Ok(qty))) = part.split_once(':').map(|(i, n)| (i.trim().parse::<i32>(), n.trim().parse::<i32>()))
+                    else {
+                        continue;
+                    };
+                    if qty <= 0 {
+                        continue;
+                    }
+                    let target = if inv.iter().any(|x| x.id == id) { &mut *inv } else { &mut *temp };
+                    if let Some(pos) = target.iter().position(|x| x.id == id) {
+                        target[pos].qty = target[pos].qty.saturating_sub(qty);
+                        if target[pos].qty <= 0 {
+                            target.remove(pos);
+                        }
+                    }
+                    used_up.insert(id);
+                }
+            }
             "loadShop" => {
                 if let Some(info) = o.get("shopinfo") {
                     *self.state.shop.write() = Some(parse_shop(info));
@@ -936,12 +1027,7 @@ impl StatePacketInterceptor {
             }
             "loadBank" => {
                 if let Some(items) = o.get("items").and_then(|i| i.as_array()) {
-                    let parsed: Vec<SimpleItem> =
-                        items.iter().filter_map(parse_simple_item).collect();
-                    *self.state.bank.write() = parsed;
-                    self.state
-                        .bank_loaded
-                        .store(true, std::sync::atomic::Ordering::Release);
+                    self.state.set_bank(items);
                 }
             }
             "addItems" => {
@@ -1065,6 +1151,26 @@ impl StatePacketInterceptor {
                         let prev_accepted = quests.get(&qid).is_some_and(|q| q.accepted);
                         let accepted = prev_accepted || status.eq_ignore_ascii_case("p");
 
+                        // "You may also choose one of": an object by item ID or a list.
+                        let choices: Vec<(i32, String)> = match qv.pointer("/oRewards/itemsC") {
+                            Some(serde_json::Value::Object(m)) => m.values().collect(),
+                            Some(serde_json::Value::Array(l)) => l.iter().collect(),
+                            _ => Vec::new(),
+                        }
+                        .into_iter()
+                        .filter_map(|r| {
+                            let id = json_i64(r.get("ItemID"))? as i32;
+                            Some((id, r.get("sName").and_then(|s| s.as_str()).unwrap_or("?").to_string()))
+                        })
+                        .collect();
+                        let mut all_choices = self.state.quest_choices.write();
+                        if choices.is_empty() {
+                            all_choices.remove(&qid);
+                        } else {
+                            all_choices.insert(qid, choices);
+                        }
+                        drop(all_choices);
+
                         // Map ItemID -> (sName, bTemp) from oItems if available
                         let mut item_meta: HashMap<i32, (String, bool)> = HashMap::new();
                         if let Some(oitems) = qv.get("oItems").and_then(|m| m.as_object()) {
@@ -1166,10 +1272,11 @@ impl StatePacketInterceptor {
                             self.logs.push_debug(format!("[Quest] Turned in {label}"));
                         }
                     }
+                    let used_up = std::mem::take(&mut *self.state.used_up.write());
                     if ok && !reqs.is_empty() {
                         let mut inv = self.state.inventory.write();
                         let mut temp = self.state.temp_inventory.write();
-                        for req in &reqs {
+                        for req in reqs.iter().filter(|req| !used_up.contains(&req.item_id)) {
                             let consume = req.required.saturating_mul(turnins);
                             let target = if req.is_temp { &mut *temp } else { &mut *inv };
                             if let Some(pos) = target.iter().position(|x| {
@@ -1187,11 +1294,10 @@ impl StatePacketInterceptor {
                 }
             }
             "abandonQuest" => {
-                if let Some(qid) = json_i64(o.get("QuestID")).map(|v| v as i32) {
-                    if let Some(q) = self.state.quests.write().get_mut(&qid) {
+                if let Some(qid) = json_i64(o.get("QuestID")).map(|v| v as i32)
+                    && let Some(q) = self.state.quests.write().get_mut(&qid) {
                         q.accepted = false;
                     }
-                }
             }
             "dropItem" => {
                 if let Some(items) = o.get("items").and_then(|i| i.as_object()) {
@@ -1239,6 +1345,18 @@ impl StatePacketInterceptor {
                     }
                 }
             }
+            "enhanceItemShop" if json_bool(o.get("bSuccess")) => {
+                let ids: Vec<i32> = o
+                    .get("ItemIDs")
+                    .and_then(|v| v.as_array())
+                    .map(|ids| ids.iter().filter_map(|v| json_i64(Some(v))).map(|v| v as i32).collect())
+                    .unwrap_or_default();
+                for list in [&self.state.inventory, &self.state.bank] {
+                    for item in list.write().iter_mut().filter(|item| ids.contains(&item.id)) {
+                        item.enhanced(o);
+                    }
+                }
+            }
             "equipItem" => {
                 let my_id = self.state.user_id();
                 let uid = json_i64(o.get("uid")).unwrap_or(-1) as i32;
@@ -1260,6 +1378,21 @@ impl StatePacketInterceptor {
                             it.equipped = false;
                         }
                     }
+                }
+            }
+            // A class keeps its points as its quantity. The game sends the whole gain, bonus
+            // included, and never the item again before the next login.
+            "addGoldExp" => {
+                let gained = json_i64(o.get("iCP")).unwrap_or(0).clamp(0, i32::MAX.into()) as i32;
+                if gained > 0
+                    && let Some(worn) = self
+                        .state
+                        .inventory
+                        .write()
+                        .iter_mut()
+                        .find(|x| x.equipped && x.category.eq_ignore_ascii_case("Class"))
+                {
+                    worn.qty = worn.qty.saturating_add(gained);
                 }
             }
             "unequipItem" => {
@@ -1382,8 +1515,8 @@ impl StatePacketInterceptor {
             "ct" => {
                 // Update player HP/MP from combat ticks
                 let uname = self.state.username_lower();
-                if let Some(p_map) = o.get("p").and_then(|p| p.as_object()) {
-                    if let Some(me) = p_map.get(&uname) {
+                if let Some(p_map) = o.get("p").and_then(|p| p.as_object())
+                    && let Some(me) = p_map.get(&uname) {
                         let mut p = self.state.player.write();
                         if let Some(hp) = me.get("intHP").and_then(|x| x.as_i64()) {
                             p.hp = hp as i32;
@@ -1393,7 +1526,6 @@ impl StatePacketInterceptor {
                             p.mp = mp as i32;
                         }
                     }
-                }
                 if let Some(m_map) = o.get("m").and_then(|m| m.as_object()) {
                     let mut mons = self.state.monsters.write();
                     for (mid_str, mval) in m_map {
@@ -1420,7 +1552,7 @@ impl StatePacketInterceptor {
                 }
                 if let Some(auras) = o.get("a").and_then(|a| a.as_array()) {
                     let mut map = self.state.enemy_auras.write();
-                    let now = std::time::Instant::now();
+                    let now = crate::clock::now();
                     for act in auras {
                         let cmd = act.get("cmd").and_then(|c| c.as_str()).unwrap_or("");
                         let t_inf = act.get("tInf").and_then(|t| t.as_str()).unwrap_or("");
@@ -1708,6 +1840,7 @@ fn parse_shop(info: &serde_json::Value) -> ShopInfo {
                     class_points: int(it, "iReqCP"),
                     quest_slot: i32_of(it, "iQSindex"),
                     quest_value: i32_of(it, "iQSvalue"),
+                    pattern: i32_of(it, "PatternID"),
                 })
                 .collect()
         })
@@ -1719,18 +1852,40 @@ fn parse_shop(info: &serde_json::Value) -> ShopInfo {
     }
 }
 
-/// Bag, bank and house slots from the player's `initUserData` data, when present.
-fn read_slots(p: &mut PlayerSnapshot, data: &serde_json::Value) {
-    for (key, slot) in [("iBagSlots", &mut p.bag_slots), ("iBankSlots", &mut p.bank_slots), ("iHouseSlots", &mut p.house_slots)] {
-        if let Some(n) = json_i64(data.get(key)).and_then(|n| i32::try_from(n).ok()) {
-            *slot = n;
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_enhancement_answer_changes_the_worn_item() {
+        let state = Arc::new(GameState::default());
+        let packets = StatePacketInterceptor::new(state.clone(), Arc::new(LogBuffer::default()));
+        let send = |o| packets.handle_json_packet(&serde_json::json!({"b":{"o":o}}));
+        let item = |id, enh: serde_json::Value| {
+            let mut v = serde_json::json!({"ItemID": id, "CharItemID": id, "sName": "A sword",
+                "sType": "Sword", "sES": "Weapon", "EnhLvl": 1, "EnhPatternID": 1, "ProcID": 0});
+            v.as_object_mut().unwrap().extend(enh.as_object().unwrap().clone());
+            parse_simple_item(&v).unwrap()
+        };
+        *state.inventory.write() = vec![item(1, serde_json::json!({})), item(2, serde_json::json!({}))];
+        let read = |i: usize| {
+            let items = state.inventory.read();
+            let raw = items[i].raw.clone().unwrap();
+            (items[i].enh_level, raw["EnhLvl"].as_i64(), raw["EnhPatternID"].as_i64(), raw["iEnh"].as_i64())
+        };
+        let answers = include_str!("../engine/enhance/fixtures/enhance-shop.jsonl");
+        for answer in answers.lines().skip(1) {
+            let mut refused: serde_json::Value = serde_json::from_str(answer).unwrap();
+            refused["bSuccess"] = 0.into();
+            send(refused);
+        }
+        assert_eq!(read(0), (1, Some(1), Some(1), None), "a refusal changes nothing");
+        for answer in answers.lines() {
+            send(serde_json::from_str(answer).unwrap());
+        }
+        assert_eq!(read(0), (16, Some(16), Some(2), Some(2972)));
+        assert_eq!(read(1), (1, Some(1), Some(1), None), "another item keeps its own");
+    }
 
     #[test]
     fn live_respawn_packets_restore_only_the_dead_instance() {
@@ -1893,6 +2048,58 @@ mod tests {
         assert_eq!(held(42), (500, 70), "a later message wins");
         send(r#"{"cmd":"addItems","items":{"42":{"ItemID":42,"iQty":1}}}"#);
         assert_eq!(held(42), (500, 70), "one without them changes nothing");
+    }
+
+    /// The messages are as the live server sent them (20261226).
+    #[test]
+    fn a_merge_and_a_quest_each_take_their_items_once() {
+        let state = Arc::new(GameState::default());
+        let interceptor = StatePacketInterceptor::new(state.clone(), Arc::new(LogBuffer::default()));
+        let send = |o: &str| {
+            let mut msg = MessageInfo::new(format!(r#"{{"t":"xt","b":{{"r":-1,"o":{o}}}}}"#));
+            interceptor.intercept(&mut msg, false);
+        };
+        let held = |id: i32| state.item_qty(id, "", false);
+        let item = |id, qty| SimpleItem { id, name: format!("Part {id}"), qty, ..Default::default() };
+        *state.inventory.write() = vec![item(7, 25), item(8, 1), item(9, 6)];
+        *state.temp_inventory.write() = vec![item(498, 1)];
+
+        // A merge: only this message says the parts are gone.
+        send(r#"{"cmd":"turnIn","sItems":"7:10,8:1"}"#);
+        assert_eq!((held(7), held(8), held(9)), (15, 0, 6));
+
+        // A quest sends it too, then its result. The parts come off once.
+        send(r#"{"cmd":"getQuests","quests":{"101":{"QuestID":101,"sName":"Heart of Stone","turnin":[
+            {"ItemID":498,"iQty":1},{"ItemID":9,"iQty":2}],"oItems":{"498":{"ItemID":498,"sName":"Part 498","bTemp":1}}}}}"#);
+        send(r#"{"cmd":"turnIn","sItems":"498:1,9:2"}"#);
+        send(r#"{"cmd":"ccqr","bSuccess":1,"QuestID":101,"sName":"Heart of Stone","msg":""}"#);
+        assert_eq!(held(9), 4);
+        assert!(state.temp_inventory_list().is_empty());
+
+        // A result with no such message before it still takes them.
+        send(r#"{"cmd":"ccqr","bSuccess":1,"QuestID":101}"#);
+        assert_eq!(held(9), 2);
+        send(r#"{"cmd":"turnIn","sItems":"9:0,x:1,,9"}"#);
+        send(r#"{"cmd":"turnIn"}"#);
+        assert_eq!(held(9), 2, "nonsense takes nothing");
+    }
+
+    #[test]
+    fn a_quest_with_a_choice_of_rewards_is_known_as_one() {
+        let state = Arc::new(GameState::default());
+        let interceptor = StatePacketInterceptor::new(state.clone(), Arc::new(LogBuffer::default()));
+        let load = |rewards: &str| {
+            let mut msg = MessageInfo::new(format!(
+                r#"{{"t":"xt","b":{{"r":-1,"o":{{"cmd":"getQuests","quests":{{"2091":{{"QuestID":2091,"sName":"Mine Crafting","turnin":[],"oRewards":{rewards}}}}}}}}}}}"#
+            ));
+            interceptor.intercept(&mut msg, false);
+            state.quest_choices.read().get(&2091).cloned()
+        };
+        let metal = Some(vec![(11608, "Aluminum".to_string())]);
+        assert_eq!(load(r#"{"itemsC":{"11608":{"ItemID":11608,"sName":"Aluminum"}}}"#), metal);
+        assert_eq!(load(r#"{"itemsC":[{"ItemID":11608,"sName":"Aluminum"}]}"#), metal);
+        assert_eq!(load(r#"{"itemsS":{"5":{"ItemID":5,"sName":"Gem"}}}"#), None);
+        assert_eq!(load(r#"[]"#), None);
     }
 
     #[test]

@@ -21,6 +21,18 @@ pub fn evaluate(ctx: &mut CommandContext<'_>, kind: &StatementKind, v1: &str, v2
     let n1 = v1.parse::<i32>().unwrap_or(0);
     let n2 = v2.parse::<i32>().unwrap_or(0);
 
+    if matches!(
+        kind,
+        StatementKind::InBank | StatementKind::NotInBank | StatementKind::InBankOrInvent | StatementKind::NotInBankAndInvent
+    ) {
+        super::item::ensure_bank_loaded(ctx.bot, ctx.flash, Some(ctx.running));
+    }
+    // A click line of a quest chain asks for its part this way.
+    let kind = match kind {
+        StatementKind::InInventory if ctx.part_is_temp(v1, false) => &StatementKind::InTemp,
+        StatementKind::InTemp if !ctx.part_is_temp(v1, true) => &StatementKind::InInventory,
+        _ => kind,
+    };
     match kind {
         StatementKind::InInventory => ctx
             .flash

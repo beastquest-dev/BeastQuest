@@ -52,6 +52,9 @@ pub enum Feature {
     Restock,
     /// Enhancing gear, whoever asked: the app's own triggers, "Enhance now" or a script.
     Enhance,
+    /// A quest chain's buy or merge step, listed in the run the owner approved. It has no
+    /// switch and no trip: [`SpendBook::record_chain`] only writes it down.
+    Chain,
 }
 
 impl Feature {
@@ -59,6 +62,7 @@ impl Feature {
         match self {
             Self::Restock => "restock",
             Self::Enhance => "enhance",
+            Self::Chain => "chain",
         }
     }
 
@@ -67,6 +71,7 @@ impl Feature {
         match self {
             Self::Restock => "potion restock",
             Self::Enhance => "auto-enhance",
+            Self::Chain => "quest chain purchase",
         }
     }
 }
@@ -101,6 +106,7 @@ impl Origin {
         match feature {
             Feature::Restock => matches!(self, Self::Owner | Self::Restock),
             Feature::Enhance => matches!(self, Self::Owner | Self::AutoEnhance | Self::Script),
+            Feature::Chain => false,
         }
     }
 
@@ -309,6 +315,7 @@ impl SpendSettings {
         match feature {
             Feature::Restock => self.restock,
             Feature::Enhance => self.auto_enhance,
+            Feature::Chain => false,
         }
     }
 
@@ -537,6 +544,139 @@ pub struct LedgerLine {
     pub reason: Option<String>,
     #[serde(default)]
     pub finished_at: Option<String>,
+    /// The run that made it (quest chain purchases).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<String>,
+    /// ACs listed for it; `unit_price` and `total` are gold only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ac: Option<u64>,
+}
+
+/// What a quest chain step is about to buy.
+pub struct ChainPurchase<'a> {
+    pub login: &'a str,
+    pub run_id: &'a str,
+    pub item_id: i32,
+    pub item: &'a str,
+    pub shop_id: i32,
+    pub map: &'a str,
+    pub quantity: u32,
+    /// Gold per purchase of the listing (0 for an AC listing).
+    pub unit_gold: Gold,
+    /// ACs for all of it, when the listing is priced in ACs.
+    pub ac: Option<u64>,
+    pub gold_before: Gold,
+}
+
+/// A chain purchase written as pending, to be finished once the game answered.
+pub struct ChainLine {
+    book: SpendBook,
+    path: PathBuf,
+    line: LedgerLine,
+}
+
+impl ChainLine {
+    /// Writes what happened. When this write fails the pending line stays and counts in full.
+    pub fn finish(
+        self,
+        bought: bool,
+        gold_after: Option<Gold>,
+        reason: Option<&str>,
+    ) -> Result<(), String> {
+        self.close(true, bought, gold_after, reason)
+    }
+
+    pub(crate) fn cancelled(self, reason: &str) -> Result<(), String> {
+        self.close(false, false, None, Some(reason))
+    }
+
+    fn close(mut self, sent: bool, bought: bool, gold_after: Option<Gold>, reason: Option<&str>) -> Result<(), String> {
+        let inner = &self.book.inner;
+        self.line.state = if bought {
+            LineState::Done
+        } else {
+            LineState::Failed
+        };
+        self.line.sent = Some(sent);
+        self.line.verified = bought;
+        self.line.gold_after = gold_after;
+        self.line.reason = reason.map(|r| plain(r, 2 * NAME_MAX));
+        self.line.finished_at = Some(stamp(inner.clock.now()));
+        let _files = inner.files.lock();
+        inner
+            .replace_line(&self.path, &self.line)
+            .map_err(|e| format!("could not write the spend ledger: {e}"))
+    }
+}
+
+impl SpendBook {
+    /// Writes a quest chain purchase down before it is sent. The owner approved the list it is
+    /// on, so no switch or cap is asked; its gold still counts in the day's spending.
+    pub fn record_chain(&self, c: &ChainPurchase<'_>) -> Result<ChainLine, String> {
+        self.record_pending(c, Feature::Chain, Origin::Script, None)
+    }
+
+    /// Writes AIO Beast's enhancement of one worn item down before it is sent. The caller keeps
+    /// its own limit; the gold still counts in the day's spending.
+    pub fn record_gear(&self, c: &ChainPurchase<'_>, char_item_id: i32) -> Result<ChainLine, String> {
+        let piece = Piece { char_item_id, class: String::new() };
+        self.record_pending(c, Feature::Enhance, Origin::AutoEnhance, Some(piece))
+    }
+
+    fn record_pending(
+        &self,
+        c: &ChainPurchase<'_>,
+        feature: Feature,
+        origin: Origin,
+        piece: Option<Piece>,
+    ) -> Result<ChainLine, String> {
+        let account = self.account_key(c.login)?;
+        let kid = self.inner.secret()?.id.clone();
+        let now = self.inner.clock.now();
+        let id = {
+            let mut st = self.inner.state.lock();
+            st.next_id += 1;
+            format!("{}-{}", now.timestamp_millis(), st.next_id)
+        };
+        let line = LedgerLine {
+            v: LEDGER_VERSION,
+            id,
+            at: stamp(now),
+            day: day_key(now.date_naive()),
+            state: LineState::Pending,
+            feature,
+            origin,
+            account,
+            kid: Some(kid),
+            item_id: c.item_id,
+            item: plain(c.item, NAME_MAX),
+            shop_id: c.shop_id,
+            map: (!c.map.is_empty()).then(|| plain(c.map, NAME_MAX)),
+            quantity: c.quantity,
+            unit_price: c.unit_gold,
+            total: c.unit_gold.saturating_mul(Gold::from(c.quantity)),
+            gold_before: c.gold_before,
+            gold_after: None,
+            sent: None,
+            verified: false,
+            piece,
+            reason: None,
+            finished_at: None,
+            run: Some(c.run_id.to_owned()),
+            ac: c.ac,
+        };
+        let _files = self.inner.files.lock();
+        let path = ledger_file(&self.inner.dir, now.date_naive());
+        let month = self.inner.read_month(&path)?;
+        self.inner
+            .append_line(&path, month.text, &line)
+            .map_err(|e| format!("could not write the spend ledger: {e}"))?;
+        Ok(ChainLine {
+            book: self.clone(),
+            path,
+            line,
+        })
+    }
 }
 
 impl LedgerLine {
@@ -1205,6 +1345,7 @@ impl SpendBook {
         self.save_settings(|s| match feature {
             Feature::Restock => s.restock = on,
             Feature::Enhance => s.auto_enhance = on,
+            Feature::Chain => {}
         })
     }
 
@@ -1641,6 +1782,8 @@ impl Trip {
             piece: p.piece.as_ref().map(|x| Piece { char_item_id: x.char_item_id, class: plain(&x.class, NAME_MAX) }),
             reason: None,
             finished_at: None,
+            run: None,
+            ac: None,
         };
         // Every check memory can make has passed. Hold the purchase slot (no other purchase, no
         // run start on this tab, no queue start) and finish on disk without the book's state:
@@ -1697,7 +1840,7 @@ impl Drop for Trip {
 fn target_of(feature: Feature, p: &Purchase) -> i32 {
     match feature {
         Feature::Enhance => p.piece.as_ref().map_or(0, |x| x.char_item_id),
-        Feature::Restock => p.item_id,
+        Feature::Restock | Feature::Chain => p.item_id,
     }
 }
 
@@ -2103,6 +2246,31 @@ mod tests {
         assert_eq!(s.limits(&key("anyone")).daily_cap, 0, "the cap is 0 until the owner sets one");
         assert_eq!(b.settings_file(), SettingsFile::Missing);
         assert!(!dir.join(SETTINGS_FILE).exists(), "opening writes nothing");
+    }
+
+    #[test]
+    fn a_gear_purchase_is_written_as_an_enhancement() {
+        let dir = scratch("gear");
+        let clock = FakeClock::at(2026, 12, 23, 10, 0);
+        let b = SpendBook::open(&dir, clock as Arc<dyn Clock>);
+        let bought = ChainPurchase {
+            login: "SomeHero",
+            run_id: "run",
+            item_id: 2972,
+            item: "Fighter Weapon Enhancement",
+            shop_id: 141,
+            map: "trainers",
+            quantity: 1,
+            unit_gold: 760,
+            ac: None,
+            gold_before: 5000,
+        };
+        b.record_gear(&bought, 11).unwrap();
+        let text = all_text(&dir);
+        for part in ["\"feature\":\"enhance\"", "\"char_item_id\":11", "\"item_id\":2972", "760"] {
+            assert!(text.contains(part), "{part} in {text}");
+        }
+        assert!(!text.to_lowercase().contains("somehero"));
     }
 
     #[test]

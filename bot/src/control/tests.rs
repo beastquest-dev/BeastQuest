@@ -17,6 +17,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
+#[path = "aio_cmd_tests.rs"]
+mod aio_cmd_tests;
 #[path = "child_rights_tests.rs"]
 mod child_rights_tests;
 #[path = "hold_tests.rs"]
@@ -29,6 +31,8 @@ mod run_start_tests;
 /// Records every game call with the thread that made it; `hang` names sleep before answering.
 #[derive(Default)]
 struct FakeHost {
+    // The type is written out once, where it is used; an alias would only move it.
+    #[allow(clippy::type_complexity)]
     calls: Mutex<Vec<(String, String, ThreadId, Option<String>)>>,
     hang: Vec<&'static str>,
     hang_for: Duration,
@@ -1360,16 +1364,13 @@ fn quest_accept_waits_for_the_servers_answer() {
     let bot = logged_in_bot(Arc::new(FakeHost { answers: vec![("isQuestInProgress", "true")], ..FakeHost::default() }));
     let host = host_with(&bot);
     let agent = session(Role::Agent, Caps::agent_default());
-    let server = {
-        let bot = bot.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(300));
-            bot.state.quests.write().insert(
-                7,
-                crate::state::QuestInfo { id: 7, name: "Test".into(), accepted: true, reqs: Vec::new() },
-            );
-        })
-    };
+    let server = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        bot.state.quests.write().insert(
+            7,
+            crate::state::QuestInfo { id: 7, name: "Test".into(), accepted: true, reqs: Vec::new() },
+        );
+    });
     let answer = run(&host, &agent, "quest.accept", json!({"id": 7})).unwrap();
     server.join().unwrap();
     assert_eq!(answer, json!({"id": 7, "accepted": true}));
@@ -1583,6 +1584,7 @@ fn game_bound_names_are_checked_before_the_game_sees_them() {
     let agent = session(Role::Agent, Caps::agent_default());
     let injected = "Enter%\u{0}%xt%zm%buyItem%1%5%";
     for (op, params) in [
+        ("session.relogin", json!({"server": injected})),
         ("map.join", json!({"map": "battleon%xt"})),
         ("map.join", json!({"map": "battleon", "cell": injected})),
         ("map.jump", json!({"cell": "Enter", "pad": injected})),
@@ -2298,6 +2300,7 @@ fn a_helper_can_never_load_start_or_steer_a_run() {
         ("scripts.preview", json!({"id": "anything"})),
         ("plugins.load", json!({"path": "/tmp/x.lua"})),
         ("plugins.unload", json!({"id": "x"})),
+        ("session.relogin", Value::Null),
     ] {
         let err = run(&host, &helper, op, params).unwrap_err();
         assert_eq!(err.code, ErrorCode::Forbidden, "{op}: {err:?}");
@@ -2325,7 +2328,7 @@ fn walking_the_catalogue_as_a_helper_starts_nothing() {
     for c in CATALOGUE {
         assert_ne!(c.reach, Reach::Unclassified, "{} has no reach", c.id);
     }
-    for id in ["bot.load", "bot.start", "bot.pause", "bot.stop", "scripts.run", "plugins.load", "plugins.unload"] {
+    for id in ["bot.load", "bot.start", "bot.pause", "bot.stop", "scripts.run", "plugins.load", "plugins.unload", "session.relogin", "aio.goals.set", "aio.start", "aio.stop"] {
         assert_eq!(catalogue::find(id).unwrap().reach, Reach::Run, "{id}");
     }
     // Tripwire: a command whose words talk about runs, scripts, plugins, the library or
@@ -2770,4 +2773,166 @@ fn an_agent_needs_no_approval_but_still_needs_risky_actions_to_trade() {
     bot.stop_bot();
     assert!(!state_path.exists(), "running wrote an approval");
     let _ = std::fs::remove_dir_all(&lib);
+}
+
+/// A game that answers a fight: `on_attack` is what happens when the bot attacks.
+struct FightHost {
+    on_attack: Box<dyn Fn() + Send + Sync>,
+    attacks: AtomicU64,
+}
+
+impl FlashHost for FightHost {
+    fn call(&self, name: &str, _args: &[FlashArg]) -> Result<String, BotError> {
+        Ok(match name {
+            "isMonsterAvailable" => "true".into(),
+            // The game has the item once the bot has attacked.
+            "hasItem" => (self.attacks.load(Ordering::SeqCst) > 0).to_string(),
+            "attackMonster" => {
+                self.attacks.fetch_add(1, Ordering::SeqCst);
+                (self.on_attack)();
+                String::new()
+            }
+            _ => String::new(),
+        })
+    }
+}
+
+/// A bot in cell Enter with a Slime (map id 3) there and a Drake (map id 4) in cell r2.
+fn fight_bot(on_attack: impl Fn(&Bot) + Send + Sync + 'static) -> (Arc<Bot>, Arc<FightHost>) {
+    let bot = logged_in_bot(Arc::new(FakeHost::default()));
+    let game = bot.clone();
+    let fake = Arc::new(FightHost { on_attack: Box::new(move || on_attack(&game)), attacks: AtomicU64::new(0) });
+    bot.set_host(fake.clone());
+    for (mon_map_id, name, cell) in [(3, "Slime", "Enter"), (4, "Drake", "r2")] {
+        bot.state.monsters.write().push(crate::game::state::RoomMonster {
+            mon_map_id,
+            name: name.into(),
+            cell: cell.into(),
+            hp: 50,
+            max_hp: 50,
+            ..Default::default()
+        });
+    }
+    (bot, fake)
+}
+
+fn kill_slime(bot: &Bot) {
+    bot.capture.process(br#"{"t":"xt","b":{"r":-1,"o":{"cmd":"ct","m":{"3":{"intHP":0}}}}}"#, false);
+}
+
+fn set_alive(bot: &Bot, alive: bool) {
+    let mut p = bot.state.player.read().clone();
+    (p.alive, p.hp) = (alive, if alive { 100 } else { 0 });
+    bot.state.update_player(p);
+}
+
+fn fight_call(bot: &Arc<Bot>, op: &str, params: Value) -> Result<Value, ControlError> {
+    run(&host_with(bot), &session(Role::Agent, Caps::agent_default()), op, params)
+}
+
+fn refused(reason: &str) -> Value {
+    json!({"done": false, "reason": reason})
+}
+
+#[test]
+fn a_kill_is_done_only_when_the_named_monster_died() {
+    for name in ["Slime", "sli", "*", "id:3"] {
+        let (bot, _) = fight_bot(kill_slime);
+        assert_eq!(fight_call(&bot, "combat.kill", json!({"monster": name})).unwrap(), json!({"done": true}), "{name}");
+    }
+    // The attack goes out and nothing dies.
+    let (bot, fake) = fight_bot(|_| {});
+    let answer = fight_call(&bot, "combat.kill", json!({"monster": "Slime"})).unwrap();
+    assert_eq!(answer, refused("no matching monster died"));
+    assert_eq!(fake.attacks.load(Ordering::SeqCst), 1);
+    // Something else dies.
+    let (bot, _) = fight_bot(kill_slime);
+    bot.state.monsters.write()[1].cell = "Enter".into();
+    let answer = fight_call(&bot, "combat.kill", json!({"monster": "Drake"})).unwrap();
+    assert_eq!(answer, refused("no matching monster died"));
+}
+
+#[test]
+fn a_monster_that_is_not_there_is_said_at_once() {
+    let (bot, fake) = fight_bot(|_| {});
+    let started = Instant::now();
+    for (op, name, reason) in [
+        ("combat.kill", "Gorillaphant", "no such monster in this cell"),
+        ("combat.kill", "Drake", "no such monster in this cell"),
+        ("combat.hunt", "Gorillaphant", "no such monster on this map"),
+    ] {
+        assert_eq!(fight_call(&bot, op, json!({"monster": name})).unwrap(), refused(reason));
+    }
+    let answer = fight_call(&bot, "combat.kill", json!({"monster": "Gorillaphant", "item": "Tongue"})).unwrap();
+    assert_eq!(answer, json!({"item": "Tongue", "item_qty": 0, "done": false, "reason": "no such monster in this cell"}));
+    assert_eq!(fake.attacks.load(Ordering::SeqCst), 0);
+    assert!(started.elapsed() < Duration::from_secs(2));
+}
+
+#[test]
+fn a_dead_character_waits_for_the_respawn_and_then_fights() {
+    let (bot, _) = fight_bot(kill_slime);
+    set_alive(&bot, false);
+    let game = bot.clone();
+    let respawn = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(400));
+        set_alive(&game, true);
+    });
+    assert_eq!(fight_call(&bot, "combat.kill", json!({"monster": "Slime"})).unwrap(), json!({"done": true}));
+    respawn.join().unwrap();
+
+    // It never respawns: the command says so before its own time limit.
+    let (bot, fake) = fight_bot(kill_slime);
+    set_alive(&bot, false);
+    let started = Instant::now();
+    let answer = fight_call(&bot, "combat.kill", json!({"monster": "Slime"})).unwrap();
+    assert_eq!(answer, refused("the character is dead and did not respawn in time"));
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert_eq!(fake.attacks.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn an_item_fight_answers_with_the_count_and_why_it_fell_short() {
+    let (bot, _) = fight_bot(|bot| {
+        bot.state.inventory.write().push(
+            crate::state::parse_simple_item(&json!({"ItemID": 5, "sName": "Tongue", "iQty": 2})).unwrap(),
+        );
+    });
+    let answer = fight_call(&bot, "combat.kill", json!({"monster": "Slime", "item": "Tongue", "qty": 2})).unwrap();
+    assert_eq!(answer, json!({"item": "Tongue", "item_qty": 2, "done": true}));
+
+    let (bot, _) = fight_bot(|bot| set_alive(bot, false));
+    let answer = fight_call(&bot, "combat.kill", json!({"monster": "Slime", "item": "Tongue"})).unwrap();
+    assert_eq!(answer, json!({"item": "Tongue", "item_qty": 0, "done": false, "reason": "the character died"}));
+
+    let (bot, _) = fight_bot(|bot| set_alive(bot, false));
+    let answer = fight_call(&bot, "combat.kill", json!({"monster": "Slime"})).unwrap();
+    assert_eq!(answer, refused("the character died"));
+}
+
+#[test]
+fn a_fight_stopped_midway_is_never_done() {
+    let (bot, _) = fight_bot(|_| {});
+    let f = host_with(&bot);
+    let flag = Arc::new(AtomicBool::new(true));
+    let stop = flag.clone();
+    let fake = Arc::new(FightHost {
+        on_attack: Box::new(move || {
+            stop.store(false, Ordering::SeqCst);
+        }),
+        attacks: AtomicU64::new(0),
+    });
+    bot.set_host(fake);
+    let params = json!({"monster": "Slime"});
+    let call = Call {
+        spec: catalogue::find("combat.kill").unwrap(),
+        params: &params,
+        tab: Some(1),
+        run: &flag,
+        timeout: Duration::from_secs(5),
+    };
+    match exec::run_command(&f, &session(Role::Agent, Caps::agent_default()), &call) {
+        Ok(answer) => assert_eq!(answer["done"], json!(false), "{answer}"),
+        Err(e) => assert_eq!(e.code, ErrorCode::Cancelled, "{}", e.message),
+    }
 }

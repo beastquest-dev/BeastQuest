@@ -152,11 +152,15 @@ impl CompileCaches {
             no_write: vec![],
         })?;
         let mut cmd = Command::new(&step.sandbox_exec);
+        cmd.stdin(Stdio::null());
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
         cmd.arg("-p")
             .arg(&profile)
             .arg(&step.command.program)
-            .args(&step.command.args)
-            .arg(&step.script)
+            .args(&step.command.args);
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        helper_sandbox::configure(&mut cmd, &profile, &step.command)?;
+        cmd.arg(&step.script)
             .arg("--scripts-root")
             .arg(&step.src)
             .arg("--cache-dir")
@@ -164,7 +168,6 @@ impl CompileCaches {
             .arg("--compile-only");
         super::launcher::helper_env(&mut cmd, tmp, tmp, &step.command);
         cmd.current_dir(tmp)
-            .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .process_group(0);

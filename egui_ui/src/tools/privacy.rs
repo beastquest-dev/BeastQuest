@@ -9,12 +9,16 @@
 
 use crate::perf::{PerfAction, PerfBridge};
 use crate::screen_secrets::{ScreenSecret, mark};
+use crate::system::{THIS_COMPUTER, this_computer};
 use crate::{show_detached_window, theme};
 use egui::{Context, RichText};
 use grimlite_bot::privacy::{self, BlockKind, GateStatus, HomePrefix, Phase};
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+const WITHOUT_PROXY: &str =
+    if cfg!(target_os = "linux") { "This computer without the proxy" } else { "This Mac without the proxy" };
 
 pub struct PrivacyWindow {
     pub open: bool,
@@ -54,7 +58,7 @@ fn window_text() -> String {
     let interval = interval.as_secs();
     format!(
         "With a proxy in use, the route is checked when the game starts, within a few seconds \
-         of a network change on this Mac, before any new connection made more than {fresh} s \
+         of a network change on {THIS_COMPUTER}, before any new connection made more than {fresh} s \
          after the last check, and every {interval} s. So if the route starts leaking, new game \
          connections can use it for at most {fresh} s, and connections already open for at \
          most about {open} s, before the game is blocked."
@@ -205,7 +209,7 @@ impl PrivacyWindow {
             );
             row(
                 ui,
-                "This Mac without the proxy",
+                WITHOUT_PROXY,
                 if status.own.is_empty() {
                     "not known yet".into()
                 } else {
@@ -235,7 +239,7 @@ impl PrivacyWindow {
                 let checking = status.phase == Phase::Checking;
                 let label = if checking { "Checking..." } else { "Check now" };
                 if theme::secondary_button_enabled(ui, !checking, label, [110.0, crate::theme::Space::CONTROL_H])
-                    .on_hover_text("Compare the address seen through the proxy with this Mac's own address")
+                    .on_hover_text(this_computer!("Compare the address seen through the proxy with ", "'s own address"))
                     .clicked()
                     && let Some(gate) = privacy::gate_if_started()
                 {
@@ -252,12 +256,12 @@ impl PrivacyWindow {
                 .on_hover_text("The address of a SOCKS5 proxy");
             ui.label(
                 RichText::new(
-                    "Optional. With no proxy, the game connects straight from this Mac. With a \
+                    this_computer!("Optional. With no proxy, the game connects straight from ", ". With a \
                      SOCKS5 proxy, game and web traffic both use it; if it goes down or shows \
-                     this Mac's own address, the game is blocked and never connects directly. \
+                     ", "'s own address, the game is blocked and never connects directly. \
                      While a proxy is in use, links the game asks to open are not opened in your \
                      browser, which does not use the proxy; you can copy them instead. Restart \
-                     BeastQuest after saving.",
+                     BeastQuest after saving."),
                 )
                 .small()
                 .color(theme::Palette::TEXT_MUTED),
@@ -313,7 +317,7 @@ impl PrivacyWindow {
             ),
             Ok(()) => (
                 true,
-                "Proxy removed. After a restart the game connects straight from this Mac.".into(),
+                this_computer!("Proxy removed. After a restart the game connects straight from ", ".").into(),
             ),
         }
     }
@@ -322,10 +326,10 @@ impl PrivacyWindow {
         theme::card(ui, "Home Address", |ui| {
             ui.label(
                 RichText::new(
-                    "Optional, and only used with a proxy. Each check already compares the \
-                     proxy's address with this Mac's own address, found at that moment. Recording \
+                    this_computer!("Optional, and only used with a proxy. Each check already compares the \
+                     proxy's address with ", "'s own address, found at that moment. Recording \
                      your home address, or your IPv6 block such as 2001:db8:1:200::/56, adds a \
-                     second guard. It is kept in ~/.config/beastquest/home-ip.txt.",
+                     second guard. It is kept in ~/.config/beastquest/home-ip.txt."),
                 )
                 .small()
                 .color(theme::Palette::TEXT_MUTED),
@@ -376,9 +380,9 @@ impl PrivacyWindow {
             }
             ui.label(
                 RichText::new(
-                    "When on, a missing proxy setting blocks the game instead of letting it \
-                     connect straight from this Mac. Off until a proxy has been set, then on by \
-                     default.",
+                    this_computer!("When on, a missing proxy setting blocks the game instead of letting it \
+                     connect straight from ", ". Off until a proxy has been set, then on by \
+                     default."),
                 )
                 .small()
                 .color(theme::Palette::TEXT_MUTED),
@@ -391,12 +395,12 @@ impl PrivacyWindow {
                 .show(ui, |ui| {
                     ui.label(
                         RichText::new(
-                            "Services that answer with an IP address as plain text, used only \
+                            this_computer!("Services that answer with an IP address as plain text, used only \
                              while a proxy is in use. The first two are asked through the proxy; \
-                             the last two are asked directly, to learn this Mac's own address, \
+                             the last two are asked directly, to learn ", "'s own address, \
                              and should be a different service so no one service sees both. \
                              None of them is ever a game host, and none gets browser or account \
-                             details.",
+                             details."),
                         )
                         .small()
                         .color(theme::Palette::TEXT_MUTED),
@@ -467,7 +471,7 @@ impl PrivacyWindow {
                         .show(ui, |ui| {
                             ui.label(
                                 RichText::new(
-                                    "Checking that the proxy hides this Mac's address before the game connects...",
+                                    this_computer!("Checking that the proxy hides ", "'s address before the game connects..."),
                                 )
                                 .color(theme::Palette::TEXT_PRIMARY),
                             );
@@ -500,7 +504,7 @@ impl PrivacyWindow {
             .show(ctx, |ui| {
                 mark(ui.ctx(), ScreenSecret::BlockedNotice);
                 ui.label(
-                    RichText::new("The game is blocked to keep this Mac's address hidden")
+                    RichText::new(this_computer!("The game is blocked to keep ", "'s address hidden"))
                         .strong()
                         .size(crate::theme::Type::BRAND)
                         .color(theme::Palette::DANGER),
@@ -518,7 +522,7 @@ impl PrivacyWindow {
                     ui.label(RichText::new(format!("Seen through the proxy: {}", join_ips(&status.outbound))).color(muted));
                 }
                 if !status.own.is_empty() {
-                    ui.label(RichText::new(format!("This Mac without the proxy: {}", join_ips(&status.own))).color(muted));
+                    ui.label(RichText::new(format!("{WITHOUT_PROXY}: {}", join_ips(&status.own))).color(muted));
                 }
                 if let Some(when) = status.checked_text() {
                     ui.label(RichText::new(format!("Checked: {when}")).color(muted));
@@ -576,8 +580,8 @@ impl PrivacyWindow {
 fn headline(status: &GateStatus) -> (String, egui::Color32) {
     match status.phase {
         Phase::Direct => (
-            "No proxy is in use. The game connects straight from this Mac, so game servers see \
-             this Mac's internet address. To hide it, set a proxy below."
+            this_computer!("No proxy is in use. The game connects straight from ", ", so game servers see \
+             ", "'s internet address. To hide it, set a proxy below.")
                 .into(),
             theme::Palette::TEXT_PRIMARY,
         ),
@@ -586,7 +590,7 @@ fn headline(status: &GateStatus) -> (String, egui::Color32) {
                 format!("Hidden. The game is seen from {}.", join_ips(&status.outbound))
             } else {
                 format!(
-                    "Hidden. The game is seen from {}, not from this Mac's own address ({}).",
+                    "Hidden. The game is seen from {}, not from {THIS_COMPUTER}'s own address ({}).",
                     join_ips(&status.outbound),
                     join_ips(&status.own)
                 )
@@ -600,8 +604,8 @@ fn headline(status: &GateStatus) -> (String, egui::Color32) {
         ),
         Phase::Blocked => (
             match status.kind {
-                Some(BlockKind::Leak) => "Blocked: the proxy showed this Mac's own or recorded home address. Press Retry once the proxy is fixed.".into(),
-                _ => "Blocked until a check can confirm this Mac's address is hidden.".into(),
+                Some(BlockKind::Leak) => this_computer!("Blocked: the proxy showed ", "'s own or recorded home address. Press Retry once the proxy is fixed.").into(),
+                _ => this_computer!("Blocked until a check can confirm ", "'s address is hidden.").into(),
             },
             theme::Palette::DANGER,
         ),

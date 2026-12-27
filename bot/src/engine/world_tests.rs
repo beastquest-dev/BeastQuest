@@ -113,6 +113,19 @@ fn inventory_and_bank_space_come_from_login_and_inventory_packets() {
     assert_eq!(bank_space(&st).unwrap().free(), 0);
 }
 
+/// The player is read from the game many times a second, without the slots.
+#[test]
+fn the_slots_stay_when_the_player_is_read_again() {
+    use crate::state::PlayerSnapshot;
+    let st = std::sync::Arc::new(GameState::default());
+    // A read from just before the game counts as logged in comes after the login message.
+    feed(&st, &[LOGIN, BAG]);
+    st.update_player(PlayerSnapshot::default());
+    st.update_player(PlayerSnapshot { logged_in: true, ..PlayerSnapshot::default() });
+    assert_eq!(inventory_space(&st), Some(Space { used: 2, slots: 3 }));
+    assert_eq!((bank_space(&st), house_slots(&st)), (Some(Space { used: 1, slots: 2 }), Some(20)));
+}
+
 #[test]
 fn a_full_bag_has_room_only_on_a_stack_that_is_not_full() {
     let st = std::sync::Arc::new(GameState::default());

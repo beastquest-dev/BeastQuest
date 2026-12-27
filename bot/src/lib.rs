@@ -1,6 +1,8 @@
 //! BeastQuest core bot engine (no Ruffle or UI dependencies).
 
+pub mod aio;
 pub mod alerts;
+pub mod clock;
 pub mod commands;
 pub mod control;
 pub mod engine;
@@ -9,6 +11,8 @@ pub mod guide;
 pub mod home_path;
 pub mod keys;
 pub mod log;
+pub mod lookup;
+pub mod maker;
 pub mod network;
 #[cfg(not(target_os = "android"))]
 pub mod openh264;
@@ -20,7 +24,7 @@ pub mod updater;
 
 // Convenience re-exports for clean crate-root imports
 pub use engine::{auto_attack, drop_filter, gbot, maid, options, progress, runner, smart_combat};
-pub use game::{flash, grabber, host, state};
+pub use game::{bank, flash, grabber, host, state};
 pub use network::{capture, handlers, spammer, tamper};
 
 use crate::auto_attack::AutoAttack;
@@ -96,6 +100,8 @@ pub struct Bot {
     hide_players_from_game: AtomicBool,
     /// Jumps in this tab: newest wins, one in flight, paced (`engine::movement`).
     pub movement: crate::engine::movement::Movement,
+    /// AIO Beast: plays the plan on this tab.
+    pub aio: aio::run::AioRunner,
     /// Single persistent worker executing fire-and-forget Flash actions in order.
     action_tx: Sender<(&'static str, Vec<FlashArg>)>,
 }
@@ -172,16 +178,17 @@ impl Bot {
             inv_syncing: AtomicBool::new(false),
             hide_players_from_game: AtomicBool::new(false),
             movement: crate::engine::movement::Movement::default(),
+            aio: aio::run::AioRunner::default(),
             action_tx,
         });
 
         let weak_bot = Arc::downgrade(&bot);
         {
             let worker_bot: Weak<Bot> = weak_bot.clone();
-            let _ = std::thread::Builder::new()
+            let _ = crate::clock::Builder::new()
                 .name("grimlite-action".into())
                 .spawn(move || {
-                    while let Ok((name, args)) = action_rx.recv() {
+                    while let Ok((name, args)) = crate::clock::recv(&action_rx) {
                         let Some(bot) = worker_bot.upgrade() else {
                             break;
                         };
@@ -217,7 +224,7 @@ impl Bot {
             }));
         }
         {
-            let weak_mod = weak_bot.clone();
+            let weak_mod = weak_bot;
             anti_mod.set_on_staff_detected(Arc::new(move |username, access_level, color| {
                 let Some(b) = weak_mod.upgrade() else {
                     return;
@@ -319,7 +326,7 @@ impl Bot {
         self.runner.disable_auto_relogin();
         let why = crate::engine::relogin::blocked_reason(words);
         self.logs.push_debug(format!("[AutoRelogin] {why}"));
-        self.logs.push_script(&format!("Stopped: {why}"));
+        self.logs.push_script(format!("Stopped: {why}"));
         self.stop_bot_because(crate::engine::run_record::RunOutcome::StoppedByRule, &why);
     }
 
@@ -343,20 +350,20 @@ impl Bot {
         self.relogin.allow();
         self.auto_login_active.store(true, Ordering::Release);
         let bot = Arc::clone(self);
-        let _ = std::thread::Builder::new()
+        let _ = crate::clock::Builder::new()
             .name("grimlite-auto-login".into())
             .spawn(move || {
                 let _guard = AutoLoginGuard(Arc::clone(&bot));
-                let start = std::time::Instant::now();
+                let start = crate::clock::now();
                 while !bot.is_game_loaded() {
-                    if start.elapsed() > Duration::from_secs(45) {
+                    if crate::clock::since(start) > Duration::from_secs(45) {
                         bot.logs
                             .push_debug("[MultiLaunch] Timeout waiting for Game.swf to load");
                         return;
                     }
-                    std::thread::sleep(Duration::from_millis(200));
+                    crate::clock::sleep(Duration::from_millis(200));
                 }
-                std::thread::sleep(Duration::from_millis(600));
+                crate::clock::sleep(Duration::from_millis(600));
 
                 let Some(flash) = bot.flash() else {
                     return;
@@ -392,9 +399,9 @@ impl Bot {
                     return;
                 }
 
-                let srv_start = std::time::Instant::now();
+                let srv_start = crate::clock::now();
                 let mut clicked = false;
-                while srv_start.elapsed() < Duration::from_secs(30) {
+                while crate::clock::since(srv_start) < Duration::from_secs(30) {
                     if bot.is_logged_in() || flash.call_bool("isLoggedIn", &[]).unwrap_or(false) {
                         return;
                     }
@@ -408,7 +415,7 @@ impl Bot {
                             "[MultiLaunch] Connecting to `{srv_target}`..."
                         ));
                     }
-                    std::thread::sleep(Duration::from_millis(400));
+                    crate::clock::sleep(Duration::from_millis(400));
                 }
             });
     }
@@ -420,7 +427,7 @@ impl Bot {
             return;
         }
         let bot = Arc::clone(self);
-        let _ = std::thread::Builder::new()
+        let _ = crate::clock::Builder::new()
             .name("grimlite-inv-sync".into())
             .spawn(move || {
                 if let Some(flash) = bot.flash() {
@@ -461,7 +468,7 @@ impl Bot {
     /// Queries the current map's frame labels from Flash (`getCells`) and stores them in `GameState`.
     pub fn refresh_map_cells(self: &Arc<Self>) {
         let bot = Arc::clone(self);
-        let _ = std::thread::Builder::new()
+        let _ = crate::clock::Builder::new()
             .name("grimlite-cells".into())
             .spawn(move || {
                 if let Some(flash) = bot.flash()
@@ -479,7 +486,7 @@ impl Bot {
     /// exist as children on `world.map` in the current cell (mirrors `MapCommands.as::getAvailablePads`).
     pub fn refresh_available_pads(self: &Arc<Self>) {
         let bot = Arc::clone(self);
-        let _ = std::thread::Builder::new()
+        let _ = crate::clock::Builder::new()
             .name("grimlite-pads".into())
             .spawn(move || {
                 let Some(flash) = bot.flash() else {
@@ -505,7 +512,7 @@ impl Bot {
 
         let jump_id = self.movement.begin();
         let bot = Arc::clone(self);
-        let _ = std::thread::Builder::new()
+        let _ = crate::clock::Builder::new()
             .name("grimlite-smart-jump".into())
             .spawn(move || {
                 let Some(flash) = bot.flash() else {
@@ -523,7 +530,7 @@ impl Bot {
 
                 // 2. Poll up to 10 x 150ms for cell arrival and available pads (MapCommands.as::onPadCorrectionTick)
                 for _ in 0..10 {
-                    std::thread::sleep(Duration::from_millis(150));
+                    crate::clock::sleep(Duration::from_millis(150));
                     if !bot.movement.is_current(jump_id) {
                         return;
                     }
@@ -690,7 +697,7 @@ impl Bot {
             && let Some(flash) = self.flash()
         {
             let hide = applied.hide_players;
-            let _ = std::thread::Builder::new()
+            let _ = crate::clock::Builder::new()
                 .name("grimlite-load-hide-players".into())
                 .spawn(move || {
                     let _ = flash.call_bool("setHidePlayers", &[FlashArg::Bool(hide)]);
@@ -798,7 +805,7 @@ impl Bot {
             if self.is_logged_in()
                 && let Some(flash) = self.flash()
             {
-                let _ = std::thread::Builder::new()
+                let _ = crate::clock::Builder::new()
                     .name("grimlite-pause-cancel".into())
                     .spawn(move || {
                         let _ = flash.call_bool("cancelTarget", &[]);
@@ -817,14 +824,24 @@ impl Bot {
 
     /// Stops the run going on now and records why (the first reason given for a run is kept).
     pub fn stop_bot_because(&self, outcome: crate::engine::run_record::RunOutcome, reason: &str) {
+        use crate::engine::run_record::RunOutcome;
+        // AIO Beast may be between two runs, where there is no run to stop. It ends its own runs as
+        // finished, and that must not end the plan.
+        match outcome {
+            RunOutcome::StoppedByOwner => self.aio.ask_stop(aio::run::STOPPED),
+            RunOutcome::StoppedByRule => self.aio.ask_stop(reason),
+            _ => {}
+        }
         self.runner.note_stop(outcome, reason);
-        self.stop_bot();
+        self.stop_run();
     }
 
     /// The owner's Stop: the app's buttons, hotkeys and windows.
     pub fn stop_bot(&self) {
-        self.runner
-            .note_stop(crate::engine::run_record::RunOutcome::StoppedByOwner, "Stop was pressed.");
+        self.stop_bot_because(crate::engine::run_record::RunOutcome::StoppedByOwner, "Stop was pressed.");
+    }
+
+    fn stop_run(&self) {
         let was_running = self.runner.is_running();
         self.runner.stop();
         self.script_options.stop_idle(&self.options);
@@ -838,7 +855,7 @@ impl Bot {
                 snap.pad
             };
             if let Some(flash) = self.flash() {
-                let _ = std::thread::Builder::new()
+                let _ = crate::clock::Builder::new()
                     .name("grimlite-stop-disengage".into())
                     .spawn(move || {
                         let _ = flash.call_bool("cancelTarget", &[]);
@@ -868,7 +885,7 @@ impl Bot {
             return;
         }
         let bot = Arc::clone(self);
-        let _ = std::thread::Builder::new()
+        let _ = crate::clock::Builder::new()
             .name("grimlite-unbank-items".into())
             .spawn(move || {
                 crate::commands::item::unbank_items(&bot, &items, None);
@@ -881,7 +898,7 @@ impl Bot {
             return;
         }
         let bot = Arc::clone(self);
-        let _ = std::thread::Builder::new()
+        let _ = crate::clock::Builder::new()
             .name("grimlite-banking-items".into())
             .spawn(move || {
                 crate::commands::item::banking_items(&bot, &items);
@@ -1089,7 +1106,7 @@ impl Bot {
         let effective_lk = self.options.effective_lag_killer(logged_in);
         let effective_fps = self.options.effective_fps(logged_in);
         if let Some(flash) = self.flash() {
-            let _ = std::thread::Builder::new()
+            let _ = crate::clock::Builder::new()
                 .name("grimlite-low-res-sync".into())
                 .spawn(move || {
                     let _ = flash.call_bool("setLagKiller", &[FlashArg::Bool(effective_lk)]);
@@ -1218,7 +1235,7 @@ impl Bot {
         // A weak handle, upgraded once per turn: a strong one kept every closed tab's `Bot`
         // (its packet log, state and plugins) alive for the rest of the session.
         let weak = Arc::downgrade(self);
-        let _ = std::thread::Builder::new()
+        let _ = crate::clock::Builder::new()
             .name("grimlite-worker".into())
             .spawn(move || {
                 let mut applied: Option<BotOptions> = None;
@@ -1227,7 +1244,7 @@ impl Bot {
                 let mut was_logged_in = false;
                 let mut tick: u64 = 0;
                 loop {
-                    std::thread::sleep(Duration::from_millis(500));
+                    crate::clock::sleep(Duration::from_millis(500));
                     let Some(bot) = weak.upgrade() else {
                         break;
                     };
@@ -1364,9 +1381,9 @@ impl Bot {
                                 let _ = flash.call_bool("cancelTarget", &[]);
                                 let _ = flash.call_bool(
                                     "moveToCell",
-                                    &[FlashArg::from("Blank"), FlashArg::from("Spawn")],
+                                    &[FlashArg::from(crate::commands::way_out(&bot).as_str()), FlashArg::from("Spawn")],
                                 );
-                                std::thread::sleep(Duration::from_millis(600));
+                                crate::clock::sleep(Duration::from_millis(600));
                                 let _ = flash.call_bool("goTo", &[FlashArg::from(target.as_str())]);
                             }
                         }
@@ -1489,6 +1506,8 @@ mod tests {
         bot.set_host(host.clone());
         bot.set_game_loaded(true);
         // Each change, and every range call the game has seen a few worker turns later.
+        // The type is written out once, where it is used; an alias would only move it.
+        #[allow(clippy::type_complexity)]
         let steps: [(fn(&mut BotOptions), &[bool]); 5] = [
             (|o| o.hide_players = true, &[]),
             (|o| o.infinite_range = true, &[true]),

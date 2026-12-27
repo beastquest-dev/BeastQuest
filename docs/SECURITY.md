@@ -4,6 +4,16 @@ This page is for you if someone gave you a copy of BeastQuest. It says what the 
 
 BeastQuest is an unofficial program. It is not made or supported by Artix Entertainment, the company behind AdventureQuest Worlds. Artix forbids bots and can ban accounts that use third-party programs. Use it knowing that.
 
+## Linux C# scripts
+
+The rest of this page describes the Mac. On x86-64 Linux the app starts a fresh copy of itself to apply the helper's rules before starting .NET. It passes the rules through a pipe, clears the environment and keeps only standard input and output, standard error and, for a run, the already connected control socket. The child requires Landlock ABI 3 or newer, no new privileges and a seccomp filter. A failed setup or startup check ends the child before it starts the helper.
+
+Landlock grants reads of the runtime and helper, system libraries, time zone data, selected system files, the helper's own process information, the approved script snapshot and its compile cache. The run may write its own data, home, work, temporary files and settings. The app fills the cache in a separate confined compile step with no control connection. The helper cannot read saved accounts or list the root directory. It can still learn file metadata such as names and sizes.
+
+Seccomp allows threads and the existing control connection. It denies new processes, new sockets, changes to the process group or session, and changes to file ownership or permissions. Linux permits native code inside the box. Once the helper is up, and before any script code runs, it also gives up starting any program, and it ends when the app ends, even in a crash. A script still has the game permissions you grant it. The box does not limit CPU time, memory or disk use.
+
+The policy lives in `bot/src/control/helper_sandbox_linux.rs` and `bot/src/control/helper_sandbox/filter.rs`. Run `scripts/linux-box-test.sh` for local checks. These checks do not establish that every possible escape is blocked.
+
 ## The short version
 
 - It reads your keyboard and mouse only while its own window is in front. It has no way to watch keys typed in other apps.
@@ -93,7 +103,8 @@ AI Control lets a program on your Mac, such as `beastquest-cli` or an AI assista
 - It is off until you switch it on in Options > AI Control. The setting is saved in `~/Library/Application Support/BeastQuest/beastquest-control.txt`.
 - When on, it listens on a local socket file, not on the network. The program has no network listener at all, and the audit checks that `beastquest-cli` cannot accept connections: it only connects. The socket and a new random token are created at each launch in `~/Library/Application Support/BeastQuest/control/`, or, when your home folder's path is too long for a socket, in a `BeastQuest-control` folder inside your own private temporary folder. Either folder only your user can open, and the app refuses one another user owns. A caller must present the token.
 - Any program running as your user can read that token. So while AI Control is on, treat every program you run as able to control the game.
-- No command takes a password. Buying, selling, opening shops and sending raw game packets are marked risky; they need a separate switch that is off at every launch.
+- No command takes a password, and the app never gives one to an AI. An assistant can ask the app to log a tab back in, but only on the character that tab played last, and only with the login the app already has. The first login is always yours.
+- Buying, selling, opening shops and sending raw game packets are marked risky; they need a separate switch that is off at every launch.
 
 ## Community scripts and plugins
 

@@ -1,4 +1,4 @@
-//! Quest chain editor (New quest chain, Edit, and Edit the steps in Make my own). One row is
+//! Quest chain editor (New quest chain, Edit, and Edit the steps in Bot Maker > Templates). One row is
 //! one quest line: quest ID, map, cell, pad, monsters, item and count. The chain is checked as
 //! you type, its plain-words preview and risk flags are the same as the library shows, and
 //! it saves only into `My scripts`. Running goes through the Farm window's approval.
@@ -17,6 +17,8 @@ use std::path::{Path, PathBuf};
 /// One editable line; numbers stay text until the chain is built, so typing is never fought.
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Row {
+    // Keep the fields the grid does not edit when a row moves.
+    original: Option<ChainStep>,
     quest: String,
     map: String,
     cell: String,
@@ -32,6 +34,7 @@ struct Row {
 impl Row {
     fn from_step(s: &ChainStep) -> Self {
         Self {
+            original: Some(s.clone()),
             quest: if s.quest > 0 { s.quest.to_string() } else { String::new() },
             map: s.map.clone(),
             cell: s.cell.clone(),
@@ -67,6 +70,12 @@ impl Row {
             c => u32::try_from(c).map_err(|_| format!("{section} line {n}: the count is out of range."))?,
         };
         let mut s = ChainStep::new(quest, self.map.trim());
+        if let Some(original) = &self.original {
+            s.action.clone_from(&original.action);
+            s.until.clone_from(&original.until);
+            s.rank = original.rank;
+            s.click = original.click;
+        }
         if !self.cell.trim().is_empty() {
             s.cell = self.cell.trim().to_string();
         }
@@ -96,6 +105,8 @@ pub struct ChainEditor {
     path: Option<PathBuf>,
     name: String,
     description: String,
+    settings: Option<grimlite_bot::maker::Settings>,
+    version: u32,
     story: Vec<Row>,
     farm_on: bool,
     farm: Vec<Row>,
@@ -106,6 +117,8 @@ pub struct ChainEditor {
     /// Notes from a template on what it could not fill in.
     gaps: Vec<String>,
     /// The last check, recomputed only when something changed.
+    // The type is written out once, where it is used; an alias would only move it.
+    #[allow(clippy::type_complexity)]
     checked: Option<(u64, Result<(QuestChain, ScriptReport), String>)>,
     show_preview: bool,
     status: Option<(bool, String)>,
@@ -128,6 +141,8 @@ impl ChainEditor {
             path: None,
             name: String::new(),
             description: String::new(),
+            settings: None,
+            version: 1,
             story: vec![Row::blank()],
             farm_on: false,
             farm: Vec::new(),
@@ -156,6 +171,8 @@ impl ChainEditor {
         let root = self.root.clone();
         *self = Self::new(root);
         self.path = path;
+        self.settings.clone_from(&chain.settings);
+        self.version = chain.version;
         self.name = chain.name.clone();
         self.description = chain.description.clone();
         self.story = chain.steps.iter().map(Row::from_step).collect();
@@ -188,6 +205,8 @@ impl ChainEditor {
 
     fn build(&self) -> Result<QuestChain, String> {
         let mut chain = QuestChain::new(self.name.trim());
+        chain.version = self.version;
+        chain.settings.clone_from(&self.settings);
         chain.description = self.description.trim().to_string();
         for (i, r) in self.story.iter().enumerate() {
             chain.steps.push(r.to_step("story", i + 1)?);
@@ -474,6 +493,7 @@ fn rows_table(ui: &mut Ui, id: &str, rows: &mut Vec<Row>) {
     if ui.button("Add line").clicked() {
         // A new line starts on the last line's quest and map, the usual next step.
         let mut next = rows.last().cloned().unwrap_or_else(Row::blank);
+        next.original = None;
         next.monsters.clear();
         next.item.clear();
         next.count = "1".into();
@@ -493,6 +513,18 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn maker_targets_and_settings_survive_the_grid() {
+        use grimlite_bot::maker::{self, Settings, Until};
+        let mut s = ChainStep::new(0, "icestormarena");
+        s.monsters.push("*".into());
+        s.until = Some(Until::Gold(5000));
+        let c = maker::build("Gold", vec![s], Settings { rest: 30, ..Settings::default() }).unwrap();
+        let mut editor = ChainEditor::new(PathBuf::new());
+        editor.open_chain(&c, None, Vec::new());
+        assert_eq!(editor.build().unwrap(), c);
     }
 
     #[test]

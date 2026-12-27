@@ -171,6 +171,7 @@ impl PartyCommand {
     }
 
     /// Every command word [`Self::parse`] reads, as the README lists them.
+    #[cfg(test)]
     pub(crate) const WORDS: [&'static str; 6] =
         [".tp", ".join", ".acc", ".turnin", ".target", ".stop"];
 

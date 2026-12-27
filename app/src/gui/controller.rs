@@ -45,9 +45,80 @@ struct SurfaceSlot {
     config: wgpu::SurfaceConfiguration,
 }
 
+const CHROME_REFRESH: Duration = Duration::from_millis(125);
+
+#[derive(PartialEq)]
+struct ChromeState {
+    size: PhysicalSize<u32>,
+    scale: f64,
+    movie: MovieRect,
+    fullscreen: bool,
+    tab: u64,
+    tabs: usize,
+    cursor: Option<egui::CursorIcon>,
+    fps: bool,
+    navigation: Option<(bool, String, String, String)>,
+    run: Option<String>,
+}
+
+#[derive(Default)]
+struct UiActivity {
+    input: bool,
+    hotkey: bool,
+    window: bool,
+    popup: bool,
+    prompt: bool,
+    tool: bool,
+    screenshot: bool,
+    control: bool,
+    script: bool,
+}
+
+impl UiActivity {
+    fn overlay(&self) -> bool {
+        self.window || self.popup || self.prompt || self.tool
+    }
+
+    fn reuse(
+        &self,
+        cache: Option<&(ChromeState, Primitives)>,
+        state: &ChromeState,
+        age: Duration,
+        repaint_after: Duration,
+    ) -> Option<(Primitives, egui::TexturesDelta)> {
+        let (previous, primitives) = cache?;
+        if self.input
+            || self.hotkey
+            || self.overlay()
+            || self.screenshot
+            || self.control
+            || self.script
+            || age >= repaint_after.min(CHROME_REFRESH)
+            || previous != state
+        {
+            return None;
+        }
+        Some((primitives.clone(), egui::TexturesDelta::default()))
+    }
+}
+
+fn window_visible(ctx: &Context) -> bool {
+    ctx.memory(|m| {
+        m.layer_ids()
+            .any(|id| id.order != egui::Order::Background && m.areas().is_visible(&id))
+    })
+}
+
+type Primitives = Arc<Vec<egui::ClippedPrimitive>>;
+
+struct UiRenderer {
+    renderer: egui_wgpu::Renderer,
+    uploaded: std::sync::Weak<Vec<egui::ClippedPrimitive>>,
+}
+
 /// AQW build: a window frame to draw and present (see `present_frame`).
 struct GuiFrame {
-    primitives: Vec<egui::ClippedPrimitive>,
+    primitives: Primitives,
     textures_delta: egui::TexturesDelta,
     screen_descriptor: egui_wgpu::ScreenDescriptor,
     /// The movie's picture (its view's texture), if a movie is open.
@@ -128,7 +199,11 @@ pub struct GuiController {
     descriptors: Arc<Descriptors>,
     egui_winit: egui_winit::State,
     /// AQW build: used by the present thread (see `present_frame`).
-    egui_renderer: Arc<Mutex<egui_wgpu::Renderer>>,
+    egui_renderer: Arc<Mutex<UiRenderer>>,
+    chrome_cache: Option<(ChromeState, Primitives)>,
+    input_pending: bool,
+    control_pending: std::cell::Cell<bool>,
+    repaint_deadline: Arc<Mutex<Option<Instant>>>,
     gui: RuffleGui,
     window: Arc<Window>,
     last_update: Instant,
@@ -375,10 +450,10 @@ impl GuiController {
             movie_rect_for(chrome, size, window.scale_factor()),
             (size.width, size.height),
         ));
-        let egui_renderer = Arc::new(Mutex::new(new_egui_renderer(
-            &descriptors.device,
-            surface_format,
-        )));
+        let egui_renderer = Arc::new(Mutex::new(UiRenderer {
+            renderer: new_egui_renderer(&descriptors.device, surface_format),
+            uploaded: Default::default(),
+        }));
         let descriptors = Arc::new(descriptors);
         let gui = RuffleGui::new(
             Arc::downgrade(&window),
@@ -395,6 +470,16 @@ impl GuiController {
 
         egui_extras::install_image_loaders(egui_winit.egui_ctx());
 
+        // A worker can ask for an earlier repaint between two movie frames.
+        let repaint_deadline = Arc::new(Mutex::new(None));
+        let deadline = repaint_deadline.clone();
+        egui_winit.egui_ctx().set_request_repaint_callback(move |request| {
+            if let Some(at) = Instant::now().checked_add(request.delay) {
+                let mut next = lock(&deadline);
+                *next = Some(next.map_or(at, |old: Instant| old.min(at)));
+            }
+        });
+
         #[cfg(feature = "tracy_images")]
         let tracy_frame_captures = crate::tracy::FrameCapturesHolder::new(&descriptors.device);
 
@@ -402,6 +487,10 @@ impl GuiController {
             descriptors,
             egui_winit,
             egui_renderer,
+            chrome_cache: None,
+            input_pending: false,
+            control_pending: std::cell::Cell::new(false),
+            repaint_deadline,
             ui_textures: UiTextures::default(),
             device_asked: Instant::now(),
             preferences,
@@ -433,6 +522,7 @@ impl GuiController {
 
     pub fn set_theme(&self, theme: Theme) {
         self.theme_controller.set_theme(theme);
+        self.egui_winit.egui_ctx().request_repaint();
     }
 
     pub fn descriptors(&self) -> &Arc<Descriptors> {
@@ -514,7 +604,11 @@ impl GuiController {
         let mut egui_renderer = new_egui_renderer(&descriptors.device, format);
         self.ui_textures
             .upload(&mut egui_renderer, &descriptors.device, &descriptors.queue);
-        self.egui_renderer = Arc::new(Mutex::new(egui_renderer));
+        self.egui_renderer = Arc::new(Mutex::new(UiRenderer {
+            renderer: egui_renderer,
+            uploaded: Default::default(),
+        }));
+        self.chrome_cache = None;
         self.egui_winit
             .set_max_texture_side(descriptors.limits.max_texture_dimension_2d as usize);
         self.movie_view_renderer = Arc::new(MovieViewRenderer::new(
@@ -613,6 +707,7 @@ impl GuiController {
 
     #[must_use]
     pub fn handle_event(&mut self, event: &WindowEvent) -> bool {
+        self.input_pending |= !matches!(event, WindowEvent::RedrawRequested);
         if let WindowEvent::Resized(size) = &event {
             self.resize(*size);
         }
@@ -668,6 +763,7 @@ impl GuiController {
     pub fn close_movie(&mut self, player: &mut PlayerController) {
         player.destroy();
         self.gui.clear_tabs();
+        self.chrome_cache = None;
         self.gui.on_player_destroyed();
         self.movie_binds = None;
     }
@@ -763,12 +859,14 @@ impl GuiController {
 
     /// Opens the tour, the course or the setup screen, as Help in the sidebar does (`help.show`).
     pub fn show_help(&self, flow: grimlite_egui::shell::onboarding::Flow) {
+        self.control_pending.set(true);
         grimlite_egui::shell::onboarding::request(self.egui_winit.egui_ctx(), flow);
         self.window.request_redraw();
     }
 
     /// Opens a panel on the shown tab, as its sidebar entry does (`ui.open`).
     pub fn open_panel(&self, name: &str) {
+        self.control_pending.set(true);
         grimlite_egui::shell::request_panel(self.egui_winit.egui_ctx(), name);
         self.window.request_redraw();
     }
@@ -806,6 +904,7 @@ impl GuiController {
     }
 
     pub fn sync_active_viewport_dimensions(&self, player: &PlayerController) {
+        self.control_pending.set(true);
         // (For `Performance::Logical`, which draws one pixel per point.)
         let factor = self.window.scale_factor();
         crate::mugetsu::set_window_scale_factor(factor);
@@ -899,26 +998,15 @@ impl GuiController {
         PhysicalPosition::new(x / scale + movie.x, y / scale + movie.y)
     }
 
-    /// AQW build: runs the UI on this thread, then draws and presents the window frame: on the
-    /// present thread, after the movie's own submit (see `ruffle_render_wgpu::present`), or
-    /// here when that's switched off (`present_frame` either way).
-    pub fn render(
+    fn layout_chrome(
         &mut self,
-        _event_loop: &winit::event_loop::ActiveEventLoop,
-        mut player: Option<grimlite_frontend::gpu::TabPlayerGuard<'_>>,
-    ) {
-        #[cfg(feature = "tracy_images")]
-        if player.is_none() {
-            self.tracy_frame_captures
-                .set_target(&self.descriptors.device, None);
-        }
-
+        mut player: Option<&mut Player>,
+        state: &ChromeState,
+    ) -> (Primitives, egui::TexturesDelta) {
+        *lock(&self.repaint_deadline) = None;
         let raw_input = self.egui_winit.take_egui_input(&self.window);
-        let show_menu = self.window.fullscreen().is_none() && !self.no_gui;
-        let counter_origin = {
-            let movie = self.movie_rect();
-            (movie.x, movie.y)
-        };
+        let show_menu = !state.fullscreen && !self.no_gui;
+        let counter_origin = (state.movie.x, state.movie.y);
         let mut full_output = self.egui_winit.egui_ctx().run_ui(raw_input, |ui| {
             self.gui.update(
                 self.egui_winit.egui_ctx(),
@@ -927,7 +1015,7 @@ impl GuiController {
                 player.as_deref_mut(),
                 counter_origin.1,
             );
-            if crate::mugetsu::show_fps() {
+            if state.fps {
                 let _ = fps_counter(ui.ctx(), counter_origin);
             }
         });
@@ -983,6 +1071,79 @@ impl GuiController {
             .egui_winit
             .egui_ctx()
             .tessellate(full_output.shapes, full_output.pixels_per_point);
+        (Arc::new(clipped_primitives), full_output.textures_delta)
+    }
+
+    /// AQW build: runs the UI on this thread, then draws and presents the window frame: on the
+    /// present thread, after the movie's own submit (see `ruffle_render_wgpu::present`), or
+    /// here when that's switched off (`present_frame` either way).
+    pub fn render(
+        &mut self,
+        _event_loop: &winit::event_loop::ActiveEventLoop,
+        mut player: Option<grimlite_frontend::gpu::TabPlayerGuard<'_>>,
+    ) {
+        #[cfg(feature = "tracy_images")]
+        if player.is_none() {
+            self.tracy_frame_captures
+                .set_target(&self.descriptors.device, None);
+        }
+
+        self.gui.sync_drop_filter();
+        // Reserve this frame's request before deciding whether to draw. Later requests
+        // stay queued for a fresh pass with their own secret check.
+        let pending_capture = self.capture.take();
+        let ctx = self.egui_winit.egui_ctx();
+        let bot = self.gui.active_bot();
+        let state = ChromeState {
+            size: self.size,
+            scale: self.window.scale_factor(),
+            movie: self.movie_rect(),
+            fullscreen: self.window.fullscreen().is_some(),
+            tab: self.gui.active_tab_id,
+            tabs: self.gui.tab_bots.len(),
+            cursor: player.as_deref().and_then(|p| {
+                <dyn Any>::downcast_ref::<DesktopUiBackend>(p.ui()).map(DesktopUiBackend::cursor)
+            }),
+            fps: crate::mugetsu::show_fps(),
+            navigation: bot.as_ref().map(|bot| {
+                let snap = bot.player_snapshot();
+                (snap.logged_in, snap.map, snap.cell, snap.pad)
+            }),
+            run: bot.as_ref().and_then(|bot| bot.runner.runs().current()).map(|r| r.run_id.clone()),
+        };
+        let activity = UiActivity {
+            input: std::mem::take(&mut self.input_pending)
+                || !self.egui_winit.egui_input().events.is_empty(),
+            hotkey: ctx.data(|d| {
+                d.get_temp::<Vec<egui::Key>>(egui::Id::new("grimlite_child_pressed_keys"))
+                    .is_some_and(|keys| !keys.is_empty())
+            }),
+            window: window_visible(ctx)
+                || player.as_deref_mut().is_some_and(|p| p.debug_ui().has_open_windows()),
+            popup: egui::Popup::is_any_open(ctx) || self.gui.is_context_menu_visible(),
+            prompt: self.gui.privacy_needs_pass() || !self.gui.prompts.is_empty()
+                || bot.as_ref().is_some_and(|b| b.anti_mod.active_alert().is_some()),
+            tool: self.chrome.right > 0.5 || self.gui.has_interactive_overlay(ctx),
+            screenshot: pending_capture.is_some(),
+            control: self.control_pending.replace(false),
+            script: bot.as_ref().is_some_and(|b| grimlite_bot::control::prompt::pending(b).is_some()),
+        };
+        let delay = if self.repaint_due() { Duration::ZERO } else { self.repaint_after };
+        let cached = activity.reuse(self.chrome_cache.as_ref(), &state, self.last_update.elapsed(), delay);
+        let (clipped_primitives, textures_delta) = cached.unwrap_or_else(|| {
+            let (primitives, delta) = self.layout_chrome(player.as_deref_mut(), &state);
+            // Closing an overlay may still paint it in this pass. Never retain that
+            // picture, a texture about to be freed, or a callback needing preparation.
+            self.chrome_cache = if activity.overlay()
+                || !delta.free.is_empty()
+                || primitives.iter().any(|p| matches!(p.primitive, egui::epaint::Primitive::Callback(_)))
+            {
+                None
+            } else {
+                Some((state, primitives.clone()))
+            };
+            (primitives, delta)
+        });
 
         let scale_factor = self.window.scale_factor() as f32;
         let screen_descriptor = egui_wgpu::ScreenDescriptor {
@@ -1040,13 +1201,13 @@ impl GuiController {
             })
         };
         // A screenshot waiting for a frame: never of one that shows a secret or a route detail.
-        let capture = self.capture.take().and_then(|pending| {
+        let capture = pending_capture.and_then(|pending| {
             crate::screenshot::admit_window_capture(pending, self.gui.secret_on_screen())
         });
-        self.ui_textures.apply(&full_output.textures_delta);
+        self.ui_textures.apply(&textures_delta);
         let frame = GuiFrame {
             primitives: clipped_primitives,
-            textures_delta: full_output.textures_delta,
+            textures_delta,
             screen_descriptor,
             movie,
             capture,
@@ -1201,7 +1362,7 @@ impl GuiController {
     }
 
     /// Toggles Low Resource Mode (Flash rendering suspended) for a specific account tab.
-    pub fn toggle_tab_low_resource(&mut self, tab_id: u64) {
+    pub fn toggle_tab_low_resource(&self, tab_id: u64) {
         self.gui.toggle_tab_low_resource(tab_id);
         self.window.request_redraw();
     }
@@ -1211,15 +1372,21 @@ impl GuiController {
         self.ui_visible || self.gui.is_context_menu_visible()
     }
 
+    fn repaint_due(&self) -> bool {
+        lock(&self.repaint_deadline).is_some_and(|at| Instant::now() >= at)
+    }
+
     pub fn needs_render(&self) -> bool {
-        Instant::now().duration_since(self.last_update) >= self.repaint_after
+        self.last_update.elapsed() >= self.repaint_after || self.repaint_due()
     }
 
     pub fn show_open_dialog(&mut self) {
+        self.egui_winit.egui_ctx().request_repaint();
         self.gui.dialogs.open_file_advanced()
     }
 
     pub fn open_dialog(&mut self, dialog_event: DialogDescriptor) {
+        self.egui_winit.egui_ctx().request_repaint();
         self.gui.dialogs.open_dialog(dialog_event);
         self.window.request_redraw();
     }
@@ -1243,6 +1410,7 @@ impl GuiController {
     }
 
     pub fn export_bundle(&mut self) {
+        self.egui_winit.egui_ctx().request_repaint();
         let Some(content_descriptor) = self.gui.dialogs.saved_content_descriptor() else {
             return;
         };
@@ -1425,7 +1593,7 @@ impl UiTextures {
 fn present_frame(
     descriptors: &Descriptors,
     surface: &Mutex<SurfaceSlot>,
-    egui_renderer: &Mutex<egui_wgpu::Renderer>,
+    egui_renderer: &Mutex<UiRenderer>,
     movie_view_renderer: &MovieViewRenderer,
     window: &Window,
     mut frame: GuiFrame,
@@ -1440,7 +1608,12 @@ fn present_frame(
     }
     // The UI's texture changes first (a font atlas, say): a frame that can't be drawn must not
     // lose them, or the menus would show missing or garbled text until egui remade them.
-    let mut egui_renderer = lock(egui_renderer);
+    let mut ui = lock(egui_renderer);
+    let UiRenderer { renderer: egui_renderer, uploaded } = &mut *ui;
+    // A capture-only draw can overwrite the buffers without presenting.
+    if frame.capture.is_some() {
+        *uploaded = Default::default();
+    }
     for (id, image_deltas) in frame.textures_delta.set.drain() {
         for image_delta in &image_deltas {
             egui_renderer.update_texture(&descriptors.device, &descriptors.queue, id, image_delta);
@@ -1451,8 +1624,8 @@ fn present_frame(
     // a frame then, which would wait (up to a second, on this thread) or be refused.
     if frame.hidden {
         let format = lock(surface).config.format;
-        capture_only(descriptors, &mut egui_renderer, movie_view_renderer, &mut frame, format);
-        free_textures(&mut egui_renderer, &mut frame);
+        capture_only(descriptors, egui_renderer, movie_view_renderer, &mut frame, format);
+        free_textures(egui_renderer, &mut frame);
         return;
     }
     // If a newer frame is already queued on `PresentThread`, skip swapchain acquire/present
@@ -1460,7 +1633,7 @@ fn present_frame(
     if let Some((state, seq)) = coalesce
         && state.is_superseded(seq)
     {
-        free_textures(&mut egui_renderer, &mut frame);
+        free_textures(egui_renderer, &mut frame);
         return;
     }
     let mut slot = lock(surface);
@@ -1469,8 +1642,8 @@ fn present_frame(
     // for the new size. Drawn, its menu would fall outside the surface (a wgpu validation
     // error: "Scissor Rect ... is not contained in the render target", fatal).
     if frame.screen_descriptor.size_in_pixels != [slot.config.width, slot.config.height] {
-        capture_only(descriptors, &mut egui_renderer, movie_view_renderer, &mut frame, slot.config.format);
-        free_textures(&mut egui_renderer, &mut frame);
+        capture_only(descriptors, egui_renderer, movie_view_renderer, &mut frame, slot.config.format);
+        free_textures(egui_renderer, &mut frame);
         return;
     }
     let surface_texture = match slot.surface.get_current_texture() {
@@ -1498,16 +1671,16 @@ fn present_frame(
             let _gate = ruffle_render_wgpu::render_thread::reconfiguring();
             surface.configure(&descriptors.device, config);
             let format = config.format;
-            capture_only(descriptors, &mut egui_renderer, movie_view_renderer, &mut frame, format);
-            free_textures(&mut egui_renderer, &mut frame);
+            capture_only(descriptors, egui_renderer, movie_view_renderer, &mut frame, format);
+            free_textures(egui_renderer, &mut frame);
             return;
         }
         wgpu::CurrentSurfaceTexture::Timeout => {
             // Acquiring the frame took too long (a full second, as of wgpu 29).
             // The best thing we can do is skip a frame and wait.
             tracing::warn!("Surface acquisition timed out, skipping a frame");
-            capture_only(descriptors, &mut egui_renderer, movie_view_renderer, &mut frame, slot.config.format);
-            free_textures(&mut egui_renderer, &mut frame);
+            capture_only(descriptors, egui_renderer, movie_view_renderer, &mut frame, slot.config.format);
+            free_textures(egui_renderer, &mut frame);
             return;
         }
         wgpu::CurrentSurfaceTexture::Occluded => {
@@ -1519,13 +1692,13 @@ fn present_frame(
             // Unlike `Timeout`, this returns immediately, so it would repeat
             // at the movie's frame rate: keep it quiet, it's not an error.
             tracing::trace!("Surface is occluded, skipping a frame");
-            capture_only(descriptors, &mut egui_renderer, movie_view_renderer, &mut frame, slot.config.format);
-            free_textures(&mut egui_renderer, &mut frame);
+            capture_only(descriptors, egui_renderer, movie_view_renderer, &mut frame, slot.config.format);
+            free_textures(egui_renderer, &mut frame);
             return;
         }
         // (BeastQuest: the device was lost just now.)
         wgpu::CurrentSurfaceTexture::Validation if descriptors.loss.is_lost() => {
-            free_textures(&mut egui_renderer, &mut frame);
+            free_textures(egui_renderer, &mut frame);
             return;
         }
         wgpu::CurrentSurfaceTexture::Validation => {
@@ -1540,13 +1713,20 @@ fn present_frame(
             label: Some("egui encoder"),
         });
 
-    let mut command_buffers = egui_renderer.update_buffers(
-        &descriptors.device,
-        &descriptors.queue,
-        &mut encoder,
-        &frame.primitives,
-        &frame.screen_descriptor,
-    );
+    // A queued pass can be superseded or occluded before it reaches this point.
+    let mut command_buffers = if uploaded.as_ptr() == Arc::as_ptr(&frame.primitives) {
+        Vec::new()
+    } else {
+        let uploads = egui_renderer.update_buffers(
+            &descriptors.device,
+            &descriptors.queue,
+            &mut encoder,
+            &frame.primitives,
+            &frame.screen_descriptor,
+        );
+        *uploaded = Arc::downgrade(&frame.primitives);
+        uploads
+    };
 
     {
         let surface_view = surface_texture.texture.create_view(&Default::default());
@@ -1623,8 +1803,8 @@ fn present_frame(
     // Free textures only after submitting the command buffer that may still
     // reference them.  Destroying a texture before its usage is submitted
     // causes a wgpu validation panic.
-    free_textures(&mut egui_renderer, &mut frame);
-    drop(egui_renderer);
+    free_textures(egui_renderer, &mut frame);
+    drop(ui);
 
     window.pre_present_notify();
     descriptors.queue.present(surface_texture);
@@ -1953,7 +2133,91 @@ fn fps_counter(ctx: &egui::Context, origin_px: (f64, f64)) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::PresentBackpressure;
+    use super::*;
+
+    fn chrome() -> ChromeState {
+        ChromeState {
+            size: PhysicalSize::new(1000, 600),
+            scale: 1.0,
+            movie: MovieRect { x: 40.0, y: 50.0, width: 960.0, height: 550.0 },
+            fullscreen: false,
+            tab: 1,
+            tabs: 2,
+            cursor: None,
+            fps: false,
+            navigation: None,
+            run: None,
+        }
+    }
+
+    #[test]
+    fn idle_chrome_reuses_meshes_without_replaying_texture_changes_until_due() {
+        let idle = UiActivity::default();
+        let meshes = Arc::new(Vec::new());
+        let cache = Some((chrome(), meshes.clone()));
+        let age = Duration::from_millis(124);
+        assert!(idle.reuse(None, &chrome(), age, Duration::MAX).is_none());
+        let (same, delta) = idle.reuse(cache.as_ref(), &chrome(), age, Duration::MAX).unwrap();
+        assert!(Arc::ptr_eq(&same, &meshes));
+        assert!(delta.is_empty());
+        assert!(idle.reuse(cache.as_ref(), &chrome(), age, age).is_none());
+        assert!(idle.reuse(cache.as_ref(), &chrome(), Duration::from_millis(125), Duration::MAX).is_none());
+    }
+
+    #[test]
+    fn every_kind_of_activity_forces_a_pass() {
+        let cache = Some((chrome(), Arc::new(Vec::new())));
+        for (name, activity) in [
+            ("input", UiActivity { input: true, ..Default::default() }),
+            ("hotkey", UiActivity { hotkey: true, ..Default::default() }),
+            ("window", UiActivity { window: true, ..Default::default() }),
+            ("popup", UiActivity { popup: true, ..Default::default() }),
+            ("prompt", UiActivity { prompt: true, ..Default::default() }),
+            ("tool", UiActivity { tool: true, ..Default::default() }),
+            ("screenshot", UiActivity { screenshot: true, ..Default::default() }),
+            ("control", UiActivity { control: true, ..Default::default() }),
+            ("script", UiActivity { script: true, ..Default::default() }),
+        ] {
+            assert!(activity.reuse(cache.as_ref(), &chrome(), Duration::ZERO, Duration::MAX).is_none(), "{name}");
+        }
+    }
+
+    #[test]
+    fn geometry_tab_cursor_navigation_and_run_changes_force_a_pass() {
+        let idle = UiActivity::default();
+        let cache = Some((chrome(), Arc::new(Vec::new())));
+        let mut moved = chrome();
+        moved.movie.x += 1.0;
+        for state in [
+            moved,
+            ChromeState { size: PhysicalSize::new(999, 600), ..chrome() },
+            ChromeState { scale: 2.0, ..chrome() },
+            ChromeState { fullscreen: true, ..chrome() },
+            ChromeState { tab: 2, ..chrome() },
+            ChromeState { tabs: 3, ..chrome() },
+            ChromeState { cursor: Some(egui::CursorIcon::Grab), ..chrome() },
+            ChromeState { fps: true, ..chrome() },
+            ChromeState { navigation: Some((true, "town".into(), "A".into(), "Left".into())), ..chrome() },
+            ChromeState { run: Some("new".into()), ..chrome() },
+        ] {
+            assert!(idle.reuse(cache.as_ref(), &state, Duration::ZERO, Duration::MAX).is_none());
+        }
+    }
+
+    #[test]
+    fn a_dialog_keeps_the_pass_live_but_a_static_toolbar_does_not() {
+        let ctx = Context::default();
+        for show in [false, true, true, false] {
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                egui::Panel::top("toolbar").show(ui, |ui| ui.label("Menu"));
+                if show {
+                    egui::Window::new("Dialog").show(ui.ctx(), |ui| ui.label("Open"));
+                }
+            });
+            out.textures_delta.clear();
+            assert_eq!(window_visible(&ctx), show);
+        }
+    }
 
     #[test]
     fn backpressure_coalesces_superseded_frames_and_wakes_deferred_redraw() {

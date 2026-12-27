@@ -124,7 +124,7 @@ fn a_switch_that_goes_off_during_a_start_ends_it() {
         assert!(!run.run_id.is_empty());
         Err("the switch went off".into())
     };
-    let starter = Starter { origin: RunOrigin::Agent, by: IssuedBy::Owner, withheld: Rights::NONE, still: Some(&refuse) };
+    let starter = Starter { class: None, origin: RunOrigin::Agent, by: IssuedBy::Owner, withheld: Rights::NONE, still: Some(&refuse) };
     let err = s.bot.start_bot_as(starter).unwrap_err();
     assert!(err.contains("the switch went off"), "{err}");
     assert!(!s.bot.runner.is_running());
@@ -149,7 +149,8 @@ fn a_plugin_loaded_while_the_switch_goes_off_is_unloaded() {
     let plugin = s.dir.join("bqlateplugin.lua");
     std::fs::write(&plugin, "-- does nothing\n").unwrap();
     let state_path = s.dir.join("scripts-state.json");
-    let mut state = ScriptsState::new_empty();
+    // Keeps the script's approval: other tests run the same script at the same time.
+    let mut state = ScriptsState::load(&state_path).unwrap();
     let sha = crate::script_library::sha256_hex(&std::fs::read(&plugin).unwrap());
     state.approve(&crate::script_library::ScriptFormat::Lua.approval_key(&sha));
     state.save(&state_path).unwrap();

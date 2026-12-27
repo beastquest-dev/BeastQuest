@@ -203,6 +203,25 @@ public sealed class E2ETests
     }
 
     [Fact]
+    public void A_script_asking_for_the_saved_accounts_gets_an_empty_list()
+    {
+        (string root, string path) = Harness.WriteScript("Accounts.cs", """
+            using Skua.Core.Interfaces;
+            public class Accounts
+            {
+                public void ScriptMain(IScriptInterface bot) => bot.Log("accounts: " + bot.Accounts.GetAllAccounts().Count);
+            }
+            """);
+        using FakeHost.FakeHost host = new(new FakeWorld());
+
+        RunResult r = Harness.Run(Harness.RunArgs(path, root, host, Harness.NewDataDir()), Generous);
+
+        Harness.Dump(_output, r, host);
+        Assert.Equal(0, r.ExitCode);
+        Assert.Contains(host.LogLines("info"), l => l.Contains("accounts: 0", StringComparison.Ordinal));
+    }
+
+    [Fact]
     public void Unsupported_member_fails_loudly_with_its_name()
     {
         (string root, string path) = Harness.WriteScript("Unsupported.cs", """
@@ -212,7 +231,7 @@ public sealed class E2ETests
                 public void ScriptMain(IScriptInterface bot)
                 {
                     bot.Log("before");
-                    bot.Servers.Relogin();
+                    bot.Manager.RestartScriptAsync();
                     bot.Log("after");
                 }
             }
@@ -223,8 +242,8 @@ public sealed class E2ETests
 
         Harness.Dump(_output, r, host);
         Assert.Equal(1, r.ExitCode);
-        Assert.Contains("not supported yet: IScriptServers.Relogin", r.Stderr);
-        Assert.Contains(host.LogLines("error"), l => l.StartsWith("not supported yet: IScriptServers.Relogin", StringComparison.Ordinal));
+        Assert.Contains("not supported yet: IScriptStatus.RestartScriptAsync", r.Stderr);
+        Assert.Contains(host.LogLines("error"), l => l.StartsWith("not supported yet: IScriptStatus.RestartScriptAsync", StringComparison.Ordinal));
         Assert.Equal("failed", host.States.Last());
         Assert.DoesNotContain("after", host.LogLines("info"));
     }

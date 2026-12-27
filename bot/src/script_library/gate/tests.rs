@@ -564,7 +564,7 @@ fn a_lua_plugin_runs_and_reloads_the_approved_bytes_never_the_file() {
     assert_eq!(sha256_hex(bytes.as_bytes()), sha256_hex(approved.as_bytes()));
     assert_eq!(std::fs::read_to_string(&path).unwrap(), swapped);
 
-    let id = bot.plugins.load_approved_plugin(bot.clone(), path.clone(), bytes.as_bytes()).unwrap();
+    let id = bot.plugins.load_approved_plugin(bot.clone(), path, bytes.as_bytes()).unwrap();
     assert_eq!(bot.plugins.loaded_meta(&id).unwrap().name, "approved");
     bot.plugins.reload_plugin(bot.clone(), &id).unwrap();
     assert_eq!(bot.plugins.loaded_meta(&id).unwrap().name, "approved", "a reload reruns the approved bytes");

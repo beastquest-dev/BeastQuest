@@ -209,6 +209,20 @@ impl RuffleGui {
         }
     }
 
+    /// A reload request normally reaches the performance bridge in PrivacyWindow::show_gate.
+    /// Pick it up even on idle frames and run the pass that drains the bridge.
+    fn privacy_needs_pass(&self) -> bool {
+        use grimlite_bot::privacy::Phase;
+        let Some(gate) = grimlite_bot::privacy::gate_if_started() else {
+            return false;
+        };
+        if self.tab_uis.contains_key(&self.active_tab_id) && gate.take_reload_request() {
+            self.perf_bridge.request(grimlite_egui::perf::PerfAction::RestartGame);
+            return true;
+        }
+        matches!(gate.phase(), Phase::Blocked | Phase::Checking)
+    }
+
     pub fn register_tab(&mut self, tab_id: u64, bot: Arc<grimlite_bot::Bot>) {
         self.tab_uis
             .insert(tab_id, build_grimlite_ui(
@@ -299,7 +313,6 @@ impl RuffleGui {
     ) {
         // Read before anything is drawn too: a window closed in this pass is still in its picture.
         let before = self.tab_uis.get(&self.active_tab_id).map(TabShows::of).unwrap_or_default();
-        self.sync_drop_filter();
         grimlite_egui::tools::discord::share(egui_ctx, alerts());
         // Once per launch, through the proxy only; shows a badge in Scripts.
         grimlite_egui::tools::library_updates::start_launch_check(egui_ctx);
@@ -524,7 +537,7 @@ impl RuffleGui {
     }
 
     /// Toggles Low Resource Mode (Flash rendering suspended) for a specific account tab.
-    pub fn toggle_tab_low_resource(&mut self, tab_id: u64) {
+    pub fn toggle_tab_low_resource(&self, tab_id: u64) {
         if let Some((_, bot)) = self.tab_bots.iter().find(|(id, _)| *id == tab_id) {
             let cur = bot.options.is_low_resource_mode();
             bot.set_low_resource_mode(!cur);
@@ -540,6 +553,9 @@ impl RuffleGui {
             .get(&self.active_tab_id)
             .is_some_and(grimlite_egui::GrimliteUi::has_open_window);
         active_open
+            || grimlite_egui::shell::onboarding::covers_window(ctx)
+            || grimlite_egui::shell::course::is_open(ctx)
+            || grimlite_egui::shell::help::guide_open(ctx)
             || self.is_active_tab_low_resource()
             || !self.prompts.is_empty()
             || self.context_menu.is_some()
@@ -907,10 +923,13 @@ mod secret_tests {
         let pass = controller
             .find("self.gui.update(")
             .expect("the window's render runs the pass");
+        let reserve = controller.find("letpending_capture=self.capture.take();").expect("reserve the capture");
+        let required = controller.find("screenshot:pending_capture.is_some(),").expect("capture forces a pass");
+        let layout = controller.find("self.layout_chrome(").expect("run the pass");
         let admit = controller
-            .find("letcapture=self.capture.take().and_then(|pending|{crate::screenshot::admit_window_capture(pending,self.gui.secret_on_screen())});")
+            .find("letcapture=pending_capture.and_then(|pending|{crate::screenshot::admit_window_capture(pending,self.gui.secret_on_screen())});")
             .expect("the window's render admits a full-window capture with what the pass showed");
-        assert!(pass < admit, "the capture is admitted after this frame's pass");
+        assert!(pass < layout && reserve < required && required < layout && layout < admit);
     }
 
     #[test]

@@ -43,13 +43,14 @@ fn length(secs: u64) -> String {
     }
 }
 
-fn plural(n: u64, one: &str) -> String {
+pub(super) fn plural(n: u64, one: &str) -> String {
     format!("{} {one}{}", thousands(i64::try_from(n).unwrap_or(i64::MAX)), if n == 1 { "" } else { "s" })
 }
 
 impl ScriptsWindow {
     /// Notices a run starting or ending, whoever started it.
     pub(in crate::tools::scripts) fn watch_run(&mut self, ctx: &Context) {
+        self.maker_watch(ctx);
         let now = self.bot.runner.runs().current().map(|r| r.run_id.clone());
         let watch = &mut self.farm.watch;
         if now.as_deref() != watch.going.as_ref().map(|g| g.id.as_str()) {
@@ -84,6 +85,7 @@ impl ScriptsWindow {
     }
 
     pub(in crate::tools::scripts) fn run_ended(&mut self, record: RunRecord) {
+        self.maker_ended(&record);
         self.farm.reading = Reading::Wanted;
         match record.outcome {
             RunOutcome::Finished => {
@@ -108,7 +110,7 @@ impl ScriptsWindow {
     }
 
     /// The running script or bot: what it is doing, Pause where it can pause, and Stop.
-    pub(in crate::tools::scripts) fn run_bar(&mut self, ui: &mut Ui) {
+    pub(in crate::tools::scripts) fn run_bar(&self, ui: &mut Ui) {
         let cs = skua::skua_run_status(&self.bot).filter(|s| s.running);
         if cs.is_none() && !self.bot.runner.is_running() {
             return;

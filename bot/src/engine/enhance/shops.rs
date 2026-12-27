@@ -155,6 +155,12 @@ pub fn matches(facts: &Facts, slot: Slot, pick: &Pick, item: &ShopItem) -> bool 
     }
 }
 
+/// The map a normal shop is opened from, when it was seen to open and sell there.
+pub fn proven_home(facts: &Facts, shop_id: i32) -> Option<&str> {
+    let home = facts.homes.iter().find(|h| h.shop == shop_id && h.proven)?;
+    Some(&home.map)
+}
+
 /// The listing to buy for `pick`: of the listings that sell it and that the player may buy, the
 /// highest level (a members-only one first on a tie, for a member). `Err` holds why each
 /// listing that sells it was refused (empty: none sells it).

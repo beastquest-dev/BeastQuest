@@ -13,6 +13,7 @@
 
 use crate::shell::icons::{self, Icon};
 use crate::shell::layout::{self, Audience};
+use crate::system::this_computer;
 use crate::theme::{self, Palette, Radius, Space, Type};
 use egui::{Context, CornerRadius, Id, Rect, RichText, Stroke};
 
@@ -163,7 +164,7 @@ pub const CHAPTERS: &[Chapter] = &[
         id: "script-library",
         title: "Getting the script library",
         will_do: "Nothing downloads by itself. You open Farm, press Search all, then Download the script library, read each source's link and licence, then decide whether to press Download.",
-        intro_new: "BeastQuest comes with no bots. Other players write them and keep them in public GitHub repositories. The Get scripts window lists those sources with what each holds and its licence. A source downloads only when you press its Download button: through your proxy if you set one, otherwise straight from this Mac to GitHub.",
+        intro_new: this_computer!("BeastQuest comes with no bots. Other players write them and keep them in public GitHub repositories. The Get scripts window lists those sources with what each holds and its licence. A source downloads only when you press its Download button: through your proxy if you set one, otherwise straight from ", " to GitHub."),
         intro_switching: "No bot pack ships with the app. Pick a source in Get scripts, check its licence, press Download. With a proxy set it goes only through the proxy. A script starts as soon as you press Run, and it can buy, sell, trade and bank. Its page in Farm lists its steps and risks.",
         available: true,
         show_tool: Some("grimlite_bot_manager"),
@@ -254,7 +255,7 @@ pub const CHAPTERS: &[Chapter] = &[
         id: "ai-control",
         title: "AI Control",
         will_do: "Nothing is turned on. You open AI Control and read what it allows.",
-        intro_new: "AI Control lets programs on this Mac, like an AI agent, read the game and play for you. It is off unless you turn it on. It can never log in for you. Risky actions (buying, selling, bank moves, raw game messages) need a second switch, which turns itself off when BeastQuest closes.",
+        intro_new: this_computer!("AI Control lets programs on ", ", like an AI agent, read the game and play for you. It is off unless you turn it on. It can never log in for you. Risky actions (buying, selling, bank moves, raw game messages) need a second switch, which turns itself off when BeastQuest closes."),
         intro_switching: "A local socket API for agents and the command line tool, never on the network, with a key that changes each launch. Login is never exposed; risky actions need their own switch.",
         available: true,
         show_tool: Some("beastquest_ai_control"),

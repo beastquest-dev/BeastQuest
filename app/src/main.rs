@@ -15,6 +15,7 @@ mod dbus;
 mod folders;
 pub mod grimlite;
 mod gui;
+mod heap_cleanup;
 mod heap_census;
 mod instance;
 mod log;
@@ -456,9 +457,12 @@ fn worker_thread_count(value: Option<&str>, cores: usize) -> usize {
 }
 
 fn main() -> Result<(), Error> {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    grimlite_bot::control::helper_sandbox::dispatch();
     // AQW build: started again after a graphics change or a restart: the previous BeastQuest
     // ends first. (First thing, before any other thread exists: see the function.)
     mugetsu::wait_for_restarted_from();
+    grimlite_bot::home_path::keep_new_files_private();
     #[cfg(windows)]
     let _console = windows::Console::attach();
 

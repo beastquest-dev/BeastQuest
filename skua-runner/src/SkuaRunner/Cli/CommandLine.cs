@@ -57,6 +57,7 @@ internal sealed record CommandLine
                                     runner's own version, which --version prints
           --request-timeout <ms>    how long one host request may take (default 10000)
           --dialogs ask|cancel      ask BeastQuest to show message boxes, or answer them all with Cancel (default ask)
+          --rest-below <percent>    rest between fights below this health, 1 to 99; anything else means never (the default)
           --quiet                   do not echo script log lines to stdout
 
         item index (--index): reads every script under the root with Roslyn, runs none of them, and writes
@@ -79,6 +80,7 @@ internal sealed record CommandLine
     public Version ReportedVersion { get; init; } = new(1, 4, 4, 4);
     public TimeSpan RequestTimeout { get; init; } = TimeSpan.FromSeconds(10);
     public bool CancelDialogs { get; init; }
+    public int RestBelow { get; init; }
     public bool Quiet { get; init; }
     /// <summary>Where compiled scripts are kept; null means no cache at all (compile every run, write nothing).</summary>
     public string? CacheDir { get; init; }
@@ -145,6 +147,9 @@ internal sealed record CommandLine
                 case "--dialogs":
                     string d = Value();
                     cl = cl with { CancelDialogs = d switch { "ask" => false, "cancel" => true, _ => throw new UsageException("--dialogs takes ask or cancel") } };
+                    break;
+                case "--rest-below":
+                    cl = cl with { RestBelow = int.TryParse(Value(), NumberStyles.None, CultureInfo.InvariantCulture, out int percent) && percent is >= 1 and <= 99 ? percent : 0 };
                     break;
                 case "--quiet": cl = cl with { Quiet = true }; break;
                 case "--unsafe-no-sandbox" or "--no-sandbox":

@@ -52,10 +52,8 @@ export const EXCLUDED_PATHS: readonly string[] = [
   ":(exclude).gitmodules",
   ":(exclude)android",
   ":(exclude)website",
-  ":(exclude)app/packages/linux",
   ":(exclude)app/packages/windows",
   ":(exclude)scripts/build-android-apk.sh",
-  ":(exclude)scripts/build-linux.sh",
   ":(exclude)scripts/build-windows-exe.ps1",
   // Ruffle's own icon set, which the BeastQuest bundle does not use.
   ":(exclude)app/assets/Assets.xcassets",
@@ -94,6 +92,13 @@ export const KEPT_IMAGES: ReadonlyMap<string, string> = new Map([
   ["app/assets/about_logo.png", "9b4970ca76b75ac58717e550835697baf3b313d41df3495fec1dccb811ee8c8c"],
   // The drawing the icon is made from.
   ["app/assets/beastquest-icon.svg", "35a6ccee2f42fb2a34a2d89e2af0949dfd097d0e745df9e52498762baf5f8ae0"],
+  // The same drawing in the sizes a Linux desktop asks for.
+  ["app/packages/linux/icons/16.png", "76a46df62d3f334e6f112c7894ee0ad8e415a9ab39588f4ef43b91438539dd35"],
+  ["app/packages/linux/icons/32.png", "9cc1f220c7e4716be2976c8437c4aafe6a59f453e70aa51f3c86ab0bc93af9b8"],
+  ["app/packages/linux/icons/64.png", "df5b6ccd9ee0c680fdb63aeebce99b53953cc262870a8c03b62e7e8349976889"],
+  ["app/packages/linux/icons/128.png", "c562a597d0b995aa481f4d7d0eddd55411b0fb94243d065ab08fa27eec0c222d"],
+  ["app/packages/linux/icons/256.png", "bed585b650be143e4e2c0036e77b099a6277fe0d5850b9b3fe5c5435a4e1bbdd"],
+  ["app/packages/linux/icons/512.png", "512d5c240bc9f8038e517cbfc0e687977f0d535393aeaf3b1a78db9364e43ae2"],
   // Raw pixels: the window icons.
   ["app/assets/grimlite-icon-64.rgba", "6f14c68afac1b0dc92ab73f99fdac9b10069b7d0c3aa9c91e0d6cd2e0331bbc3"],
   ["egui_ui/assets/grimlite-icon-64.rgba", "6f14c68afac1b0dc92ab73f99fdac9b10069b7d0c3aa9c91e0d6cd2e0331bbc3"],
@@ -247,10 +252,10 @@ export function scanTree(
     }
     const reviewed = keptImages.has(rel);
     for (const c of contents) {
-      let text = c.text;
-      for (const known of coincidences) if (known.path === c.label) text = text.split(known.text).join("");
-      scan(c.label, text);
-      for (const [encoding, decoded] of decodedText(c.bytes, identifiers)) scan(`${c.label} (${encoding})`, decoded);
+      const known = coincidences.filter((k) => k.path === c.label);
+      const unreviewed = (text: string): string => known.reduce((t, k) => t.split(k.text).join(""), text);
+      scan(c.label, unreviewed(c.text));
+      for (const [encoding, decoded] of decodedText(c.bytes, identifiers)) scan(`${c.label} (${encoding})`, unreviewed(decoded));
       scan(`${c.label} (image metadata)`, pngMetadata(c.bytes, budget).join("\n"));
       if (!reviewed && (isImage(c.label, c.bytes) || holdsPicture(c.text))) hits.push(`${c.label}: holds a picture that is not on KEPT_IMAGES`);
     }

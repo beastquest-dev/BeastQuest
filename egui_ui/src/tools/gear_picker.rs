@@ -19,7 +19,7 @@ struct House {
 impl House {
     // The state mirror knows house capacity only. Read the same list as InHouse,
     // off the UI thread, with at most one request in flight.
-    fn refresh(&mut self, bot: &Bot) {
+    fn refresh(&mut self, bot: &Arc<Bot>) {
         if let Some(rx) = &self.pending {
             match rx.try_recv() {
                 Ok(items) => self.items = items,
@@ -35,12 +35,15 @@ impl House {
             return;
         }
         let Some(flash) = bot.flash() else { return };
+        let bot = bot.clone();
         let (tx, rx) = mpsc::channel();
         self.pending = Some(rx);
         self.last = Some(Instant::now());
         let _ = std::thread::Builder::new()
             .name("gear-house".into())
             .spawn(move || {
+                // No game message says that the bank came, so an opened bank is looked for here.
+                grimlite_bot::bank::read(&bot.state, &flash);
                 if let Ok(items) = flash.get::<Vec<serde_json::Value>>("world.myAvatar.houseitems")
                 {
                     let _ = tx.send(items.iter().filter_map(parse_simple_item).collect());

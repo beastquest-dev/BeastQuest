@@ -43,7 +43,7 @@ const MAX_BACKLOG_BYTES: usize = (MAX_IN_FLIGHT + 1) * MAX_SERVER_FRAME;
 const ANSWER_RESERVE: usize = 64;
 /// How long the writer thread waits on a client that does not read before dropping it.
 const WRITE_WAIT: Duration = Duration::from_secs(10);
-const WATCHDOG_TICK: Duration = Duration::from_millis(20);
+const WATCHDOG_TICK: Duration = Duration::from_millis(100);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConnKind {
@@ -370,7 +370,7 @@ struct PathListener {
     socket_id: (u64, u64),
     token: String,
     dir: PathBuf,
-    stop: Arc<AtomicBool>,
+    stop: UnixStream,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -401,6 +401,7 @@ pub struct ControlServer {
 
 impl ControlServer {
     pub fn new(host: Arc<ControlHost>, version: impl Into<String>) -> Arc<Self> {
+        host.owned_by(&host);
         let server = Arc::new(Self {
             host,
             conns: Mutex::new(HashMap::new()),
@@ -727,25 +728,46 @@ impl ControlServer {
         let socket_id = file_id(&sock_path)?;
         listener.set_nonblocking(true)?;
         *self.token.lock() = Some(token.clone());
-        let stop = Arc::new(AtomicBool::new(false));
-        let thread_stop = stop.clone();
+        let (stop, thread_stop) = UnixStream::pair()?;
         let weak = Arc::downgrade(self);
         let epoch = self.next_epoch.fetch_add(1, Ordering::Relaxed) + 1;
         let thread = std::thread::Builder::new()
             .name("control-listener".into())
             .spawn(move || {
-                while !thread_stop.load(Ordering::Acquire) {
+                // Closing the other end wakes poll even when no client ever connects.
+                let mut fds = [
+                    libc::pollfd { fd: thread_stop.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+                    libc::pollfd { fd: listener.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+                ];
+                let mut retry = false;
+                loop {
+                    // On accept errors back off with just the stop socket, still interruptible.
+                    let (count, timeout) = if retry { (1, 200) } else { (2, -1) };
+                    // SAFETY: both sockets live through the call and count never exceeds fds.len().
+                    if unsafe { libc::poll(fds.as_mut_ptr(), count, timeout) } < 0 {
+                        let e = io::Error::last_os_error();
+                        if e.kind() == io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        tracing::warn!("[Control] listener poll failed: {e}");
+                        break;
+                    }
+                    if fds[0].revents != 0 {
+                        break;
+                    }
+                    if retry {
+                        retry = false;
+                        continue;
+                    }
                     match listener.accept() {
                         Ok((stream, _)) => {
                             let Some(server) = weak.upgrade() else { break };
                             server.accept_path(stream, epoch);
                         }
-                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                            std::thread::sleep(Duration::from_millis(50));
-                        }
+                        Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => {}
                         Err(e) => {
                             tracing::warn!("[Control] accept failed: {e}");
-                            std::thread::sleep(Duration::from_millis(200));
+                            retry = true;
                         }
                     }
                 }
@@ -770,7 +792,7 @@ impl ControlServer {
         let Some(mut l) = self.listener.lock().take() else {
             return;
         };
-        l.stop.store(true, Ordering::Release);
+        drop(l.stop);
         if let Some(t) = l.thread.take() {
             let _ = t.join();
         }
@@ -1242,6 +1264,9 @@ impl ControlServer {
             Err(e) => return conn.answer(id, Err(e)),
         };
         if let Err(e) = exec::authorize(&self.host, &conn.session, spec) {
+            if spec.id == "packet.send" {
+                self.host.note_unsent(&conn.session, frame.get("params").unwrap_or(&Value::Null));
+            }
             return conn.answer(id, Err(e));
         }
         let params = frame.get("params").cloned().unwrap_or(Value::Null);
@@ -1332,13 +1357,11 @@ impl ControlServer {
                     map.remove(&id);
                 }
             });
-        if spawned.is_err() {
-            if let Some(e) = conn.in_flight.lock().remove(&id) {
-                if e.claim() {
+        if spawned.is_err()
+            && let Some(e) = conn.in_flight.lock().remove(&id)
+                && e.claim() {
                     conn.answer(id, Err(ControlError::new(ErrorCode::Internal, "could not start a worker thread")));
                 }
-            }
-        }
     }
 
     fn run_server_command(

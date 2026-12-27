@@ -54,7 +54,8 @@ package grimoire
 				var target:* = resolveParts(Root.Game, parts);
 				if (target != null && (target[fnName] is Function))
 				{
-					return JSON.stringify(Function(target[fnName]).apply(target, args));
+					// Not Function(x): that makes a new function, and throws when given anything.
+					return JSON.stringify(target[fnName].apply(target, args));
 				}
 			}
 			catch (e:Error) {}

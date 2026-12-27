@@ -2,6 +2,7 @@
 
 pub mod accounts;
 pub mod ai_control;
+pub mod aio;
 pub mod cosmetics;
 pub mod discord;
 pub mod floating_keys;
@@ -58,6 +59,7 @@ pub struct ToolsWindows {
     pub hotkeys: HotkeysWindow,
     pub floating_keys: FloatingKeysWindow,
     pub cosmetics: CosmeticsWindow,
+    pub aio: aio::AioWindow,
     pub gear_picker: gear_picker::GearPicker,
     pub smart_combat: SmartCombatWindow,
     pub plugins: PluginsWindow,
@@ -83,6 +85,7 @@ impl ToolsWindows {
             hotkeys: HotkeysWindow::new(bot.clone()),
             floating_keys: FloatingKeysWindow::new(),
             cosmetics: CosmeticsWindow::new(bot.clone()),
+            aio: aio::AioWindow::new(bot.clone()),
             gear_picker: gear_picker::GearPicker::new(bot.clone()),
             smart_combat: SmartCombatWindow::new(bot.clone()),
             plugins: PluginsWindow::new(bot.clone()),
@@ -123,6 +126,7 @@ impl ToolsWindows {
             || self.hotkeys.open
             || self.floating_keys.open
             || self.cosmetics.open
+            || self.aio.open
             || self.gear_picker.open
             || self.sense.open
             || self.smart_combat.open
@@ -265,6 +269,7 @@ impl ToolsWindows {
         #[cfg(target_os = "android")]
         self.floating_keys.show(ctx);
         self.cosmetics.show(ctx);
+        self.aio.show(ctx);
         self.gear_picker.show(ctx);
         self.sense.show(ctx);
         self.smart_combat.show(ctx);

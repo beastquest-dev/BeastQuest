@@ -1,0 +1,23 @@
+# Outbound only: there is no "ports" section, and the bot listens on nothing.
+name: release-bot
+services:
+  release-bot:
+    build: .
+    image: release-bot:local
+    user: "${BOT_UID:-1000}:${BOT_GID:-1000}"
+    init: true
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 128m
+    pids_limit: 64
+    tmpfs: ["/tmp:size=8m,mode=1777,noexec,nosuid,nodev"]
+    volumes:
+      - { type: bind, source: ./config.json, target: /config/config.json, read_only: true, bind: { create_host_path: false } }
+      # The same bot token the vote bot uses. TOKEN_FILE points at it, so there is only one copy.
+      - { type: bind, source: "${TOKEN_FILE:-./token}", target: /config/token, read_only: true, bind: { create_host_path: false } }
+      - { type: bind, source: ./data, target: /data, bind: { create_host_path: false } }
+    logging:
+      driver: json-file
+      options: { max-size: "1m", max-file: "3" }

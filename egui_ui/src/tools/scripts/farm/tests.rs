@@ -175,7 +175,7 @@ fn a_goal_offers_one_script_two_others_and_the_rest_behind_a_link() {
     for noise in [".cs", ".gbot", "Bot file", "Script  ·", "no description"] {
         assert!(!w.shows(noise), "{noise}: {:?}", w.texts);
     }
-    assert_eq!(w.texts.iter().filter(|(t, _)| t.contains("can't run on this Mac yet")).count(), 1);
+    assert_eq!(w.texts.iter().filter(|(t, _)| t.contains(crate::system::this_computer!("can't run on ", " yet"))).count(), 1);
     w.click("See all 4");
     // The failed one is last and says so. A file name still finds its script.
     let y = |label: &str| w.top_of(label).unwrap_or_else(|| panic!("no {label}: {:?}", w.texts));
@@ -208,7 +208,7 @@ fn nothing_is_recommended_without_evidence() {
 fn home_asks_one_question_and_offers_the_last_run() {
     let mut w = Window::new("home", &[record(2, "GoldBot.gbot", "finished", ""), record(1, "CoreBots.cs", "error", "x")]);
     assert!(w.shows("Ran 12 min ago") && w.shows("Gold Bot") && w.shows("Run again"));
-    for row in ["Levels", "Gold", "Class points", "Reputation", "An item", "Quests and story", "More", "Make my own", "Search all"] {
+    for row in ["Levels", "Gold", "Class points", "Reputation", "An item", "Quests and story", "More", "Bot Maker", "Search all"] {
         assert!(w.top_of(row).is_some(), "no {row}: {:?}", w.texts);
     }
     for gone in ["Your setup", "My files", "Step editor", "Seasonal", "You are", "You have", "CoreBots"] {
@@ -259,7 +259,8 @@ fn search_all_starts_with_recent_and_pinned_and_leads_to_every_tool() {
 fn make_my_own_asks_one_question_at_a_time() {
     let mut w = Window::new("make", &[]);
     w.scripts.templates.fixture_drop();
-    w.click("Make my own");
+    w.click("Bot Maker");
+    w.click("Templates");
     assert!(w.shows("Step 1 of 3") && w.shows("What should it do?") && !w.shows("When should it stop?"));
     w.click("Farm a drop");
     assert!(w.shows("Step 2 of 3") && w.shows("Drops from Bunny in battleon"), "{:?}", w.texts);
@@ -277,9 +278,16 @@ fn make_my_own_asks_one_question_at_a_time() {
     }
     w.click("Back");
     assert_eq!(w.scripts.farm.page(), Page::Home);
+    // Saving read the library again; on a busy computer that can still be going on.
+    let start = std::time::Instant::now();
+    while w.shows("Loading the script library") && start.elapsed().as_secs() < 20 {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        w.frame(Vec::new());
+    }
     // From a goal the first question is already answered.
     w.click("Gold");
-    w.click("Make my own");
+    w.click("Bot Maker");
+    w.click("Templates");
     assert!(w.shows("Step 2 of 3") && w.shows("Which monsters?"), "{:?}", w.texts);
 }
 
@@ -607,4 +615,103 @@ fn run_in_farm_starts_an_unapproved_script_without_a_question() {
     assert_eq!(w.scripts.take_requests().len(), 1);
     w.click("Buyer Bot");
     assert_eq!(asks(&w), None, "{:?}", w.texts);
+}
+
+#[test]
+fn maker_checks_before_play_and_requires_the_listed_gold_buy() {
+    use grimlite_bot::script_library::chain::QuestChain;
+    let mut w = Window::new("maker-buy", &[]);
+    w.ctx
+        .options_mut(|o| o.max_passes = std::num::NonZeroUsize::MIN);
+    w.click("Bot Maker");
+    for (_, title, _, _) in grimlite_bot::maker::TILES {
+        assert!(w.shows(title), "no {title}");
+    }
+    w.click("A merge item");
+    w.click("Assault Pack");
+    assert!(w.shows("Before it starts"));
+    let at = w
+        .texts
+        .iter()
+        .find(|(t, _)| t == "Before it starts")
+        .unwrap()
+        .1
+        .center();
+    w.frame(vec![
+        egui::Event::PointerMoved(at),
+        egui::Event::MouseWheel {
+            phase: egui::TouchPhase::Move,
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0., -500.),
+            modifiers: egui::Modifiers::NONE,
+        },
+    ]);
+    w.frames(25);
+    assert!(w.shows("Total gold") && w.shows("Up to 5000"));
+    w.click("Check");
+    assert!(w.scripts.take_requests().is_empty());
+    w.click("Start");
+    assert!(w.scripts.take_requests().is_empty());
+    w.click("Allow these buys for this bot");
+    w.click("Start");
+    let requests = w.scripts.take_requests();
+    let [
+        ScriptsRequest::Run {
+            path,
+            raw,
+            options: None,
+        },
+    ] = &requests[..]
+    else {
+        panic!("one reviewed run")
+    };
+    assert_eq!(
+        path.parent().unwrap(),
+        w.dir.join(MY_SCRIPTS_DIR).join("Merges")
+    );
+    assert_eq!(std::fs::read_to_string(path).unwrap(), *raw);
+    assert!(QuestChain::parse(raw).unwrap().compile().is_ok());
+}
+
+#[test]
+fn maker_shared_preview_is_consumed_once_and_cancel_does_nothing() {
+    let mut w = Window::new("maker-shared", &[]);
+    w.ctx
+        .options_mut(|o| o.max_passes = std::num::NonZeroUsize::MIN);
+    w.scripts.fixture_maker("files");
+    w.frames(4);
+    assert!(w.shows("Allow once") && w.scripts.take_requests().is_empty());
+    w.click("Don't run");
+    assert!(w.scripts.take_requests().is_empty() && !w.shows("Allow once"));
+    w.scripts.fixture_maker("files");
+    w.frames(4);
+    w.click("Allow once");
+    assert_eq!(w.scripts.take_requests().len(), 1);
+    w.click("Back");
+    assert!(!w.shows("Allow once"));
+    assert!(w.scripts.take_requests().is_empty());
+}
+
+#[test]
+fn maker_copies_the_complete_long_code() {
+    let mut w = Window::new("maker-code", &[]);
+    w.scripts.fixture_maker("share");
+    w.frames(30);
+    w.click("Copy code");
+    let code = w.copied.take().unwrap();
+    assert!(code.len() > 200);
+    let c = grimlite_bot::maker::decode(&code).unwrap();
+    assert_eq!(c.name, "Assault Pack");
+    assert_eq!(c.farm.unwrap().steps.len(), 2);
+}
+
+#[test]
+fn maker_clicking_a_sentence_opens_its_editor_before_the_next_step() {
+    let mut w = Window::new("maker-row", &[]);
+    w.scripts.fixture_maker("plan");
+    w.frames(5);
+    w.click("Fight Undead Mage");
+    assert!(w.top_of("Change this step").unwrap() < w.top_of("Merge Assault Pack").unwrap());
+    w.click("Done");
+    assert!(!w.shows("Change this step"));
 }

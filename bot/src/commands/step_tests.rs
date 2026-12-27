@@ -1,7 +1,7 @@
 //! Imported Grimoire steps, from the file and its approval through the real runner.
 use crate::Bot;
 use crate::capture::PacketSink;
-use crate::gbot::BotConfig;
+use crate::gbot::{BotCommand, BotConfig};
 use crate::host::{BotError, FlashArg, FlashHost};
 use crate::script_library::{
     census, gate,
@@ -112,6 +112,8 @@ struct Game {
     calls: Mutex<Vec<(String, Vec<FlashArg>)>>,
     packets: Mutex<Vec<(Instant, bool, String)>>,
     polls: AtomicUsize,
+    /// The bank is not downloaded yet, as right after a login.
+    no_bank_yet: std::sync::atomic::AtomicBool,
 }
 
 impl Game {
@@ -146,10 +148,24 @@ impl FlashHost for Game {
     fn call(&self, name: &str, args: &[FlashArg]) -> Result<String, BotError> {
         self.calls.lock().push((name.into(), args.to_vec()));
         use FlashArg::*;
+        if self.no_bank_yet.load(Ordering::Relaxed) {
+            match (name, args) {
+                ("callGameFunction0", [String(f), ..]) if f == "getBank" => self.no_bank_yet.store(false, Ordering::Relaxed),
+                ("getGameObject", [String(p)]) if p.starts_with("world.bankinfo") => return Ok("[]".into()),
+                ("hasBankItem", _) => return Ok("false".into()),
+                _ => {}
+            }
+        }
         Ok(match (name, args) {
             ("getAurasValue", [Bool(false), String(aura)]) if aura == "Fire" => "1",
             ("getAurasValue", _) => "0",
-            ("getGameObject", [String(p)]) if p == "world.myAvatar.items" => r#"[{"sName":"Axe"}]"#,
+            ("getGameObject", [String(p)]) if p == "world.myAvatar.items" => {
+                let bought = !self.args("buyItemQty").is_empty();
+                let potions = if bought { 5 } else { 4 };
+                return Ok(format!(
+                    r#"[{{"sName":"Axe"}},{{"ItemID":7,"CharItemID":70,"sName":"Potion","iQty":{potions},"iStk":5}},{{"ItemID":8,"CharItemID":80,"sName":"Full Flask","iQty":3,"iStk":3}},{{"ItemID":9,"CharItemID":90,"sName":"Test Ink","iQty":1,"iStk":100}}]"#
+                ));
+            }
             ("getGameObject", [String(p)]) if p == "world.bankinfo.items" => r#"[{"sName":"Bow"}]"#,
             ("hasItem", [String(s), ..])
                 if s == "Bow" && self.polls.fetch_add(1, Ordering::Relaxed) > 0 =>
@@ -157,8 +173,12 @@ impl FlashHost for Game {
                 "true"
             }
             ("hasBankItem", [String(s), ..]) if s == "Axe" => "true",
+            ("hasTempItem", [String(s), ..]) if s == "Fire Essence" => "true",
             // The game never takes this one out of the bag.
             ("hasItem", [String(s), ..]) if s == "Stubborn Junk" => "true",
+            ("isMonsterAvailable", [String(m)]) if m == "Imp" => "true",
+            // Quest 5755 is ready after the second kill.
+            ("canCompleteQuest", [Number(id)]) if *id == 5755.0 && self.args("attackMonster").len() >= 2 => "true",
             ("isShopLoaded", _) if !self.args("loadShop").is_empty() => "true",
             _ => "",
         }
@@ -316,7 +336,7 @@ fn packetlist_off_toggle_delay_and_script_stop() {
             wait.clone(),
             repeat(1, "second", 1),
             repeat(0, "", 0),
-            wait.clone(),
+            wait,
             repeat(2, "last", 1),
             stop(),
         ],
@@ -514,6 +534,109 @@ fn an_open_blocked_shop_cannot_be_used_by_a_buy_without_an_id() {
     run.finish();
     assert!(run.log().contains(risk::blocked_shop(399).unwrap().reason));
     assert!(run.game.args("buyItemQtyById").is_empty());
+}
+
+#[test]
+fn kill_for_a_quest_goes_on_until_the_quest_is_ready() {
+    let run = Run::new();
+    let kill = json!({"$type":"CmdKillFor","Monster":"Imp","ItemName":"","Quantity":"","QuestId":"5755","AfterKills":1});
+    run.start(&[kill, stop()], false);
+    run.finish();
+    assert_eq!(run.game.args("attackMonster").len(), 2, "{}", run.log());
+}
+
+#[test]
+fn an_item_a_hunt_waits_for_is_picked_up_without_a_drops_entry() {
+    let hunt = |quest_id, is_temp| crate::gbot::BotConfig {
+        commands: vec![crate::gbot::BotCommand::KillFor {
+            monster: "*".into(),
+            item_name: "Fang, Star's Hope".into(),
+            quantity: "1,1".into(),
+            is_temp,
+            hunt: false,
+            quest_id,
+        }],
+        ..Default::default()
+    };
+    assert!(super::hunted_by_a_step(&hunt(0, false), "star's hope"));
+    assert!(!super::hunted_by_a_step(&hunt(0, false), "Bone"));
+    assert!(!super::hunted_by_a_step(&hunt(0, true), "Fang"), "temp items need no pick-up");
+    assert!(!super::hunted_by_a_step(&hunt(5755, false), "Fang"), "the quest decides, not the item");
+}
+
+#[test]
+fn a_purchase_with_no_shop_open_says_so() {
+    let run = Run::new();
+    run.start(&[json!({"$type":"CmdBuyFast","ItemName":"Elixir"}), stop()], true);
+    run.finish();
+    let why = "Not bought: no shop is open. Open the shop that sells Elixir before you start this script.";
+    assert!(run.log().contains(why), "{}", run.log());
+}
+
+/// The bag of the test game always holds one Test Ink, as when a craft takes one while a buy
+/// brings one. Only the game's own answer tells the good buy from the failed one.
+#[test]
+fn a_buy_the_game_confirms_is_good_even_when_the_count_stays_the_same() {
+    for (success, reported) in [(1, false), (0, true)] {
+        let run = Run::new();
+        *run.bot.state.shop.write() = Some(crate::state::ShopInfo {
+            id: 5,
+            items: vec![crate::state::ShopItem {
+                item_id: 9,
+                name: "Test Ink".into(),
+                qty: 1,
+                max_stack: 100,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        run.start(&[json!({"$type":"CmdBuy","ItemName":"Test Ink"}), stop()], true);
+        until(|| !run.game.args("buyItemQty").is_empty());
+        let answer = format!(
+            r#"{{"t":"xt","b":{{"r":-1,"o":{{"cmd":"buyItem","ItemID":9,"bitSuccess":{success}}}}}}}"#
+        );
+        let _ = run.bot.capture.process(answer.as_bytes(), false);
+        run.finish();
+        assert_eq!(run.log().contains("Not bought"), reported, "{}", run.log());
+    }
+}
+
+#[test]
+fn a_purchase_is_counted_in_the_games_own_bag() {
+    let run = Run::new();
+    let sold = |item_id, name: &str, max_stack| crate::state::ShopItem {
+        item_id,
+        name: name.into(),
+        qty: 1,
+        max_stack,
+        ..Default::default()
+    };
+    *run.bot.state.shop.write() = Some(crate::state::ShopInfo {
+        id: 5,
+        items: vec![sold(7, "Potion", 5), sold(8, "Full Flask", 3)],
+        ..Default::default()
+    });
+    run.start(
+        &[
+            json!({"$type":"CmdBuy","ItemName":"Potion"}),
+            json!({"$type":"CmdBuy","ItemName":"Full Flask"}),
+            stop(),
+        ],
+        true,
+    );
+    run.finish();
+    assert_eq!(run.bot.state.item_qty(7, "Potion", false), 5);
+    assert!(!run.log().contains("Not bought"), "{}", run.log());
+    let full = "Nothing to buy: you already hold 3 Full Flask, and one stack holds 3.";
+    assert!(run.log().contains(full), "{}", run.log());
+}
+
+#[test]
+fn an_item_that_is_not_in_the_bag_is_named_when_equip_fails() {
+    let run = Run::new();
+    run.start(&[json!({"$type":"CmdEquip","ItemName":"Crossbow"}), stop()], true);
+    run.finish();
+    assert!(run.log().contains("Not equipped: Crossbow is not in your bag."), "{}", run.log());
 }
 
 #[test]
@@ -788,4 +911,106 @@ fn a_bank_list_stops_after_two_misses_and_when_a_new_run_starts() {
         assert!(started.elapsed() < Duration::from_secs(2));
     });
     assert_eq!(run.game.args("transferToInv").len(), 1);
+}
+
+/// Live, 20261226: the server does not take a jump to "Blank" in a fight. The monster went on
+/// hitting and every trip was refused, so a script stood in the wrong map until it was stopped.
+#[test]
+fn a_trip_in_a_fight_goes_through_the_entrance_first() {
+    let run = Run::new();
+    *run.bot.state.map_cells.write() = ["Wait", "Blank", "Enter", "r10"].map(String::from).to_vec();
+    {
+        let mut p = run.bot.state.player.write();
+        (p.state, p.cell, p.pad) = (2, "r10".into(), "Left".into());
+    }
+    assert_eq!(super::way_out(&run.bot), "Enter");
+    run.start(&[json!({"$type":"CmdJoin","Map":"forest","Cell":"Enter","Pad":"Spawn"}), stop()], false);
+    until(|| !run.game.args("moveToCell").is_empty());
+    // The server ends the fight on a jump to a real room.
+    run.bot.state.player.write().state = 1;
+    until(|| !run.game.args("joinMap").is_empty());
+    run.bot.stop_bot();
+    let moves = run.game.args("moveToCell");
+    assert!(matches!(&moves[0][0], FlashArg::String(c) if c == "Enter"), "{:?}", moves[0]);
+    assert!(!moves.iter().any(|m| matches!(&m[0], FlashArg::String(c) if c == "Blank")));
+
+    // A map with no entrance: the room the character is in ends the fight as well.
+    *run.bot.state.map_cells.write() = vec!["Blank".into(), "r10".into()];
+    assert_eq!(super::way_out(&run.bot), "r10");
+    run.bot.state.player.write().cell = "Blank".into();
+    assert_eq!(super::way_out(&run.bot), "Enter");
+}
+
+/// Live, 20261226: right after a login, "take Paint out of the bank" said Paint was not in the
+/// bank. The game had not downloaded the bank, and until then it answers no to everything.
+#[test]
+fn bank_steps_download_the_bank_first() {
+    let out = json!({"$type":"CmdBankTransfer","ItemName":"Axe","TransferFromBank":true});
+    let swap = json!({"$type":"Item.CmdBankSwap, Grimoire","BankItemName":"Bow","InventoryItemName":"Axe"});
+    let ask = json!({"$type":"Misc.Statements.CmdInBank, Grimoire","Value1":"Axe","Value2":"1","Tag":"Item"});
+    for (step, says_no) in [(out, "not in your bank"), (swap, "not in your bank"), (ask, "nothing")] {
+        let run = Run::new();
+        run.game.no_bank_yet.store(true, Ordering::Relaxed);
+        run.start(&[step, stop()], true);
+        run.finish();
+        assert_eq!(run.game.args("callGameFunction0").len(), 1);
+        assert!(!run.log().contains(says_no), "{}", run.log());
+    }
+}
+
+/// Live, 20261226: an ordinary item is called Fire Essence as well, so the chain looked for the
+/// quest's 15 in the bag and fought on forever. The game's own quest data says where they are.
+#[test]
+fn a_quest_part_is_counted_where_the_game_keeps_it() {
+    let run = Run::new();
+    let chain = crate::script_library::chain::QuestChain::parse(
+        r#"{"format":"beastquest-chain","version":2,"name":"Fire","steps":[
+        {"quest":102,"map":"town","monsters":["Imp"],"item":"Fire Essence","count":15}]}"#,
+    )
+    .unwrap()
+    .compile()
+    .unwrap();
+    let hunt = chain.config.commands.iter().position(|c| matches!(c, BotCommand::KillFor { .. })).unwrap();
+    run.bot.runner.load_plan("Fire".into(), chain.config.clone(), Arc::new(chain.plan.clone()));
+    let kills = |is_temp: Option<bool>| {
+        if let Some(is_temp) = is_temp {
+            run.bot.state.quests.write().insert(102, crate::state::QuestInfo {
+                id: 102,
+                name: "Fire Endurance".into(),
+                accepted: true,
+                reqs: vec![crate::state::QuestReq { item_id: 496, name: "Fire Essence".into(), required: 15, is_temp }],
+            });
+        }
+        let flash = run.bot.flash().unwrap();
+        let running = std::sync::atomic::AtomicBool::new(true);
+        let before = run.game.args("attackMonster").len();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let end = Instant::now() + Duration::from_secs(3);
+                while run.game.args("attackMonster").len() == before && Instant::now() < end && running.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                running.store(false, Ordering::Relaxed);
+            });
+            let mut ctx = super::CommandContext {
+                bot: &run.bot,
+                flash: &flash,
+                config: &mut chain.config.clone(),
+                idx: hunt,
+                vars: &mut Default::default(),
+                skill_cursor: &mut Default::default(),
+                active_skill_set: &mut Default::default(),
+                call_stack: &mut Default::default(),
+                grant: None,
+                current_bot_dir: &mut Default::default(),
+                running: &running,
+                username: "Hero".into(),
+            };
+            super::execute_command(&mut ctx, &chain.config.commands[hunt]);
+            running.store(false, Ordering::Relaxed);
+        });
+        run.game.args("attackMonster").len() - before
+    };
+    assert!(kills(None) > 0, "without the quest's data the bag is what it knows");
+    assert_eq!(kills(Some(true)), 0, "the 15 are with the quest items");
 }

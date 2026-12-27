@@ -23,6 +23,11 @@ passed is part of it. Stop ends any wait at once. The numbers live in `bot/src/e
 | Map item | 800 ms before, 1.5 s after. |
 | Drops | One request at a time, 1 s apart. A drop the game did not give is asked for again when the bag changes. |
 
+With `EnablePickup` on, an item that a "Kill for" or hunt step collects is picked up even when `Drops` leaves it out.
+
+A "Kill for" step with a `QuestId` over 0 kills until that quest can be turned in. Its item is then
+not looked at.
+
 A step that did not work says why in the Script log.
 
 Script helpers (`packet.send`) share the raw packet gap. Lua plugins and the Packet Sender window

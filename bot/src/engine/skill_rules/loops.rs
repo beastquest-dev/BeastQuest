@@ -54,14 +54,11 @@ pub struct MonotonicClock;
 
 impl Clock for MonotonicClock {
     fn now_ms(&self) -> u64 {
-        use std::sync::OnceLock;
-        use std::time::Instant;
-        static START: OnceLock<Instant> = OnceLock::new();
-        START.get_or_init(Instant::now).elapsed().as_millis() as u64
+        crate::clock::uptime().as_millis() as u64
     }
 
     fn sleep_ms(&self, ms: u64) {
-        std::thread::sleep(std::time::Duration::from_millis(ms));
+        crate::clock::sleep(std::time::Duration::from_millis(ms));
     }
 }
 

@@ -404,8 +404,8 @@ impl ScriptsWindow {
                 "Tools".into()
             },
             |ui| {
-                if ui.button("Make my own").clicked() {
-                    self.farm.go(farm::Page::Make);
+                if ui.button("Bot Maker").clicked() {
+                    self.farm.go(farm::Page::Maker);
                     ui.close();
                 }
                 if ui.button("New quest chain").clicked() {

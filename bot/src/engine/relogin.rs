@@ -92,9 +92,25 @@ pub struct Relogin {
     names: Arc<Mutex<Names>>,
     /// The server this tab was seen on last.
     last_server: Mutex<String>,
+    /// The character this tab was seen playing last. Kept in memory for [`crate::control::relogin_cmd`]
+    /// and never shown.
+    last_player: Mutex<String>,
+    /// A login asked for through AI Control is going on. `last_player` stands still meanwhile.
+    claimed: std::sync::atomic::AtomicBool,
+    /// How many logins this file has sent.
+    went_out: std::sync::atomic::AtomicU32,
     /// The proxy gate a test stands in for the app's. Without one every route is trusted.
     #[cfg(test)]
     gate: Mutex<Option<Arc<crate::privacy::Gate>>>,
+}
+
+/// One login asked for through AI Control, from its start to its end.
+pub(crate) struct Claim<'a>(&'a Relogin);
+
+impl Drop for Claim<'_> {
+    fn drop(&mut self) {
+        self.0.claimed.store(false, std::sync::atomic::Ordering::Release);
+    }
 }
 
 /// Every name a tab was seen playing as, and what else is cut from the words that are shown.
@@ -128,14 +144,45 @@ impl Relogin {
         self.see_server(bot);
     }
 
-    /// Remembers the server the tab is on. The game says one only while it is logged in.
+    /// Remembers the server the tab is on, and who plays there. The game says a server only while
+    /// it is logged in.
     pub(crate) fn see_server(&self, bot: &Bot) {
         bot.read_player(|p| {
             let (server, mut last) = (p.server.trim(), self.last_server.lock());
             if !server.is_empty() && *last != server {
                 *last = server.to_string();
             }
+            let (player, mut last) = (p.username.trim(), self.last_player.lock());
+            let claimed = self.claimed.load(std::sync::atomic::Ordering::Acquire);
+            if !server.is_empty() && !player.is_empty() && !claimed && *last != player {
+                *last = player.to_string();
+            }
         });
+    }
+
+    /// Takes the tab for one login asked for through AI Control. `None` while another has it.
+    pub(crate) fn claim(&self) -> Option<Claim<'_>> {
+        (!self.claimed.swap(true, std::sync::atomic::Ordering::AcqRel)).then_some(Claim(self))
+    }
+
+    /// The character this tab played last, if any since the app started.
+    pub(crate) fn last_player(&self) -> Option<String> {
+        Some(self.last_player.lock().clone()).filter(|p| !p.is_empty())
+    }
+
+    /// The server this tab was on last, if known.
+    pub(crate) fn last_server(&self) -> Option<String> {
+        Some(self.last_server.lock().clone()).filter(|s| !s.is_empty())
+    }
+
+    /// How many logins went out so far.
+    pub(crate) fn logins_sent(&self) -> u32 {
+        self.went_out.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Whether `why` is how the last counted try failed.
+    pub(crate) fn failed_with(&self, why: &str) -> bool {
+        self.tries.lock().last_why == why
     }
 
     pub(crate) fn set_game(&self, game: Option<Arc<dyn FlashHost>>) {
@@ -188,7 +235,7 @@ impl Relogin {
     }
 
     /// Why no further try is made, if so.
-    fn gives_up(&self) -> Option<String> {
+    pub(crate) fn gives_up(&self) -> Option<String> {
         let t = self.tries.lock();
         (t.failed >= TRIES).then(|| {
             format!("Could not log in again after {TRIES} tries. The last one: {}.", t.last_why.trim_end_matches('.'))
@@ -491,25 +538,25 @@ thread_local! {
 
 /// Waits `length` (asked again each time, so it may grow), ending early with `false` once
 /// `go_on` says no.
-fn wait_while(go_on: &dyn Fn() -> bool, mut length: impl FnMut() -> Duration) -> bool {
-    let start = Instant::now();
+pub(crate) fn wait_while(go_on: &dyn Fn() -> bool, mut length: impl FnMut() -> Duration) -> bool {
+    let start = crate::clock::now();
     loop {
         if !go_on() {
             return false;
         }
         let whole = length();
-        let left = paced(whole).saturating_sub(start.elapsed());
+        let left = paced(whole).saturating_sub(crate::clock::since(start));
         if left.is_zero() {
             #[cfg(test)]
             WAITED.with_borrow_mut(|w| w.push(whole));
             return true;
         }
-        std::thread::sleep(left.min(Duration::from_millis(50)));
+        crate::clock::sleep(left.min(Duration::from_millis(50)));
     }
 }
 
 /// Polls `done` every half second for at most `limit`. `None` once `go_on` says no.
-fn poll(go_on: &dyn Fn() -> bool, limit: Duration, mut done: impl FnMut() -> bool) -> Option<bool> {
+pub(crate) fn poll(go_on: &dyn Fn() -> bool, limit: Duration, mut done: impl FnMut() -> bool) -> Option<bool> {
     let half = Duration::from_millis(500);
     for _ in 0..limit.as_millis() / half.as_millis() {
         if !go_on() {
@@ -525,6 +572,17 @@ fn poll(go_on: &dyn Fn() -> bool, limit: Duration, mut done: impl FnMut() -> boo
     go_on().then_some(false)
 }
 
+/// Which failed try ends [`bring_back_by`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EndsOn {
+    /// The last of [`TRIES`].
+    UsedUp,
+    /// One the server refused.
+    Refusal,
+    /// Any.
+    First,
+}
+
 /// Brings a run back into the game after it was left: waits and tries by the shared rule until
 /// it is in, `go_on` says no, or the tries are used up. Joins only `server`, or with an empty
 /// name the server joined last. `settle` is the script's own wait after a login.
@@ -535,7 +593,7 @@ pub fn bring_back(
     go_on: &dyn Fn() -> bool,
     permit: &Permit,
 ) -> Return {
-    bring_back_by(bot, server, settle, go_on, permit, false)
+    bring_back_by(bot, server, settle, go_on, permit, EndsOn::UsedUp)
 }
 
 /// [`bring_back`], but a login the server refuses ends it at once, with no second try.
@@ -546,7 +604,19 @@ pub fn bring_back_unless_refused(
     go_on: &dyn Fn() -> bool,
     permit: &Permit,
 ) -> Return {
-    bring_back_by(bot, server, settle, go_on, permit, true)
+    bring_back_by(bot, server, settle, go_on, permit, EndsOn::Refusal)
+}
+
+/// [`bring_back`] with one try. A failed one is counted with the others, so calling this again
+/// and again stops after [`TRIES`] too.
+pub(crate) fn bring_back_once(
+    bot: &Arc<Bot>,
+    server: &str,
+    settle: Duration,
+    go_on: &dyn Fn() -> bool,
+    permit: &Permit,
+) -> Return {
+    bring_back_by(bot, server, settle, go_on, permit, EndsOn::First)
 }
 
 fn bring_back_by(
@@ -555,9 +625,9 @@ fn bring_back_by(
     settle: Duration,
     go_on: &dyn Fn() -> bool,
     permit: &Permit,
-    refusal_ends: bool,
+    ends_on: EndsOn,
 ) -> Return {
-    bot.relogin.note_left(Instant::now());
+    bot.relogin.note_left(crate::clock::now());
     bot.relogin.see_server(bot);
     // Counted over every try, so a route that keeps failing and clearing can't go on for ever.
     let mut route_waits = 0;
@@ -596,12 +666,18 @@ fn bring_back_by(
                 Login::Back => return Return::Back,
                 // Stop, a pause or a ban: the top of the loop tells which.
                 Login::Stopped => {}
-                Login::CutShort => bot.relogin.note_failed("The login was cut short".into()),
+                Login::CutShort => {
+                    let why = "The login was cut short";
+                    bot.relogin.note_failed(why.into());
+                    if ends_on == EndsOn::First {
+                        return Return::GaveUp(why.into());
+                    }
+                }
                 // Another character came back, or the run was ended.
                 Login::Failed(why) if permit.is_over() => return Return::GaveUp(why),
                 Login::Failed(why) => {
                     bot.relogin.note_failed(why.clone());
-                    if refused && refusal_ends {
+                    if ends_on == EndsOn::First || (refused && ends_on == EndsOn::Refusal) {
                         return Return::GaveUp(why);
                     }
                 }
@@ -636,7 +712,7 @@ pub(crate) fn server_join_refusal(answer: &str, server: &str) -> Option<String> 
     }
 }
 
-fn shown_server(server: &str) -> String {
+pub(crate) fn shown_server(server: &str) -> String {
     server.chars().filter(|c| !c.is_control()).take(40).collect()
 }
 
@@ -723,6 +799,7 @@ fn log_in_noting(bot: &Arc<Bot>, server: &str, settle: Duration, go_on: &dyn Fn(
         // The name read before the disconnect says nothing about who this login brings in.
         bot.state.player.write().username.clear();
         bot.relogin.login_goes_out();
+        bot.relogin.went_out.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         if !flash.call_bool("relogin", &[]).unwrap_or(false) {
             return fail("[AutoRelogin] Re-authentication failed (missing credentials or login screen)".into());
         }
@@ -785,7 +862,7 @@ fn log_in_noting(bot: &Arc<Bot>, server: &str, settle: Duration, go_on: &dyn Fn(
     if let Err(why) = character() {
         return fail(format!("[AutoRelogin] {why}"));
     }
-    bot.relogin.note_in(Instant::now());
+    bot.relogin.note_in(crate::clock::now());
 
     // 6. The script's own wait before it goes on.
     wait_while(go_on, || settle);

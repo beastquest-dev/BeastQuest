@@ -148,6 +148,8 @@ pub(super) fn prepare(
         .upload_pipelines
         .get_or_init(|| Pipelines::build(&shared.device))
         .as_ref()?;
+    // Compile before the first switch to drawn copies, off the copy path.
+    shared.copy_pipelines();
     Some(move |raw: &Texture| {
         let texture = if format == linear {
             raw.clone()

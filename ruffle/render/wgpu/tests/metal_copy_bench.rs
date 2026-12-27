@@ -6,10 +6,15 @@
 
 use std::time::{Duration, Instant};
 
-const SWITCH: &str = "RUFFLE_METAL_DRAW_TEXTURE_COPIES";
 const FRAMES: usize = 100;
-/// As in a busy fight (20261222 log): about 270 texture copies a frame, each between passes.
-const COPIES: usize = 270;
+/// Copies a frame, each between passes unless grouped: a quiet map, a town, about where the
+/// memory of the two is equal, and a busy fight.
+const COUNTS: [usize; 4] = [5, 50, 100, 250];
+/// Copies a frame and how many follow each pass, as in battleon (20261224 log).
+const GROUPED: (usize, usize) = (160, 4);
+/// Passes a command buffer, as in `segments`: each of them is recorded in full by a thread of
+/// its own.
+const SEGMENT: usize = 48;
 const DRAWS: usize = 4;
 const STAGE: (u32, u32) = (1920, 1080);
 
@@ -23,9 +28,20 @@ enum Kind {
     Whole,
 }
 
-/// One device with its own setting of the switch.
+unsafe extern "C" {
+    fn clock_gettime_nsec_np(clock: u32) -> u64;
+}
+
+/// CPU time of all of this process's threads, in ms.
+fn cpu_ms() -> f64 {
+    const CLOCK_PROCESS_CPUTIME_ID: u32 = 12;
+    // SAFETY: only reads a clock.
+    unsafe { clock_gettime_nsec_np(CLOCK_PROCESS_CPUTIME_ID) as f64 / 1e6 }
+}
+
+/// One device that draws or blits its copies.
 struct Side {
-    name: &'static str,
+    draw: bool,
     device: wgpu::Device,
     queue: wgpu::Queue,
     pipeline: wgpu::RenderPipeline,
@@ -36,10 +52,7 @@ struct Side {
 }
 
 impl Side {
-    fn new(blit: bool) -> Self {
-        // SAFETY: the tests here run one at a time (`--test-threads=1`), and nothing else is
-        // reading the environment yet.
-        unsafe { std::env::set_var(SWITCH, if blit { "0" } else { "1" }) };
+    fn new(draw: bool) -> Self {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::METAL,
             ..wgpu::InstanceDescriptor::new_without_display_handle()
@@ -100,11 +113,11 @@ impl Side {
             wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         );
         let side = Self {
-            name: if blit { "blit" } else { "drawn" },
+            draw,
             view: stage.create_view(&Default::default()),
             stage,
             backdrop: texture(STAGE, wgpu::TextureUsages::COPY_DST),
-            layers: (0..COPIES)
+            layers: (0..COUNTS[COUNTS.len() - 1])
                 .map(|i| {
                     let (_, size) = rect(i);
                     texture(size, wgpu::TextureUsages::COPY_DST)
@@ -114,39 +127,47 @@ impl Side {
             queue,
             pipeline,
         };
-        // The switch is read at the first copy.
         let draws = wgpu_core::aqw_metal_copy_draws();
-        side.frame(Kind::OwnTexture);
-        assert_eq!(wgpu_core::aqw_metal_copy_draws() == draws, blit);
+        side.frame(Kind::OwnTexture, 1, 1);
+        assert_eq!(wgpu_core::aqw_metal_copy_draws() - draws, u64::from(draw));
         side
     }
 
-    /// Encoding (record and finish) and then submit-to-done, in ms.
-    fn frame(&self, kind: Kind) -> (f64, f64) {
+    fn name(&self) -> &'static str {
+        if self.draw { "drawn" } else { "blit" }
+    }
+
+    /// Encoding (record and finish), then submit-to-done, then CPU time, in ms.
+    fn frame(&self, kind: Kind, copies: usize, group: usize) -> [f64; 3] {
+        // Read as the commands are recorded, which `finish` does.
+        wgpu::hal::metal::aqw_set_draw_texture_copies(self.draw);
+        let cpu = cpu_ms();
         let start = Instant::now();
         let mut encoder = self.device.create_command_encoder(&Default::default());
-        let copies = match kind {
-            Kind::Whole => COPIES / 10,
-            _ => COPIES,
-        };
+        let mut segments = Vec::new();
         for i in 0..copies {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &self.view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                ..Default::default()
-            });
-            pass.set_pipeline(&self.pipeline);
-            for _ in 0..DRAWS {
-                pass.draw(0..3, 0..1);
+            if i > 0 && i % SEGMENT == 0 {
+                let next = self.device.create_command_encoder(&Default::default());
+                segments.push(std::mem::replace(&mut encoder, next));
             }
-            drop(pass);
+            if i % group == 0 {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &self.view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    ..Default::default()
+                });
+                pass.set_pipeline(&self.pipeline);
+                for _ in 0..DRAWS {
+                    pass.draw(0..3, 0..1);
+                }
+            }
             let ((x, y), (width, height)) = rect(i);
             let origin = wgpu::Origin3d { x, y, z: 0 };
             let part = wgpu::Extent3d {
@@ -176,17 +197,25 @@ impl Side {
                 size,
             );
         }
-        let commands = encoder.finish();
+        segments.push(encoder);
+        let commands: Vec<_> = std::thread::scope(|scope| {
+            let threads: Vec<_> = segments
+                .into_iter()
+                .map(|segment| scope.spawn(|| segment.finish()))
+                .collect();
+            threads.into_iter().map(|t| t.join().unwrap()).collect()
+        });
         let encoding = start.elapsed();
         let submit = Instant::now();
-        self.queue.submit([commands]);
+        self.queue.submit(commands);
         self.device
             .poll(wgpu::PollType::wait_indefinitely())
             .unwrap();
-        (
+        [
             encoding.as_secs_f64() * 1000.0,
             submit.elapsed().as_secs_f64() * 1000.0,
-        )
+            cpu_ms() - cpu,
+        ]
     }
 }
 
@@ -204,30 +233,35 @@ fn rect(i: usize) -> ((u32, u32), (u32, u32)) {
 #[ignore = "a benchmark, about a minute"]
 fn copies_drawn_and_blitted() {
     // The two take turns frame by frame, so whatever else the Mac does falls on both alike.
-    let sides = [Side::new(true), Side::new(false)];
+    let sides = [Side::new(false), Side::new(true)];
     for kind in [Kind::OwnTexture, Kind::InPlace, Kind::Whole] {
-        let mut times = [(); 2].map(|_| (Vec::new(), Vec::new()));
-        for _ in 0..FRAMES {
-            for (side, times) in sides.iter().zip(&mut times) {
-                let start = Instant::now();
-                let (encoding, gpu) = side.frame(kind);
-                times.0.push(encoding);
-                times.1.push(gpu);
-                std::thread::sleep(Duration::from_millis(20).saturating_sub(start.elapsed()));
-            }
-        }
-        for (side, (mut encoding, mut gpu)) in sides.iter().zip(times) {
-            let mut at = |p: f64| {
-                [&mut encoding, &mut gpu].map(|times| {
-                    times.sort_by(f64::total_cmp);
-                    times[((times.len() - 1) as f64 * p) as usize]
-                })
+        for copies in COUNTS {
+            // A frame has a few whole-stage copies at most.
+            let copies = match kind {
+                Kind::Whole => copies.div_ceil(10),
+                _ => copies,
             };
-            let ([encoding, gpu], [encoding95, gpu95]) = (at(0.5), at(0.95));
-            eprintln!(
-                "{kind:?}, {}: encoding median {encoding:.2} p95 {encoding95:.2} ms, submit to done median {gpu:.2} p95 {gpu95:.2} ms",
-                side.name
-            );
+            let mut times = [(); 2].map(|_| [(); 3].map(|_| Vec::new()));
+            for _ in 0..FRAMES {
+                for (side, times) in sides.iter().zip(&mut times) {
+                    let start = Instant::now();
+                    for (times, time) in times.iter_mut().zip(side.frame(kind, copies, 1)) {
+                        times.push(time);
+                    }
+                    std::thread::sleep(Duration::from_millis(20).saturating_sub(start.elapsed()));
+                }
+            }
+            for (side, times) in sides.iter().zip(times) {
+                let [encoding, gpu, cpu] = times.map(|mut times| {
+                    times.sort_by(f64::total_cmp);
+                    let at = |p: f64| times[((times.len() - 1) as f64 * p) as usize];
+                    format!("{:.2} (p95 {:.2})", at(0.5), at(0.95))
+                });
+                eprintln!(
+                    "{kind:?} x{copies}, {}: encoding {encoding}, submit to done {gpu}, CPU {cpu} ms",
+                    side.name()
+                );
+            }
         }
     }
 }
@@ -235,13 +269,16 @@ fn copies_drawn_and_blitted() {
 /// The driver's memory belongs to the process, so each setting gets its own, twice, at the
 /// game's 24 frames a second.
 #[test]
-#[ignore = "a benchmark, about 40 seconds"]
+#[ignore = "a benchmark, about 90 seconds"]
 fn memory_drawn_and_blitted() {
     const CHILD: &str = "AQW_COPY_BENCH_CHILD";
     let Ok(child) = std::env::var(CHILD) else {
-        for child in [
-            "1own", "0own", "1place", "0place", "1own", "0own", "1place", "0place",
-        ] {
+        for child in COUNTS
+            .map(|copies| (copies, 1))
+            .into_iter()
+            .chain([GROUPED])
+            .flat_map(|(copies, group)| [0, 1, 0, 1].map(|draw| format!("{draw} {copies} {group}")))
+        {
             let status = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "memory_drawn_and_blitted"])
                 .args(["--ignored", "--nocapture"])
@@ -252,16 +289,15 @@ fn memory_drawn_and_blitted() {
         }
         return;
     };
-    let side = Side::new(child.starts_with('1'));
-    let kind = if child.ends_with("own") {
-        Kind::OwnTexture
-    } else {
-        Kind::InPlace
+    let numbers: Vec<usize> = child.split(' ').map(|n| n.parse().unwrap()).collect();
+    let [draw, copies, group] = numbers[..] else {
+        panic!("{child}");
     };
+    let side = Side::new(draw == 1);
     let start = Instant::now();
     while start.elapsed() < Duration::from_secs(4) {
         let frame = Instant::now();
-        side.frame(kind);
+        side.frame(Kind::OwnTexture, copies, group);
         std::thread::sleep(Duration::from_millis(41).saturating_sub(frame.elapsed()));
     }
     let output = std::process::Command::new("/usr/bin/footprint")
@@ -287,8 +323,8 @@ fn memory_drawn_and_blitted() {
         .unwrap_or_default()
         .trim();
     eprintln!(
-        "{kind:?}, {}: {total}, driver scratch {}, graphics {}",
-        side.name,
+        "x{copies} in groups of {group}, {}: {total}, driver scratch {}, graphics {}",
+        side.name(),
         first("Owned physical footprint (unmapped) (graphics)"),
         first("IOAccelerator (graphics)"),
     );

@@ -43,13 +43,19 @@ pub fn set_cache_dir(dir: PathBuf) {
     let _ = CUSTOM_CACHE_DIR.set(dir);
 }
 
-/// Persistent app data/cache directory (`BeastQuest`) across Desktop and Android.
+/// Persistent app data directory (`BeastQuest`) across Desktop and Android. macOS keeps the cache
+/// folder it always had. On Linux cleaners empty `~/.cache`, so saved accounts and hotkeys live
+/// in the data folder there.
 pub fn app_data_dir() -> PathBuf {
+    let system = if cfg!(target_os = "linux") {
+        dirs::data_dir().or_else(dirs::cache_dir)
+    } else {
+        dirs::cache_dir().or_else(dirs::data_dir)
+    };
     CUSTOM_CACHE_DIR
         .get()
         .cloned()
-        .or_else(dirs::cache_dir)
-        .or_else(dirs::data_dir)
+        .or(system)
         .unwrap_or_else(|| PathBuf::from("."))
         .join("BeastQuest")
 }
@@ -676,19 +682,21 @@ mod tests {
             o.lag_killer_image_rev = 3;
         });
 
-        let mut cfg = BotConfig::default();
-        cfg.infinite_attack_range = true;
-        cfg.provoke_monsters = true;
-        cfg.enemy_magnet = true;
-        cfg.lag_killer = true;
-        cfg.hide_players = true;
-        cfg.disable_animations = true;
-        cfg.skip_cutscenes = true;
-        cfg.walk_speed_enabled = true;
-        cfg.walk_speed = 20;
-        cfg.follow_check = true;
-        cfg.follow_name = "Master".to_string();
-        cfg.anti_counter = false;
+        let cfg = BotConfig {
+            infinite_attack_range: true,
+            provoke_monsters: true,
+            enemy_magnet: true,
+            lag_killer: true,
+            hide_players: true,
+            disable_animations: true,
+            skip_cutscenes: true,
+            walk_speed_enabled: true,
+            walk_speed: 20,
+            follow_check: true,
+            follow_name: "Master".to_string(),
+            anti_counter: false,
+            ..Default::default()
+        };
 
         let applied = store.sync_from_bot_config(&cfg);
         assert!(applied.infinite_range);
@@ -713,15 +721,19 @@ mod tests {
     fn sync_from_bot_config_replaces_previous_bot_options_on_new_load() {
         let store = OptionsStore::default();
 
-        let mut first = BotConfig::default();
-        first.lag_killer = true;
-        first.provoke_monsters = true;
-        first.walk_speed_enabled = true;
-        first.walk_speed = 24;
+        let first = BotConfig {
+            lag_killer: true,
+            provoke_monsters: true,
+            walk_speed_enabled: true,
+            walk_speed: 24,
+            ..Default::default()
+        };
         store.sync_from_bot_config(&first);
 
-        let mut second = BotConfig::default();
-        second.infinite_attack_range = true;
+        let second = BotConfig {
+            infinite_attack_range: true,
+            ..Default::default()
+        };
         let updated = store.sync_from_bot_config(&second);
 
         assert!(updated.infinite_range);

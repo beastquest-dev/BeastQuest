@@ -22,6 +22,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Whether a script needs the owner's approval to run and a grant to trade. Off for this release.
 /// It is not a setting: nothing on disk and nothing in the app changes it.
@@ -126,6 +127,15 @@ pub struct RunGrant {
     /// Whether this run was checked against the owner's approvals ([`asks`]). The scripts it
     /// starts follow the same rule, on whatever thread they start.
     asked: bool,
+    /// Shared by clones: they are the same run.
+    acs: std::sync::Arc<Acs>,
+}
+
+/// The run's AC allowance and the ACs it has asked the game to spend.
+#[derive(Debug, Default)]
+struct Acs {
+    allowance: AtomicU64,
+    spent: AtomicU64,
 }
 
 /// What the owner's "may trade" grant covers.
@@ -206,6 +216,67 @@ impl RunGrant {
         self.permit.as_ref().ok_or(Denied::Ended)?.ask(right, account_now)
     }
 
+    /// Refuses a chain's purchases and bank moves before its first step when the started run has
+    /// no right for one of them, or when one costs ACs and no AC allowance came with the run.
+    pub fn refuse_moves(
+        &self,
+        commands: &[crate::gbot::BotCommand],
+        account_now: &str,
+        ac_allowance: u64,
+    ) -> Result<(), String> {
+        self.check_moves(false, commands, account_now, ac_allowance)
+    }
+
+    pub(crate) fn check_moves(
+        &self,
+        class_run: bool,
+        commands: &[crate::gbot::BotCommand],
+        account_now: &str,
+        ac_allowance: u64,
+    ) -> Result<(), String> {
+        let mut acs = 0u64;
+        for (step, m) in crate::engine::chain_act::listing(commands) {
+            let (right, what) = if m.shop.is_some() {
+                (Right::Shop, "use shops")
+            } else {
+                (Right::Bank, "use the bank")
+            };
+            if self.ask(right, account_now).is_err()
+                || (!class_run && m.shop.is_some() && self.ask(Right::Trade, account_now).is_err())
+            {
+                return Err(format!(
+                    "Step {step} needs to {what}, and this run is not allowed to. Allow it to trade, then start again."
+                ));
+            }
+            // All the AC steps together, each at the most purchases it could take.
+            if m.ac {
+                let most = m
+                    .price
+                    .map(|p| p.saturating_mul(u64::from(m.count.unwrap_or(1))));
+                acs = acs.saturating_add(most.unwrap_or(u64::MAX));
+            }
+            if m.ac && (m.price.is_none() || acs > ac_allowance) {
+                return Err(format!(
+                    "Step {step} costs ACs for {}, and this run has no AC allowance that covers it.",
+                    m.item
+                ));
+            }
+        }
+        self.acs.allowance.store(ac_allowance, Ordering::Release);
+        Ok(())
+    }
+
+    /// ACs of the allowance this run has not sent yet. 0 until [`RunGrant::refuse_moves`] passed.
+    pub fn acs_left(&self) -> u64 {
+        let allowance = self.acs.allowance.load(Ordering::Acquire);
+        allowance.saturating_sub(self.acs.spent.load(Ordering::Acquire))
+    }
+
+    /// Counts ACs as spent from the moment the purchase is sent, answered or not.
+    pub fn acs_sent(&self, cost: u64) {
+        self.acs.spent.fetch_add(cost, Ordering::AcqRel);
+    }
+
     /// The run's permit, once started.
     pub fn permit(&self) -> Option<&Arc<Permit>> {
         self.permit.as_ref()
@@ -277,6 +348,7 @@ impl RunGrant {
             parent: Some(Arc::clone(parent)),
             above: self.above.clone(),
             asked: self.asked,
+            acs: Default::default(),
         })
     }
 
@@ -292,6 +364,7 @@ impl RunGrant {
             withheld: Rights::NONE,
             children: BTreeMap::new(),
             key: None,
+            acs: Default::default(),
         }
     }
 }
@@ -380,6 +453,7 @@ fn check_as(asked: bool, provenance: &Provenance, name: &str, state_path: &Path)
                 permit: None,
                 parent: None,
                 above: Vec::new(),
+                acs: Default::default(),
             })
         }
         Provenance::Unverified => Err(Refusal::Unverifiable(
@@ -412,6 +486,7 @@ fn check_as(asked: bool, provenance: &Provenance, name: &str, state_path: &Path)
                 permit: None,
                 parent: None,
                 above: Vec::new(),
+                acs: Default::default(),
             })
         }
     }

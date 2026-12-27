@@ -156,6 +156,8 @@ pub struct SignalCounts {
     pub gold_xp: u64,
     /// Quests accepted or turned in.
     pub quest_changes: u64,
+    /// The turn-ins among them.
+    pub turn_ins: u64,
     /// Drops and rewards that raised the goal item count (a purchase does not).
     pub goal_gains: u64,
 }
@@ -190,6 +192,7 @@ pub struct ProgressSignals {
     deaths: AtomicU64,
     gold_xp: AtomicU64,
     quest_changes: AtomicU64,
+    turn_ins: AtomicU64,
     goal_gains: AtomicU64,
     own_dead: AtomicBool,
     refusals: Mutex<VecDeque<Refusal>>,
@@ -200,6 +203,8 @@ pub struct ProgressSignals {
     /// Item ids just asked for in a buy, with when: an `addItems` for one of them within
     /// [`BUY_ANSWER_WINDOW`] is a purchase, not a drop.
     recent_buys: Mutex<VecDeque<(i32, Instant)>>,
+    /// How many buys of each item id the game confirmed.
+    confirmed_buys: Mutex<HashMap<i32, u64>>,
     /// When the player last hit each room monster.
     last_hit: Mutex<HashMap<i32, Instant>>,
     clock: RwLock<Clock>,
@@ -215,14 +220,16 @@ impl Default for ProgressSignals {
             deaths: AtomicU64::new(0),
             gold_xp: AtomicU64::new(0),
             quest_changes: AtomicU64::new(0),
+            turn_ins: AtomicU64::new(0),
             goal_gains: AtomicU64::new(0),
             own_dead: AtomicBool::new(false),
             refusals: Mutex::new(VecDeque::new()),
             goals: RwLock::new(GoalNames::default()),
             before: Mutex::new(None),
             recent_buys: Mutex::new(VecDeque::new()),
+            confirmed_buys: Mutex::new(HashMap::new()),
             last_hit: Mutex::new(HashMap::new()),
-            clock: RwLock::new(Arc::new(Instant::now)),
+            clock: RwLock::new(Arc::new(crate::clock::now)),
             texts: RwLock::new(
                 SERVER_TEXTS
                     .iter()
@@ -241,6 +248,7 @@ impl ProgressSignals {
             deaths: self.deaths.load(Ordering::Acquire),
             gold_xp: self.gold_xp.load(Ordering::Acquire),
             quest_changes: self.quest_changes.load(Ordering::Acquire),
+            turn_ins: self.turn_ins.load(Ordering::Acquire),
             goal_gains: self.goal_gains.load(Ordering::Acquire),
         }
     }
@@ -329,6 +337,11 @@ impl ProgressSignals {
                 + sum(&state.temp_inventory.read())
                 + sum(&state.bank.read()),
         )
+    }
+
+    /// How many buys of this item id the game has confirmed so far. Compare two readings.
+    pub fn confirmed_buys(&self, item: i32) -> u64 {
+        self.confirmed_buys.lock().get(&item).copied().unwrap_or(0)
     }
 
     fn note_buy(&self, item: i32) {
@@ -508,6 +521,9 @@ impl ProgressSignalsInterceptor {
                 let turn_in = c == shape::TURN_IN;
                 if (turn_in && ok != 0) || (!turn_in && ok == 1) {
                     s.quest_changes.fetch_add(1, Ordering::AcqRel);
+                    if turn_in {
+                        s.turn_ins.fetch_add(1, Ordering::AcqRel);
+                    }
                 } else {
                     let quest = int(o.get(shape::QUEST_ID)).unwrap_or(0) as i32;
                     s.push_refusal(Refusal::Quest { quest, turn_in });
@@ -518,6 +534,7 @@ impl ProgressSignalsInterceptor {
                 if let Some(item) = int(o.get(shape::ITEM_ID)) {
                     if int(o.get(shape::BUY_SUCCESS)).unwrap_or(0) == 1 {
                         s.note_buy(item as i32);
+                        *s.confirmed_buys.lock().entry(item as i32).or_default() += 1;
                     } else {
                         s.forget_buy(item as i32);
                     }
@@ -783,7 +800,7 @@ mod tests {
     fn the_pair_sits_on_both_sides_of_the_game_state() {
         let pipe = Pipe::new();
         assert_eq!(pipe.capture.interceptor_count(), 3);
-        assert!(BEFORE_STATE < -100 && AFTER_STATE > -100);
+        const { assert!(BEFORE_STATE < -100 && AFTER_STATE > -100) };
     }
 
     #[test]
@@ -951,10 +968,12 @@ mod tests {
         pipe.json(r#"{"cmd":"acceptQuest","QuestID":9,"bSuccess":1}"#);
         pipe.json(r#"{"cmd":"ccqr","QuestID":9,"bSuccess":1}"#);
         assert_eq!(pipe.signals.counts().quest_changes, 2);
+        assert_eq!(pipe.signals.counts().turn_ins, 1);
         pipe.json(r#"{"cmd":"ccqr","QuestID":9,"bSuccess":0,"msg":"Test Phrase: Progress Went Missing"}"#);
         pipe.json(r#"{"cmd":"acceptQuest","QuestID":4,"bSuccess":0,"msg":"TEST PHRASE: DONE ONCE ALREADY"}"#);
         pipe.feed("%xt%warning%-1%Test phrase: done once already!%");
         assert_eq!(pipe.signals.counts().quest_changes, 2);
+        assert_eq!(pipe.signals.counts().turn_ins, 1);
         assert_eq!(
             pipe.signals.drain_refusals(),
             vec![

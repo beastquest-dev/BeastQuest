@@ -2,6 +2,7 @@
 //! "See all", Search all and My files.
 use super::*;
 use crate::shell::icons::{self, Icon};
+use crate::system::this_computer;
 use crate::tools::templates::Task;
 use grimlite_bot::script_library::discovery::{ItemKind, Standing, file_name};
 
@@ -24,7 +25,7 @@ pub(super) struct Row {
     pub has_options: bool,
 }
 
-const NO_HELPER: &str = "C# scripts can't run on this Mac yet: their helper is missing.";
+const NO_HELPER: &str = this_computer!("C# scripts can't run on ", " yet: their helper is missing.");
 const BUSY: &str = "A script is running. Stop it to run another.";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -178,7 +179,7 @@ impl ScriptsWindow {
             }
             let all = format!("See all {}", thousands(i64::try_from(groups.len()).unwrap_or(i64::MAX)));
             let left: &[&str] = if groups.len() > 1 { &[&all] } else { &[] };
-            way = theme::link_row(ui, left, &["Make my own"]).map(|text| text == "Make my own");
+            way = theme::link_row(ui, left, &["Bot Maker"]).map(|text| text == "Bot Maker");
         });
         match way {
             Some(true) => {
@@ -188,7 +189,7 @@ impl ScriptsWindow {
                     Goal::Storylines | Goal::Dailies => self.templates.start(Task::Quests),
                     _ => self.templates.restart(),
                 }
-                self.farm.go(Page::Make);
+                self.farm.go(Page::Maker);
             }
             Some(false) => self.open_list(Scope::Goal(tile)),
             None => {}
@@ -252,7 +253,7 @@ impl ScriptsWindow {
         }
         self.refilter_if_needed();
         self.blocked_note(ui);
-        if self.farm.offer {
+        if self.farm.offer && self.only_bundled() {
             self.download_banner(ui);
         }
         let mut pressed = None;
@@ -270,7 +271,7 @@ impl ScriptsWindow {
         }
         if rows.is_empty() {
             theme::empty_state(ui, if scope == Scope::Mine && self.filter.query.trim().is_empty() {
-                "Nothing here yet. What you save from Make my own, or with Edit a copy, is listed here."
+                "Nothing here yet. What you save from Bot Maker, or with Edit a copy, is listed here."
             } else {
                 "Nothing matches. Try fewer or different words."
             });

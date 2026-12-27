@@ -740,6 +740,16 @@ impl ActiveRun {
         self.deaths.fetch_add(1, Ordering::AcqRel);
     }
 
+    /// Deaths noted so far in this run.
+    pub fn deaths(&self) -> u32 {
+        self.deaths.load(Ordering::Acquire)
+    }
+
+    /// Monster deaths the tab saw since this run started.
+    pub fn kills_so_far(&self, bot: &crate::Bot) -> u64 {
+        bot.state.kill_count().saturating_sub(self.kills0)
+    }
+
     pub fn note_relog(&self) {
         self.relogs.fetch_add(1, Ordering::AcqRel);
     }

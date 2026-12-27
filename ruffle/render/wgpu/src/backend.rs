@@ -38,7 +38,9 @@ use std::sync::Arc;
 use swf::Color;
 use tracing::instrument;
 use wgpu::SubmissionIndex;
-use wgpu_profiler::{GpuProfiler, GpuProfilerSettings};
+use crate::profiling::GpuProfiler;
+#[cfg(any(feature = "profile-with-tracy", feature = "render_debug_labels"))]
+use wgpu_profiler::GpuProfilerSettings;
 
 /// Creates a wgpu instance with Ruffle's required configuration.
 ///
@@ -113,6 +115,33 @@ pub fn adapter_memory(adapter: &wgpu::Adapter) -> Option<(u64, u64)> {
         }
         #[allow(unreachable_code)]
         None
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn geometry_chunk_bytes(default: u64, setting: Option<&str>) -> u64 {
+    match setting {
+        Some("1") => 1 << 20,
+        Some("2") => 2 << 20,
+        Some("4") => 4 << 20,
+        Some("8") => 8 << 20,
+        _ => default,
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn geometry_chunk_sizes() {
+    for default in [2 << 20, 8 << 20] {
+        for setting in [None, Some("0"), Some("bad")] {
+            assert_eq!(geometry_chunk_bytes(default, setting), default);
+        }
+        for mb in [1, 2, 4, 8] {
+            assert_eq!(
+                geometry_chunk_bytes(default, Some(&mb.to_string())),
+                mb << 20
+            );
+        }
     }
 }
 
@@ -222,7 +251,10 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
             })
             .unwrap_or_else(|| "n/a".to_string());
         let (pool_sizes, pool_textures, pool_bytes) = self.texture_pool.stats();
+        #[cfg(not(target_os = "macos"))]
         let (mesh_chunks, mesh_reserved, mesh_used) = self.mesh_arena.stats();
+        #[cfg(target_os = "macos")]
+        let (mesh_chunks, mesh_reserved, mesh_used, geometry) = self.mesh_arena.geometry_stats();
         let (uniform_chunks, uniform_reserved, uniform_used) = self.uniform_arena.stats();
         let (cab_sizes, cab_textures, cab_bytes) = self.offscreen_texture_pool.stats();
         let mut gradient_ramps = self.gradient_cache.live().to_string();
@@ -275,8 +307,21 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
             hal.render_pipelines.read(),
             hal.memory_allocations.read(),
         );
+        #[cfg(target_os = "macos")]
+        let gpu = {
+            // SAFETY: only reads cached adapter state and process counters.
+            let copies = unsafe { self.descriptors.adapter.as_hal::<wgpu::hal::api::Metal>() }
+                .map(|adapter| adapter.aqw_texture_copy_report())
+                .unwrap_or_default();
+            format!("{gpu}; {copies}; {geometry}")
+        };
+        // AQW build: what this renderer knows it holds, to set beside the adapter's own total.
+        let counted = (mesh_reserved + uniform_reserved + bitmap_bytes as u64 + pool_bytes
+            + cab_bytes) as f64
+            / MB
+            + lc_mb;
         format!(
-            "{meshes} shapes ({:.0} MB), {bitmaps} bitmaps ({:.0} MB; cacheAsBitmap {cabs}, {:.0} MB), shape buffers: {mesh_chunks} geometry chunks ({:.0}/{:.0} MB used), {uniform_chunks} uniform chunks ({:.1}/{:.0} MB), {gradient_ramps} gradient ramps, layer pool: {pool_textures} textures in {pool_sizes} sizes ({:.0} MB), cache pool: {cab_textures} textures in {cab_sizes} sizes ({:.0} MB), layer cache: {lc_pages} pages ({lc_mb:.0} MB, {lc_layers} layers); gpu allocator: {gpu}",
+            "counted {counted:.0} MB; {meshes} shapes ({:.0} MB), {bitmaps} bitmaps ({:.0} MB; cacheAsBitmap {cabs}, {:.0} MB), shape buffers: {mesh_chunks} geometry chunks ({:.0}/{:.0} MB used), {uniform_chunks} uniform chunks ({:.1}/{:.0} MB), {gradient_ramps} gradient ramps, layer pool: {pool_textures} textures in {pool_sizes} sizes ({:.0} MB), cache pool: {cab_textures} textures in {cab_sizes} sizes ({:.0} MB), layer cache: {lc_pages} pages ({lc_mb:.0} MB, {lc_layers} layers); gpu allocator: {gpu}",
             mesh_bytes as f64 / MB,
             bitmap_bytes as f64 / MB,
             cab_live_bytes as f64 / MB,
@@ -463,6 +508,7 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
         let transforms = Arc::new(DynamicTransforms::new(&descriptors));
         let active_frame = ActiveFrame::new(&descriptors, transforms.clone());
 
+        #[cfg(any(feature = "profile-with-tracy", feature = "render_debug_labels"))]
         let profiler_settings = GpuProfilerSettings {
             enable_timer_queries: cfg!(feature = "profile-with-tracy"),
             enable_debug_groups: cfg!(feature = "render_debug_labels"),
@@ -475,8 +521,10 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
             &descriptors.device,
             &descriptors.queue,
         )?;
-        #[cfg(not(feature = "profile-with-tracy"))]
+        #[cfg(all(feature = "render_debug_labels", not(feature = "profile-with-tracy")))]
         let profiler = GpuProfiler::new(&descriptors.device, profiler_settings)?;
+        #[cfg(not(any(feature = "profile-with-tracy", feature = "render_debug_labels")))]
+        let profiler = GpuProfiler;
         // Turu: `RUFFLE_GPU_TIMING` (see `gpu_timing`).
         let gpu_timer = crate::gpu_timing::GpuTimer::new(&descriptors);
 
@@ -485,10 +533,20 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
             crate::buffer_pool::record_adapter_tier(descriptors.adapter.get_info().device_type);
         let mesh_chunk_bytes = if std::env::var_os("RUFFLE_NO_SHARED_SHAPES").is_some() {
             4
-        } else if adapter_tier == crate::AdapterTier::Software {
-            2 << 20
         } else {
-            8 << 20
+            // AQW build: 2 MiB chunks on macOS too. A chunk is freed only when its last shape
+            // is, so big ones stayed reserved for a few long-lived shapes (72 MB for 3 MB used).
+            let bytes = if adapter_tier == crate::AdapterTier::Software || cfg!(target_os = "macos") {
+                2 << 20
+            } else {
+                8 << 20
+            };
+            #[cfg(target_os = "macos")]
+            let bytes = geometry_chunk_bytes(
+                bytes,
+                std::env::var("RUFFLE_GEOMETRY_CHUNK_MB").ok().as_deref(),
+            );
+            bytes
         };
         let uniform_chunk_bytes = if adapter_tier == crate::AdapterTier::Software {
             512 << 10
@@ -1675,6 +1733,8 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
         self.cab_recycler.end_frame(24, recycle_mb << 20);
         self.mesh_arena.end_frame();
         self.uniform_arena.end_frame();
+        #[cfg(target_os = "macos")]
+        crate::perf_counters::metal_copies::end_frame();
         self.profiler
             .end_frame()
             .expect("Frame should end successfully");
@@ -2283,7 +2343,7 @@ async fn request_device(
         | wgpu::Features::TEXTURE_COMPRESSION_BC
         | wgpu::Features::FLOAT32_FILTERABLE
         | wgpu::Features::PIPELINE_CACHE
-        | GpuProfiler::ALL_WGPU_TIMER_FEATURES;
+        | wgpu_profiler::GpuProfiler::ALL_WGPU_TIMER_FEATURES;
 
     features |= optional_features & adapter.features();
 

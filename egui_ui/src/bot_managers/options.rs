@@ -48,7 +48,7 @@ impl BotManagerWindow {
         dirty
     }
 
-    fn card_auto_relogin(&mut self, ui: &mut Ui, cfg: &mut BotConfig) -> bool {
+    fn card_auto_relogin(&self, ui: &mut Ui, cfg: &mut BotConfig) -> bool {
         let mut dirty = false;
         group_box(ui, "Auto Relogin", |ui| {
             ui.horizontal(|ui| {
@@ -241,7 +241,7 @@ impl BotManagerWindow {
         dirty
     }
 
-    fn card_bot_behavior(&mut self, ui: &mut Ui, cfg: &mut BotConfig) -> bool {
+    fn card_bot_behavior(&self, ui: &mut Ui, cfg: &mut BotConfig) -> bool {
         let mut dirty = false;
         group_box(ui, "Bot Behavior", |ui| {
             ui.horizontal(|ui| {

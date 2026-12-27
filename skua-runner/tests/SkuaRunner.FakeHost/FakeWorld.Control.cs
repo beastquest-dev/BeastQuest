@@ -43,7 +43,7 @@ public sealed partial class FakeWorld
         ["drops.reject"] = ("act", new[] { "name", "id" }),
         ["options.set"] = ("act", new[] { "infinite_range", "provoke_monsters", "enemy_magnet", "lag_killer", "hide_players", "disable_animations", "skip_cutscenes", "walk_speed_enabled", "walk_speed", "anti_counter", "fps" }),
         ["shop.load"] = ("shop", new[] { "id" }),
-        ["shop.buy"] = ("trade", new[] { "item", "qty", "shop_id" }),
+        ["shop.buy"] = ("trade", new[] { "item", "qty", "shop_id", "item_id", "shop_item_id" }),
         ["shop.sell"] = ("trade", new[] { "item" }),
         ["bank.deposit"] = ("bank", new[] { "items" }),
         ["bank.withdraw"] = ("bank", new[] { "items" }),
@@ -188,6 +188,9 @@ public sealed partial class FakeWorld
                     SetPlayerState(1);
                     return "true";
                 case "rest":
+                    Rests++;
+                    OnRest?.Invoke();
+                    return "true";
                 case "setSpawnPoint":
                 case "aggroMonsters":
                 case "equipPotion":
@@ -383,8 +386,8 @@ public sealed partial class FakeWorld
                 {
                     foreach ((string key, JsonNode? value) in p)
                         Options[key] = value?.DeepClone();
+                    return Options.DeepClone();
                 }
-                return Options.DeepClone();
             case "options.lite":
                 if (p["flags"] is not JsonObject flags && p["hide_monsters"] is null)
                     throw new FakeHostError("bad_request", "give `flags`, `hide_monsters` or both");
@@ -418,10 +421,17 @@ public sealed partial class FakeWorld
                 SentCommands.Enqueue($"{op} {p.ToJsonString()}");
                 return new JsonObject { ["sent"] = true };
             case "shop.load":
+                int shop = RequireInt(p, "id");
                 lock (_lock)
+                {
                     _shopLoaded = true;
-                return new JsonObject { ["id"] = RequireInt(p, "id") };
+                    ServeShop(shop);
+                }
+                return new JsonObject { ["id"] = shop };
             case "shop.buy":
+                BuyFromShop(p);
+                SentCommands.Enqueue($"{op} {p.ToJsonString()}");
+                return new JsonObject();
             case "shop.sell":
                 SentCommands.Enqueue($"{op} {p.ToJsonString()}");
                 return new JsonObject();

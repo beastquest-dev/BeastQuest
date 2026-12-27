@@ -287,6 +287,21 @@ impl EventInterceptor {
                     })
                 });
             }
+            // A monster's new stats. Only one shown alive is a respawn: one sent during the
+            // death itself must not report it twice.
+            "mtls" => {
+                let stat = |key: &str| o.get("o").and_then(|x| x.get(key)).and_then(Value::as_i64);
+                let alive = match stat("intHP") {
+                    Some(hp) => hp > 0,
+                    None => stat("intState").is_some_and(|s| s > 0),
+                };
+                if alive
+                    && let Some(id) = o.get("id").and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok()))
+                    && let Ok(id) = i32::try_from(id)
+                {
+                    self.dead_monsters.lock().remove(&id);
+                }
+            }
             "ct" => {
                 if let Some(mons) = o.get("m").and_then(Value::as_object) {
                     for (id, m) in mons {
@@ -404,6 +419,12 @@ impl Interceptor for EventInterceptor {
             return;
         }
         let text = message.content.trim();
+        // `%xt%respawnMon%<room>%<id>%`: it can die again, so its next death is news.
+        if let ["", "xt", "respawnMon", _, id, ""] = text.split('%').collect::<Vec<_>>()[..]
+            && let Ok(id) = id.parse::<i32>()
+        {
+            self.dead_monsters.lock().remove(&id);
+        }
         if text.starts_with('{') {
             if let Some(root) = message.parsed_json() {
                 self.on_json(root);
@@ -443,7 +464,7 @@ mod tests {
         let hub = Arc::new(EventHub::default());
         let got = collect(&hub, EventKind::Drop.bit());
         let state = Arc::new(GameState::default());
-        let ic = EventInterceptor::new(hub.clone(), state.clone());
+        let ic = EventInterceptor::new(hub, state.clone());
         let text = r#"{"t":"xt","b":{"r":-1,"o":{"cmd":"dropItem","items":{"7":{"ItemID":7,"sName":"Quest Gem","iQty":1,"bTemp":1},"8":{"ItemID":8,"sName":"Sword","iQty":1}}}}}"#;
         let mut m = MessageInfo::new(text);
         ic.intercept(&mut m, false);
@@ -481,7 +502,7 @@ mod tests {
     fn a_login_answer_reaches_nobody_with_its_details() {
         let hub = Arc::new(EventHub::default());
         let got = collect(&hub, EventKind::PacketIn.bit() | EventKind::PacketOut.bit());
-        let ic = EventInterceptor::new(hub.clone(), Arc::new(GameState::default()));
+        let ic = EventInterceptor::new(hub, Arc::new(GameState::default()));
         for text in [
             "%xt%loginResponse%-1%true%998877%TOPSECRET%hello%",
             "%xt%LoginResponse%-1%true%998877%TOPSECRET%hello%",
@@ -503,7 +524,7 @@ mod tests {
     fn a_kill_of_a_monster_that_is_not_here_is_ignored() {
         let hub = Arc::new(EventHub::default());
         let got = collect(&hub, EventKind::star_mask());
-        let ic = EventInterceptor::new(hub.clone(), Arc::new(GameState::default()));
+        let ic = EventInterceptor::new(hub, Arc::new(GameState::default()));
         for id in 0..500 {
             let text = format!(r#"{{"t":"xt","b":{{"r":-1,"o":{{"cmd":"ct","m":{{"{id}":{{"intHP":0}}}}}}}}}}"#);
             ic.intercept(&mut MessageInfo::new(&text), false);
@@ -516,7 +537,7 @@ mod tests {
     fn a_drop_event_lists_only_real_items_and_is_limited() {
         let hub = Arc::new(EventHub::default());
         let got = collect(&hub, EventKind::Drop.bit());
-        let ic = EventInterceptor::new(hub.clone(), Arc::new(GameState::default()));
+        let ic = EventInterceptor::new(hub, Arc::new(GameState::default()));
         let drop = |items: Value| {
             let text = json!({"t": "xt", "b": {"r": -1, "o": {"cmd": "dropItem", "items": items}}}).to_string();
             ic.intercept(&mut MessageInfo::new(&text), false);
@@ -538,6 +559,35 @@ mod tests {
         assert_eq!(drop(Value::Object(many)).len(), MAX_DROP_ITEMS);
     }
 
+    /// A respawned monster's death is reported again; stats sent while it is dead are not a respawn.
+    #[test]
+    fn a_respawned_monster_dies_again() {
+        let hub = Arc::new(EventHub::default());
+        let state = Arc::new(GameState::default());
+        state.monsters.write().push(crate::game::state::RoomMonster { mon_map_id: 3, name: "Slime".into(), ..Default::default() });
+        let got = collect(&hub, EventKind::MonsterKilled.bit());
+        let ic = EventInterceptor::new(hub, state);
+        let feed = |text: &str| {
+            ic.intercept(&mut MessageInfo::new(text), false);
+        };
+        let die = r#"{"t":"xt","b":{"r":-1,"o":{"cmd":"ct","m":{"3":{"intHP":0}}}}}"#;
+        feed(die);
+        // Stats of the dead monster: no second death.
+        feed(r#"{"t":"xt","b":{"r":-1,"o":{"cmd":"mtls","id":3,"o":{"intHP":0,"intState":0}}}}"#);
+        feed(die);
+        assert_eq!(got.lock().len(), 1);
+        // Either respawn notice, then one hit that kills it.
+        feed("%xt%respawnMon%-1%3%");
+        feed(die);
+        assert_eq!(got.lock().len(), 2);
+        feed(r#"{"t":"xt","b":{"r":-1,"o":{"cmd":"mtls","id":3,"o":{"intHP":100,"intState":1}}}}"#);
+        feed(die);
+        assert_eq!(got.lock().len(), 3);
+        feed(r#"{"t":"xt","b":{"r":-1,"o":{"cmd":"moveToArea"}}}"#);
+        feed(die);
+        assert_eq!(got.lock().len(), 4);
+    }
+
     /// Names in the game's own events pass the same cleaning as whole packets.
     #[test]
     fn names_in_events_are_cleaned() {
@@ -550,7 +600,7 @@ mod tests {
             ..Default::default()
         });
         let got = collect(&hub, EventKind::star_mask());
-        let ic = EventInterceptor::new(hub.clone(), state);
+        let ic = EventInterceptor::new(hub, state);
         for text in [
             r#"{"t":"xt","b":{"r":-1,"o":{"cmd":"moveToArea"}}}"#,
             r#"{"t":"xt","b":{"r":-1,"o":{"cmd":"ct","m":{"3":{"intHP":0}}}}}"#,
@@ -573,7 +623,7 @@ mod tests {
             ..Default::default()
         });
         let got = collect(&hub, EventKind::star_mask());
-        let ic = EventInterceptor::new(hub.clone(), state);
+        let ic = EventInterceptor::new(hub, state);
         let feed = |text: &str| {
             let mut m = MessageInfo::new(text);
             ic.intercept(&mut m, false);
@@ -599,7 +649,7 @@ mod tests {
         let hub = Arc::new(EventHub::default());
         let star = collect(&hub, EventKind::star_mask());
         let packets = collect(&hub, EventKind::PacketOut.bit());
-        let ic = EventInterceptor::new(hub.clone(), Arc::new(GameState::default()));
+        let ic = EventInterceptor::new(hub, Arc::new(GameState::default()));
         let mut m = MessageInfo::new("<pword><![CDATA[hunter2]]></pword>");
         ic.intercept(&mut m, true);
         assert!(star.lock().is_empty());

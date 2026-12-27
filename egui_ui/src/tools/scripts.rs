@@ -27,6 +27,7 @@ use super::chain_editor::ChainEditor;
 use super::drop_filter::DropFilterWindow;
 use super::library_updates::{self, UpdatesWindow};
 use super::templates::TemplatesWindow;
+use crate::system::THIS_COMPUTER;
 use crate::theme;
 use egui::{Color32, Context, RichText, ScrollArea, Sense, Ui};
 use grimlite_bot::Bot;
@@ -654,13 +655,13 @@ impl ScriptsWindow {
         theme::card(ui, "Script library", |ui| {
             let (headline, body) = if missing {
                 (
-                    "No scripts on this Mac yet",
+                    format!("No scripts on {THIS_COMPUTER} yet"),
                     "Scripts are written by other players and kept in public repositories. You \
                      choose which to download, and see each one's link and licence first.",
                 )
             } else {
                 (
-                    "The script library on this Mac could not be read",
+                    format!("The script library on {THIS_COMPUTER} could not be read"),
                     "Downloading a source again makes a new list. The list that could not be read \
                      is kept beside it, and so are your own scripts and any you edited.",
                 )
@@ -684,7 +685,7 @@ impl ScriptsWindow {
             }
             ui.add_space(crate::theme::Space::SM);
             if theme::secondary_button(ui, "Check again", [110.0, crate::theme::Space::CONTROL_H_COMPACT])
-                .on_hover_text("Look for the library on this Mac again")
+                .on_hover_text(format!("Look for the library on {THIS_COMPUTER} again"))
                 .clicked()
             {
                 let ctx = ui.ctx().clone();
@@ -728,7 +729,7 @@ impl ScriptsWindow {
         if self.browser.rows.is_empty() {
             ui.label(RichText::new("No matches in this view.").color(theme::Palette::TEXT_MUTED));
             if self.browser.browse.source.as_deref() == Some(MY_SCRIPTS_SOURCE) {
-                ui.label(RichText::new("What you save from Make my own, or with Edit a copy, is listed here.")
+                ui.label(RichText::new("What you save from Bot Maker, or with Edit a copy, is listed here.")
                     .small().color(theme::Palette::TEXT_MUTED));
             }
             if ui.button("See all scripts").clicked() {
@@ -961,7 +962,7 @@ impl ScriptsWindow {
         }
         let mut run_clicked = false;
         let cs_missing = (entry.format == ScriptFormat::SkuaCs)
-            .then(skua::skua_runner_missing)
+            .then(cs_missing)
             .flatten();
         let cs_running = skua::cs_running(&self.bot);
         let mut copy_clicked = false;
@@ -1065,7 +1066,7 @@ impl ScriptsWindow {
                 if options::local_has_options(&path, format)
                     && ui.button("Review before setting options").clicked()
                 {
-                    self.open_options_for(title.clone(), path.clone(), format);
+                    self.open_options_for(title, path.clone(), format);
                     return;
                 }
             } else {
@@ -1136,7 +1137,7 @@ impl ScriptsWindow {
 
         match cs_action {
             options::Action::Review => {
-                self.review_cs_for(title.clone(), path.clone(), false, true);
+                self.review_cs_for(title, path.clone(), false, true);
                 return;
             }
             options::Action::Trade(record, allow) => {
@@ -1218,10 +1219,7 @@ impl ScriptsWindow {
         }
         // The approvals may have changed on disk (another window, the control socket).
         self.refresh_permissions();
-        let report = match &req.path {
-            Some(p) => risk::analyze_gbot_from(&req.raw, p),
-            None => risk::analyze_gbot_text(&req.raw),
-        };
+        let report = review_report(&req.raw, req.path.as_deref());
         if let Some(reason) = report.blocked_reason() {
             self.status = Some((false, format!("Not run. {reason}")));
             return;
@@ -1384,6 +1382,10 @@ impl ScriptsWindow {
                 return;
             }
         };
+        self.begin_checked_text(title, path, raw, false);
+    }
+
+    fn begin_checked_text(&mut self, title: String, path: PathBuf, raw: String, maker_reviewed: bool) {
         if skua::skua_run_status(&self.bot).is_some_and(|r| r.running) {
             self.status = Some((false, "Not run: a C# script is running on this tab. Stop it first.".into()));
             return;
@@ -1414,6 +1416,10 @@ impl ScriptsWindow {
                 open_options: false,
                 run_untraded: false,
             });
+        } else if maker_reviewed && is_chain {
+            // Maker already showed the effective settings. A saved override would
+            // change the steps after review (including the one-round limit).
+            self.requests.push(ScriptsRequest::Run { path, raw, options: None });
         } else {
             let format = if is_chain { ScriptFormat::Chain } else { ScriptFormat::Gbot };
             self.start_local_or_prompt_options(title, path, raw, sha256, format);
@@ -1701,7 +1707,7 @@ impl ScriptsWindow {
         permit_trade: bool,
         read: Option<&LibraryRead>,
     ) {
-        if skua::skua_runner_missing().is_some() {
+        if cs_missing().is_some() {
             self.start_cs(path, &record, permit_trade, read);
             return;
         }
@@ -1724,7 +1730,7 @@ impl ScriptsWindow {
     }
 
     fn open_cs_options_modal(&mut self, title: String, path: PathBuf, record: CsRecord) {
-        if let Some(msg) = skua::skua_runner_missing() {
+        if let Some(msg) = cs_missing() {
             self.status = Some((false, msg));
             return;
         }
@@ -1804,12 +1810,11 @@ impl ScriptsWindow {
     fn confirm_cs(&mut self, record: &CsRecord, trade: Option<bool>, trust: Option<(Option<&LibraryRead>, &str)>) -> bool {
         // Another tab may have granted or revoked trading while this preview was open.
         self.refresh_permissions();
-        if let Some((now, asked)) = trust {
-            if !now.is_some_and(|now| self.state.trust_library(now, asked)) {
+        if let Some((now, asked)) = trust
+            && !now.is_some_and(|now| self.state.trust_library(now, asked)) {
                 self.status = Some((false, "Not run. A script in the library changed while you were being asked. Start it again to review it.".into()));
                 return false;
             }
-        }
         if trade == Some(true) {
             self.state.grant_trade_cs(record);
         } else {
@@ -1840,7 +1845,7 @@ impl ScriptsWindow {
     ) -> Option<skua::SkuaStart> {
         let CsCheck::Approved { may_trade, .. } = check_cs_with(&self.state, record, read) else { return None };
         let relogin = self.relogin_for.contains(&path);
-        Some(skua::SkuaStart { path, may_trade: may_trade && permit_trade, sha256: record.key.clone(), relogin })
+        Some(skua::SkuaStart { path, may_trade: may_trade && permit_trade, sha256: record.key.clone(), relogin, hold_back: grimlite_bot::control::permit::Rights::NONE, rest_below: None })
     }
 
     /// The first-run preview with a confirm.
@@ -2046,6 +2051,12 @@ fn loading(ui: &mut Ui) {
 }
 
 const RELOGIN_LABEL: &str = "Log in again and start over after a disconnect or when stuck";
+
+/// Why C# scripts can't run here, or `None` when they can. A system they are off on says so,
+/// not which parts to install.
+fn cs_missing() -> Option<String> {
+    grimlite_bot::control::launcher::CS_OFF.map(Into::into).or_else(skua::skua_runner_missing)
+}
 
 /// What the owner clicked on the C# run card.
 #[derive(Clone, Copy)]
@@ -2341,6 +2352,8 @@ fn expand_tabs(line: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
+// Each argument is a separate input; a struct would only rename them.
+#[allow(clippy::too_many_arguments)]
 fn show_local_detail_options(
     ui: &mut Ui,
     path: &PathBuf,
@@ -2409,10 +2422,34 @@ fn show_local_detail_options(
     }
 }
 
+/// The check for a loaded script. A quest chain is read as a chain, not as `.gbot` text.
+fn review_report(raw: &str, path: Option<&std::path::Path>) -> risk::ScriptReport {
+    match path {
+        Some(p) if ScriptFormat::of_my_file(p) == Some(ScriptFormat::Chain) => {
+            analyze_chain_text(raw)
+        }
+        Some(p) => risk::analyze_gbot_from(raw, p),
+        None => risk::analyze_gbot_text(raw),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_chain_waiting_for_approval_is_checked_as_a_chain() {
+        let chain = r#"{"format":"beastquest-chain","version":2,"name":"Potions",
+            "steps":[{"map":"battleon","action":{"kind":"buy","shop":5,"item":"Potion","price":100}}]}"#;
+        let report = review_report(chain, Some(std::path::Path::new("potions.bqchain")));
+        assert_eq!(report.blocked_reason(), None);
+        assert!(
+            report.trades.iter().any(|t| t.what.contains("Potion")),
+            "{:?}",
+            report.trades
+        );
+    }
 
     /// Waits for the folder read, then carries on the way the window's next frame would.
     fn settle(w: &mut ScriptsWindow) {
@@ -3482,7 +3519,7 @@ mod tests {
         assert!(!w.cs_start(cs.clone(), &record, true, None).unwrap().may_trade, "approval alone never trades");
         w.state.grant_trade(&p.key);
         assert!(w.cs_start(cs.clone(), &record, true, None).unwrap().may_trade);
-        let mut changed = record.clone();
+        let mut changed = record;
         changed.key = "0".repeat(64);
         assert!(w.cs_start(cs.clone(), &changed, true, None).is_none(), "the legacy grant is for one key");
 
@@ -3551,7 +3588,7 @@ mod tests {
             harness.run_steps(1);
         }
         harness.run_steps(2);
-        harness.get_by_label("No scripts on this Mac yet");
+        harness.get_by_label(&format!("No scripts on {THIS_COMPUTER} yet"));
         assert!(harness.query_by_label_contains("bun ").is_none(), "no developer command");
         assert!(harness.query_by_label_contains("design-home").is_none(), "no folder path");
         assert!(harness.query_by_label("Coming in this build").is_none());

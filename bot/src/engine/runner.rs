@@ -189,11 +189,15 @@ pub struct Checked {
 
 /// Who asked for a start.
 pub struct Starter<'a> {
+    /// One AIO class start only. Never stored with the loaded chain.
+    pub class: Option<&'a crate::aio::classes::ClassStart>,
     pub origin: RunOrigin,
     pub by: IssuedBy,
     /// Risky rights the one starting does not have: the run never gets them.
     pub withheld: Rights,
     /// Asked once more after the run has its permission, for a switch that can go off meanwhile.
+    // The type is written out once, where it is used; an alias would only move it.
+    #[allow(clippy::type_complexity)]
     pub still: Option<&'a dyn Fn(&Starting<'_>) -> Result<(), String>>,
 }
 
@@ -208,7 +212,7 @@ pub struct Starting<'a> {
 impl Starter<'_> {
     /// A start the owner stands behind: a button, a schedule, a remote.
     pub fn owner(origin: RunOrigin) -> Self {
-        Self { origin, by: IssuedBy::Owner, withheld: Rights::NONE, still: None }
+        Self { class: None, origin, by: IssuedBy::Owner, withheld: Rights::NONE, still: None }
     }
 }
 
@@ -236,6 +240,16 @@ pub struct BotRunner {
     grant: RwLock<Option<Arc<RunGrant>>>,
     /// Run ids, origins, how each run ended, and the saved run records.
     runs: Arc<RunTracker>,
+    /// Told about every step before and after it runs.
+    #[cfg(test)]
+    pub(crate) probe: RwLock<Option<Arc<dyn StepProbe>>>,
+}
+
+/// Watches a run step by step. `depth` counts the scripts loaded on top of the first.
+#[cfg(test)]
+pub(crate) trait StepProbe: Send + Sync {
+    fn before(&self, depth: usize, idx: usize, cmd: &crate::gbot::BotCommand);
+    fn after(&self, depth: usize, idx: usize, cmd: &crate::gbot::BotCommand, next: usize);
 }
 
 impl Default for BotRunner {
@@ -257,6 +271,8 @@ impl Default for BotRunner {
             load: Mutex::new(0),
             root: Mutex::new(None),
             runs: Arc::new(RunTracker::default()),
+            #[cfg(test)]
+            probe: RwLock::new(None),
         }
     }
 }
@@ -325,11 +341,11 @@ impl BotRunner {
     /// messages, shops, buys, sells and bank moves count too.
     pub fn loaded_report(&self) -> Result<crate::script_library::risk::ScriptReport, String> {
         use crate::script_library::risk;
-        let raw = self.config().to_gbot_json().map_err(|e| e.to_string())?;
-        Ok(match self.provenance() {
-            Provenance::Gbot { path: Some(p), .. } => risk::analyze_gbot_from(&raw, &p),
-            _ => risk::analyze_gbot_text(&raw),
-        })
+        let path = match self.provenance() {
+            Provenance::Gbot { path, .. } => path,
+            _ => None,
+        };
+        risk::analyze_config(&self.config(), path.as_deref()).map_err(|e| e.to_string())
     }
 
     /// Checks the loaded steps against the owner's approvals in `state_path`.
@@ -581,7 +597,7 @@ impl BotRunner {
     /// unless the same refusal was just recorded ([`crate::engine::run_record::RefusalGate`]).
     /// Returns the reason.
     pub fn refuse_start(&self, bot: &crate::Bot, start: RunStart, reason: String) -> String {
-        if let Some(record) = self.runs.refused(start, &reason, &bot.events, Instant::now(), SystemTime::now()) {
+        if let Some(record) = self.runs.refused(start, &reason, &bot.events, crate::clock::now(), SystemTime::now()) {
             save_record(bot, record, true);
         }
         reason
@@ -594,7 +610,7 @@ impl BotRunner {
         if let Some(prev) = self.runs.current().filter(|r| !r.is_closed()) {
             close_run(bot, &prev, (RunOutcome::Error, "The run ended without a recorded reason.".into()), true);
         }
-        let run = self.runs.begin(start, Instant::now(), SystemTime::now());
+        let run = self.runs.begin(start, crate::clock::now(), SystemTime::now());
         bot.script_options.begin_run(&run.run_id, &bot.options);
         run
     }
@@ -622,7 +638,9 @@ impl BotRunner {
             self.run_id.fetch_add(1, Ordering::AcqRel) + 1
         };
         let Checked { grant, name, mut config, plan, dir, path, generation } = checked;
-        let Starter { origin, by, withheld, still } = starter;
+        let Starter { origin, by, withheld, still, class } = starter;
+        let class_run = class.is_some();
+        let consumption = class.and_then(|start| start.consumption.clone());
         bot.relogin.begin_run(&bot);
         self.paused.store(false, Ordering::Release);
         self.index.store(0, Ordering::Release);
@@ -657,6 +675,30 @@ impl BotRunner {
                 .holding_back(withheld)
                 .start(&run.run_id, &bot.state.username_lower(), by, extra)
                 .map_err(|d| d.to_string())
+                .and_then(|grant| {
+                    let allowance = match class {
+                        Some(start) => match start.check(&config, &bot.state.username_lower(), withheld) {
+                            Ok(limit) => limit,
+                            Err(why) => {
+                                end_permit(&grant);
+                                return Err(why);
+                            }
+                        },
+                        None => plan.as_ref().map_or(0, |p| p.ac_allowance),
+                    };
+                    match grant.check_moves(
+                        class_run,
+                        &config.commands,
+                        &bot.state.username_lower(),
+                        allowance,
+                    ) {
+                        Ok(()) => Ok(grant),
+                        Err(why) => {
+                            end_permit(&grant);
+                            Err(why)
+                        }
+                    }
+                })
         } else {
             Err("The script changed while it was starting. Start it again.".to_string())
         };
@@ -672,9 +714,9 @@ impl BotRunner {
         let grant = match permitted {
             Ok(grant) => grant,
             Err(why) => {
-                bot.logs.push_script(&format!("Not started: {why}"));
+                bot.logs.push_script(format!("Not started: {why}"));
                 bot.logs.push_debug(format!("[Bot] Not started: {why}"));
-                let snap = bot.progress.start(&name, config.commands.len(), plan, Instant::now());
+                let snap = bot.progress.start(&name, config.commands.len(), plan, crate::clock::now());
                 bot.publish_progress(&snap);
                 bot.publish_progress(&bot.progress.fail(why.clone()));
                 close_run(&bot, &run, (RunOutcome::Refused, why.clone()), true);
@@ -689,7 +731,7 @@ impl BotRunner {
         // A drop filter in the script is in force while it runs.
         if let Err(e) = crate::drop_filter::set_script_drops(&bot, config.drop_filter.as_ref()) {
             bot.logs.push_debug(format!("[Bot] Not started: drop filter: {e}"));
-            let snap = bot.progress.start(&name, config.commands.len(), plan, Instant::now());
+            let snap = bot.progress.start(&name, config.commands.len(), plan, crate::clock::now());
             bot.publish_progress(&snap);
             let why = format!("The script was not started: its drop filter was refused. {e}");
             bot.publish_progress(&bot.progress.fail(why.clone()));
@@ -707,7 +749,7 @@ impl BotRunner {
                 &name,
                 config.commands.len(),
                 plan.clone(),
-                Instant::now(),
+                crate::clock::now(),
             );
             bot.progress
                 .set_goals(crate::progress::goal_items(&config, plan.as_deref()));
@@ -731,7 +773,7 @@ impl BotRunner {
             let w_paused = paused.clone();
             let w_run = run.clone();
             let w_step = step.clone();
-            let _ = std::thread::Builder::new()
+            let _ = crate::clock::Builder::new()
                 .name("beastquest-progress".into())
                 .spawn(move || {
                     while w_running.load(Ordering::Acquire) {
@@ -739,12 +781,12 @@ impl BotRunner {
                         if !w_running.load(Ordering::Acquire) {
                             break;
                         }
-                        let now = Instant::now();
+                        let now = crate::clock::now();
                         let paused_now = w_paused.load(Ordering::Acquire);
                         w_bot.progress.set_recovery(recovery_rules(&w_bot, &w_step));
                         if let Some(why) = w_bot.progress.recovery_overdue(now, paused_now) {
                             w_run.note_end(RunOutcome::StallGaveUp, why.clone());
-                            w_bot.logs.push_script(&format!("Stopped: {why}"));
+                            w_bot.logs.push_script(format!("Stopped: {why}"));
                             w_bot.logs.push_debug(format!("[Bot] Stopped: {why}"));
                             w_bot.publish_progress(&w_bot.progress.fail(why));
                             w_running.store(false, Ordering::SeqCst);
@@ -752,7 +794,7 @@ impl BotRunner {
                             break;
                         }
                         if let Some((rung, after_s)) = w_bot.progress.take_recovered() {
-                            w_bot.logs.push_script(&format!(
+                            w_bot.logs.push_script(format!(
                                 "Recovered: the run makes progress again after {}.",
                                 crate::progress::rung_words(rung)
                             ));
@@ -762,7 +804,7 @@ impl BotRunner {
                         }
                         // The whole-run watch: a stall is recovered from where that can help;
                         // else it stops a quest chain and warns a script.
-                        if let Some(stall) = w_bot.progress.watch(&Instant::now, &|| {
+                        if let Some(stall) = w_bot.progress.watch(&crate::clock::now, &|| {
                             crate::progress::Observation::read(&w_bot, paused_now)
                         }) {
                             let why = &stall.reason;
@@ -782,13 +824,13 @@ impl BotRunner {
                                 stalled_payload(&w_run.run_id, &stall.info, why, &scrub)
                             });
                             if stall.stops_run {
-                                w_bot.logs.push_script(&format!("Stopped: {why}"));
+                                w_bot.logs.push_script(format!("Stopped: {why}"));
                                 w_bot.logs.push_debug(format!("[Bot] Stopped: {why}"));
                                 w_running.store(false, Ordering::SeqCst);
                                 w_step.stop();
                                 break;
                             }
-                            w_bot.logs.push_script(&format!("No progress: {why}"));
+                            w_bot.logs.push_script(format!("No progress: {why}"));
                             w_bot.logs.push_debug(format!("[Bot] Stalled: {why}"));
                             if let Some(climb) = stall.recover {
                                 ask_recovery(&w_bot, &w_run, &w_step, climb, why);
@@ -810,7 +852,7 @@ impl BotRunner {
                         match tick {
                             crate::progress::Tick::Nothing => {}
                             crate::progress::Tick::Recover { climb, reason } => {
-                                w_bot.logs.push_script(&format!("No progress: {reason}"));
+                                w_bot.logs.push_script(format!("No progress: {reason}"));
                                 w_bot.logs.push_debug(format!("[Bot] Slow step: {reason}"));
                                 ask_recovery(&w_bot, &w_run, &w_step, climb, &reason);
                             }
@@ -822,7 +864,7 @@ impl BotRunner {
                             }
                             crate::progress::Tick::TimedOut(snap) => {
                                 if let Some(f) = &snap.failure {
-                                    w_bot.logs.push_script(&format!("Stopped: {f}"));
+                                    w_bot.logs.push_script(format!("Stopped: {f}"));
                                     w_bot.logs.push_debug(format!("[Bot] Stopped: {f}"));
                                 }
                                 w_run.note_end(
@@ -845,7 +887,7 @@ impl BotRunner {
             let d_bot = Arc::clone(&bot);
             let d_running = run_flag.clone();
             let d_paused = paused.clone();
-            let _ = std::thread::Builder::new()
+            let _ = crate::clock::Builder::new()
                 .name("grimlite-drops".into())
                 .spawn(move || {
                     while d_running.load(Ordering::Acquire) {
@@ -866,7 +908,7 @@ impl BotRunner {
             let b_bot = Arc::clone(&bot);
             let b_running = run_flag.clone();
             let b_paused = paused.clone();
-            let _ = std::thread::Builder::new()
+            let _ = crate::clock::Builder::new()
                 .name("grimlite-boosts".into())
                 .spawn(move || {
                     while b_running.load(Ordering::Acquire) {
@@ -881,7 +923,7 @@ impl BotRunner {
                 });
         }
 
-        let _ = std::thread::Builder::new()
+        let _ = crate::clock::Builder::new()
             .name("grimlite-runner".into())
             .spawn(move || {
                 // Whatever ends this thread, the run gets its `bot.stopped` and record once.
@@ -892,7 +934,7 @@ impl BotRunner {
                 ));
                 bot.events
                     .publish(crate::control::events::EventKind::BotStarted, || run.started_payload());
-                if !config.items.is_empty() && config.invent_on_start {
+                if !class_run && !config.items.is_empty() && config.invent_on_start {
                     if grant.ask(Right::Bank, &bot.state.username_lower()).is_ok() {
                         crate::commands::item::unbank_items(&bot, &config.items, Some(&run_flag));
                     } else {
@@ -907,8 +949,8 @@ impl BotRunner {
                 // Prioritize accepting all configured quests BEFORE spawning the background
                 // auto-quest turn-in loop or executing the first bot command (mirrors Grimlite-Li
                 // `initQuestList` startup barrier).
-                if run_flag.load(Ordering::Acquire) && !config.quests.is_empty() {
-                    if let Some(flash) = bot.flash() {
+                if run_flag.load(Ordering::Acquire) && !config.quests.is_empty()
+                    && let Some(flash) = bot.flash() {
                         crate::commands::quest::accept_all_quests_first(
                             &bot,
                             &flash,
@@ -916,7 +958,6 @@ impl BotRunner {
                             &config.quests,
                         );
                     }
-                }
 
                 // Spawn dedicated background Auto Quest List thread (mirrors Grimlite-Li `StartQuestList`).
                 // Uses `QuestCoordinator` so accepts always take priority over turn-ins and never
@@ -927,7 +968,7 @@ impl BotRunner {
                     let q_paused = paused.clone();
                     let q_run = run.clone();
                     let q_as = started_as.clone();
-                    let _ = std::thread::Builder::new()
+                    let _ = crate::clock::Builder::new()
                         .name("grimlite-quest-list".into())
                         .spawn(move || {
                             while q_running.load(Ordering::Acquire) {
@@ -1002,7 +1043,7 @@ impl BotRunner {
                         config.skip_delay_index_if = live.skip_delay_index_if;
                     }
                     while paused.load(Ordering::Acquire) && run_flag.load(Ordering::Acquire) {
-                        std::thread::sleep(Duration::from_millis(100));
+                        crate::clock::sleep(Duration::from_millis(100));
                     }
                     if !run_flag.load(Ordering::Acquire) {
                         break;
@@ -1036,7 +1077,7 @@ impl BotRunner {
                                 run.note_end(RunOutcome::LoginFailed, why.clone());
                                 // (A ban has stopped the run and said so already.)
                                 if run_flag.load(Ordering::Acquire) {
-                                    bot.logs.push_script(&format!("Stopped: {why}"));
+                                    bot.logs.push_script(format!("Stopped: {why}"));
                                     bot.logs.push_debug(format!("[Bot] Stopped: {why}"));
                                 }
                                 bot.publish_progress(&bot.progress.fail(why));
@@ -1057,7 +1098,7 @@ impl BotRunner {
 
                     // A recovery step the watch asked for, taken here between two steps.
                     step.clear_ask();
-                    if let Some(climb) = bot.progress.begin_recovery(Instant::now()) {
+                    if let Some(climb) = bot.progress.begin_recovery(crate::clock::now()) {
                         run.note_recovery();
                         match climb.rung {
                             RecoveryRung::Relog => match recover_by_relog(&bot, &run_flag, &current) {
@@ -1066,7 +1107,7 @@ impl BotRunner {
                                 Relog::Ended => {}
                                 Relog::Failed(outcome, why) => {
                                     run.note_end(outcome, why.clone());
-                                    bot.logs.push_script(&format!("Stopped: {why}"));
+                                    bot.logs.push_script(format!("Stopped: {why}"));
                                     bot.logs.push_debug(format!("[Bot] Stopped: {why}"));
                                     bot.publish_progress(&bot.progress.fail(why));
                                     run_flag.store(false, Ordering::Release);
@@ -1075,7 +1116,7 @@ impl BotRunner {
                             RecoveryRung::Rejoin => rejoin_map(&bot, &run_flag),
                             _ => reenter_room(&bot, &run_flag),
                         }
-                        bot.progress.end_recovery(Instant::now());
+                        bot.progress.end_recovery(crate::clock::now());
                         continue;
                     }
 
@@ -1083,7 +1124,7 @@ impl BotRunner {
                     let is_dead = bot.read_player(|p| p.max_hp > 0 && (!p.alive || p.hp <= 0));
                     if is_dead {
                         bot.logs.push_debug("[Bot] Player died — waiting to respawn...");
-                        bot.publish_progress(&bot.progress.respawning(Instant::now()));
+                        bot.publish_progress(&bot.progress.respawning(crate::clock::now()));
                         run.note_death();
                         let mut paused_provoke = false;
                         bot.options.update(|o| {
@@ -1125,7 +1166,7 @@ impl BotRunner {
                     }
 
                     let Some(flash) = bot.flash() else {
-                        std::thread::sleep(Duration::from_millis(200));
+                        crate::clock::sleep(Duration::from_millis(200));
                         continue;
                     };
 
@@ -1190,7 +1231,7 @@ impl BotRunner {
                     // The plan only describes the chain's own steps, not a script it loads.
                     let plan_here = plan.as_ref().filter(|_| call_stack.is_empty());
                     if call_stack.is_empty()
-                        && let Some(snap) = bot.progress.enter(idx, &cmd, Instant::now())
+                        && let Some(snap) = bot.progress.enter(idx, &cmd, crate::clock::now())
                     {
                         bot.publish_progress(&snap);
                     }
@@ -1199,11 +1240,15 @@ impl BotRunner {
                     }
                     // Asked at every use, so taking a right back ends it at once.
                     if let Some(why) = gate::trade_refusal(&cmd, resolved.as_deref(), idx + 1) {
-                        let right = right_for(&cmd, resolved.as_deref());
+                        let right = match &cmd {
+                            crate::gbot::BotCommand::ChainAct { action }
+                                if class_run && call_stack.is_empty() && action.shop().is_some() => Right::Shop,
+                            _ => right_for(&cmd, resolved.as_deref()),
+                        };
                         match current.ask(right, &bot.state.username_lower()) {
                             Ok(()) => {}
                             Err(Denied::NoAccount) => {
-                                std::thread::sleep(Duration::from_millis(100));
+                                crate::clock::sleep(Duration::from_millis(100));
                                 continue;
                             }
                             Err(denied) => {
@@ -1224,6 +1269,12 @@ impl BotRunner {
                     if let Some((item, have, need)) = hunt_goal(&bot, &cmd, &vars) {
                         run.see_goal(&bot, &item, have, need);
                     }
+                    #[cfg(test)]
+                    let depth = call_stack.len();
+                    #[cfg(test)]
+                    if let Some(probe) = bot.runner.probe.read().clone() {
+                        probe.before(depth, idx, &cmd);
+                    }
                     let next_idx = {
                         let mut ctx = CommandContext {
                             bot: &bot,
@@ -1239,11 +1290,29 @@ impl BotRunner {
                             running: step.flag(),
                             username: bot.read_player(|p| p.username.clone()),
                         };
-                        match imported {
-                            Some(step) => misc::execute_imported(&mut ctx, step),
-                            None => execute_command(&mut ctx, &cmd),
+                        if let Some(use_up) = &consumption
+                            && matches!(cmd, crate::gbot::BotCommand::CompleteQuest { .. }) {
+                            if let Err(why) = use_up.turn_in(&ctx, &cmd) {
+                                stop_denied(&bot, &run, &run_flag, RunOutcome::StoppedByRule, &why);
+                                break;
+                            }
+                            idx + 1
+                        } else {
+                            if let Some(use_up) = &consumption
+                                && let Err(why) = use_up.before(&ctx, &cmd) {
+                                stop_denied(&bot, &run, &run_flag, RunOutcome::StoppedByRule, &why);
+                                break;
+                            }
+                            match imported {
+                                Some(step) => misc::execute_imported(&mut ctx, step),
+                                None => execute_command(&mut ctx, &cmd),
+                            }
                         }
                     };
+                    #[cfg(test)]
+                    if let Some(probe) = bot.runner.probe.read().clone() {
+                        probe.after(depth, idx, &cmd, next_idx);
+                    }
                     // A step cut short for recovery is not a stop: a hunt, a trip or a quest step
                     // is done again after it.
                     let cut = step.was_cut()
@@ -1289,7 +1358,7 @@ impl BotRunner {
                         && let Err(reason) = verify_step(&bot, &flash, &run_flag, entry, check)
                     {
                         if run_flag.load(Ordering::Acquire) {
-                            bot.logs.push_script(&format!("Stopped: {reason}"));
+                            bot.logs.push_script(format!("Stopped: {reason}"));
                             bot.logs.push_debug(format!("[Bot] Stopped: {reason}"));
                             run.note_end(RunOutcome::StoppedByRule, reason.clone());
                             bot.publish_progress(&bot.progress.fail(reason));
@@ -1348,7 +1417,8 @@ impl BotRunner {
                     bot.options.sync_from_bot_config(&final_cfg);
                 }
                 bot.runner.free(my_run_id);
-                let may_bank = || grant.ask(Right::Bank, &bot.state.username_lower()).is_ok();
+                // Class grants cover explicit chain actions only, never a live edit to bank-on-stop.
+                let may_bank = || !class_run && grant.ask(Right::Bank, &bot.state.username_lower()).is_ok();
                 if !final_cfg.items.is_empty()
                     && final_cfg.bank_on_stop
                     && bot.is_logged_in()
@@ -1388,7 +1458,7 @@ impl BotRunner {
                             );
                         }
                     }
-                    std::thread::sleep(Duration::from_millis(2000));
+                    crate::clock::sleep(Duration::from_millis(2000));
                     if may_bank() {
                         crate::commands::item::bank_list(&bot, &final_cfg.items, my_run_id);
                     }
@@ -1504,7 +1574,7 @@ fn recovery_rules(bot: &Bot, step: &StepGate) -> crate::progress::RecoveryRules 
 /// Says which recovery step comes next and gets the runner out of the step it is on.
 fn ask_recovery(bot: &Bot, run: &ActiveRun, step: &StepGate, climb: crate::progress::Climb, why: &str) {
     let words = crate::progress::rung_words(climb.rung);
-    bot.logs.push_script(&format!("Recovery step {}: {words}.", climb.attempt));
+    bot.logs.push_script(format!("Recovery step {}: {words}.", climb.attempt));
     bot.logs.push_debug(format!("[Bot] Recovery step {}: {words}", climb.attempt));
     bot.events.publish(crate::control::events::EventKind::BotRecovery, || {
         let mut scrub = run.scrubber();
@@ -1528,12 +1598,12 @@ fn resume_after_relogin(bot: &Arc<Bot>, run: &ActiveRun, run_flag: &Arc<AtomicBo
 
 /// Waits up to `ms` for `done`, ending early when the run stops.
 fn wait_for(ms: u64, run_flag: &AtomicBool, done: impl Fn() -> bool) -> bool {
-    let end = Instant::now() + Duration::from_millis(ms);
+    let end = crate::clock::now() + Duration::from_millis(ms);
     while run_flag.load(Ordering::Acquire) {
         if done() {
             return true;
         }
-        if Instant::now() >= end {
+        if crate::clock::now() >= end {
             break;
         }
         sleep_interruptible(100, run_flag);
@@ -1590,7 +1660,7 @@ fn rejoin_map(bot: &Bot, run_flag: &AtomicBool) {
     if bot.read_player(|p| p.state == 2) {
         let _ = flash.call_bool(
             "moveToCell",
-            &[crate::host::FlashArg::from("Blank"), crate::host::FlashArg::from("Spawn")],
+            &[crate::host::FlashArg::from(crate::commands::way_out(bot).as_str()), crate::host::FlashArg::from("Spawn")],
         );
         wait_for(3000, run_flag, || bot.read_player(|p| p.state != 2));
         sleep_interruptible(1500, run_flag);
@@ -1610,7 +1680,7 @@ fn rejoin_map(bot: &Bot, run_flag: &AtomicBool) {
 }
 
 /// Room numbers from here up are asked for by number; lower ones are the game's public rooms.
-const FIRST_PRIVATE_ROOM: u32 = 1000;
+pub(crate) const FIRST_PRIVATE_ROOM: u32 = 1000;
 
 /// Joins `target` (`map-room`) and waits for that room to load.
 fn join_room(
@@ -1792,7 +1862,7 @@ impl RunTab {
             drops: self.state.drop_count(),
             scrub: end_scrub,
         };
-        if let Some(record) = self.tracker.finish(run, &end, &self.events, Instant::now(), SystemTime::now()) {
+        if let Some(record) = self.tracker.finish(run, &end, &self.events, crate::clock::now(), SystemTime::now()) {
             // An agent's option holds last until the run ends (a newer run keeps them).
             self.tracker.when_idle(|| {
                 self.options.release_all();
@@ -1812,7 +1882,7 @@ impl RunTab {
         }
     };
         if background {
-            if std::thread::Builder::new().name("beastquest-run-record".into()).spawn(save).is_err() {
+            if crate::clock::Builder::new().name("beastquest-run-record".into()).spawn(save).is_err() {
                 self.logs.push_debug("[Bot] The run record was not saved (no thread).");
             }
         } else {
@@ -1890,6 +1960,64 @@ fn hunt_goal(bot: &Bot, cmd: &crate::gbot::BotCommand, vars: &BotVars) -> Option
     Some((item.to_string(), i64::from(bot.state.item_qty(0, item, temp)), need))
 }
 
+/// The game refuses the turn-in of a quest with a choice of rewards until one is chosen. Said
+/// when the quest is accepted, before any time goes into its parts.
+fn reward_is_chosen(bot: &Bot, quest: i32) -> Result<(), String> {
+    let choices = bot.state.quest_choices.read().get(&quest).cloned().unwrap_or_default();
+    let open = bot.runner.config().commands.iter().any(|c| {
+        matches!(c, crate::gbot::BotCommand::CompleteQuest { quest_id, item_id, .. }
+            if *quest_id == quest && !choices.iter().any(|(id, _)| id == item_id))
+    });
+    if choices.is_empty() || !open {
+        return Ok(());
+    }
+    let mut names: Vec<_> = choices.into_iter().map(|(_, name)| name).collect();
+    names.sort();
+    names.dedup();
+    Err(format!(
+        "This quest gives one reward of your choice, and none is chosen. In Bot Maker, use the reward as your goal: {}.",
+        names.join(", ")
+    ))
+}
+
+/// The game lets a player take a quest it will not let them turn in: one whose earlier quests are
+/// not done, or one already done for today. Said when the quest is accepted, before any time goes
+/// into its parts. The game can be a moment behind after a turn-in, so it is asked for up to
+/// `patience`, well inside the time the whole step has: at the end of that the watchdog fails the
+/// step with its own words. Without an answer the quest is tried.
+fn quest_can_be_turned_in(
+    bot: &Bot,
+    flash: &crate::flash::Flash,
+    run_flag: &Arc<AtomicBool>,
+    quest: i32,
+    patience: Duration,
+) -> Result<(), String> {
+    let started = crate::clock::now();
+    loop {
+        let all = flash
+            .call_json::<serde_json::Value>("getQuestValues", &[crate::host::FlashArg::from(quest.to_string())])
+            .unwrap_or_default();
+        let is = |key: &str| all.get(quest.to_string()).and_then(|q| q.get(key)).and_then(serde_json::Value::as_bool);
+        let locked = is("unlocked") == Some(false);
+        if is("loaded") != Some(true) || !(locked || is("daily_done") == Some(true)) {
+            return Ok(());
+        }
+        if !run_flag.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        if crate::clock::since(started) >= patience {
+            let name = bot.state.quests.read().get(&quest).map(|q| q.name.clone()).filter(|n| !n.is_empty());
+            let name = name.map_or(format!("Quest {quest}"), |n| format!("{n} (quest {quest})"));
+            return Err(if locked {
+                format!("{name} is still locked for this character: the quests before it in its story are not done. The game would not take the turn-in, so nothing was farmed for it.")
+            } else {
+                format!("{name} was done already, and the game opens it again later (daily, weekly or monthly). Nothing was farmed for it.")
+            });
+        }
+        sleep_interruptible(150, run_flag);
+    }
+}
+
 /// Checks that a quest chain step did what it was for, waiting up to that phase's limit.
 /// Returns the plain-words reason when it did not.
 fn verify_step(
@@ -1916,16 +2044,20 @@ fn verify_step(
             .unwrap_or(true),
         Verify::Arrived(map) => bot.player_snapshot().map.eq_ignore_ascii_case(map),
     };
-    let started = Instant::now();
+    let started = crate::clock::now();
     loop {
         if holds() {
-            return Ok(());
+            return match check {
+                Verify::Accepted(q) => reward_is_chosen(bot, *q)
+                    .and_then(|()| quest_can_be_turned_in(bot, flash, run_flag, *q, (limit / 4).min(Duration::from_secs(3)))),
+                _ => Ok(()),
+            };
         }
         if !run_flag.load(Ordering::Acquire) {
             // Stopped by the owner: not a failure.
             return Ok(());
         }
-        if started.elapsed() >= limit {
+        if crate::clock::since(started) >= limit {
             return Err(crate::progress::verify_reason(check, entry, limit));
         }
         sleep_interruptible(150, run_flag);

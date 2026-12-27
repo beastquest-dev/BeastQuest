@@ -120,9 +120,11 @@ pub fn logs_dir() -> PathBuf {
             .join("Logs")
             .join("BeastQuest")
     }
+    // Linux keeps logs in the state folder, `~/.local/state`; other systems have none.
     #[cfg(not(target_os = "macos"))]
     {
-        dirs::data_local_dir()
+        dirs::state_dir()
+            .or_else(dirs::data_local_dir)
             .unwrap_or_else(|| PathBuf::from("."))
             .join("BeastQuest")
             .join("Logs")
@@ -745,9 +747,11 @@ mod tests {
         }
         #[cfg(target_os = "macos")]
         assert!(logs_dir().ends_with("Library/Logs/BeastQuest"));
+        #[cfg(target_os = "linux")]
+        assert_eq!(logs_dir(), dirs::state_dir().unwrap().join("BeastQuest/Logs"));
 
         let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        let mut stack = vec![src.clone()];
+        let mut stack = vec![src];
         let mut offenders = Vec::new();
         while let Some(dir) = stack.pop() {
             for entry in fs::read_dir(dir).unwrap().flatten() {

@@ -12,12 +12,12 @@ const WIKI_URL: &str = "http://aqwwiki.wikidot.com";
 const UPSTREAM_VERSION: &str = "0.7.1";
 
 const WHATS_NEW: &[&str] = &[
-    "New name, icon and obsidian and amber look.",
-    "Settings > Proxy: send game and web traffic through a SOCKS5 proxy.",
-    "Settings > Performance: CPU, memory and uptime.",
-    "The login screen shows the game's own release title.",
-    "Plainer menu names, with a hint on every control.",
-    "No automatic update check: About links to the releases page.",
+    "AIO Beast: tick your goals, press Start, and it plays them in order.",
+    "BeastQuest runs on Linux too.",
+    "Farm > Bot Maker: type what you want and it makes the bot.",
+    "Quest, item, drop and shop lists are built in.",
+    "Joining another map in the middle of a fight works.",
+    "Less work for your processor, idle and in busy towns.",
 ];
 
 const MENU_GUIDE: &[(&str, &str)] = &[
@@ -116,7 +116,7 @@ impl AboutWindow {
                         if ui
                             .button("Report a problem")
                             .on_hover_text(
-                                "Make a short report to post on GitHub. Asks before it collects anything",
+                                "Make a short report to post on our Discord or GitHub. Asks before it collects anything",
                             )
                             .clicked()
                         {

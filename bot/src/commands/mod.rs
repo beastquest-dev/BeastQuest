@@ -1,5 +1,6 @@
 //! Modular Grimlite-Li command executors mirroring `Grimoire/Botting/Commands/`.
 
+mod chain_shop;
 pub mod combat;
 pub mod item;
 pub mod map;
@@ -19,7 +20,7 @@ use crate::script_library::gate::RunGrant;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration};
 
 /// Shared execution context passed to every command handler (eliminates parameter sprawl).
 pub struct CommandContext<'a> {
@@ -48,6 +49,17 @@ impl<'a> CommandContext<'a> {
         crate::gbot::straight_quotes(&self.resolve(input)).into_owned()
     }
 
+    /// Where to look for the part this step of a quest chain is after, as the game says it.
+    pub fn part_is_temp(&self, item: &str, guess: bool) -> bool {
+        let plan = self.bot.runner.plan();
+        match plan.as_ref().and_then(|p| p.entry(self.idx)) {
+            Some(e) if e.quest > 0 && crate::gbot::same_name(&e.item, item) => {
+                self.bot.state.quest_part_is_temp(e.quest, item, guess)
+            }
+            _ => guess,
+        }
+    }
+
     pub fn is_running(&self) -> bool {
         self.running.load(Ordering::Acquire)
     }
@@ -70,7 +82,7 @@ impl<'a> CommandContext<'a> {
             return false;
         }
         while self.is_running() && self.bot.runner.is_paused() {
-            std::thread::sleep(Duration::from_millis(100));
+            crate::clock::sleep(Duration::from_millis(100));
         }
         self.is_running()
     }
@@ -78,7 +90,7 @@ impl<'a> CommandContext<'a> {
     pub fn sleep(&self, ms: u64) {
         sleep_interruptible(ms, self.running);
         while self.is_running() && self.bot.runner.is_paused() {
-            std::thread::sleep(Duration::from_millis(100));
+            crate::clock::sleep(Duration::from_millis(100));
         }
     }
 
@@ -88,13 +100,13 @@ impl<'a> CommandContext<'a> {
 
     /// Polls `pred` every `interval_ms` until it returns `true`, `timeout_ms` elapses, or bot stops.
     pub fn wait_until(&self, timeout_ms: u64, interval_ms: u64, mut pred: impl FnMut() -> bool) -> bool {
-        let start = Instant::now();
+        let start = crate::clock::now();
         let timeout = Duration::from_millis(timeout_ms);
         while self.is_running() {
             if pred() {
                 return true;
             }
-            if start.elapsed() >= timeout {
+            if crate::clock::since(start) >= timeout {
                 return false;
             }
             self.sleep(interval_ms.max(25));
@@ -125,15 +137,15 @@ impl<'a> CommandContext<'a> {
         }
     }
 
-    /// Exits combat by jumping to safe cell `Blank, Spawn` (used before `Join` map).
-    pub fn exit_combat_to_blank(&self, post_delay_ms: u64) {
+    /// Exits combat by going back to the map's entrance (used before joining a map).
+    pub fn exit_combat_to_entrance(&self, post_delay_ms: u64) {
         if !self.is_in_combat() {
             return;
         }
         let _ = self.flash.call_bool("cancelTarget", &[]);
         let _ = self
             .flash
-            .call_bool("moveToCell", &[FlashArg::from("Blank"), FlashArg::from("Spawn")]);
+            .call_bool("moveToCell", &[FlashArg::from(way_out(self.bot).as_str()), FlashArg::from("Spawn")]);
         self.wait_until(3000, 150, || !self.is_in_combat());
         if post_delay_ms > 0 {
             self.sleep(post_delay_ms);
@@ -141,11 +153,21 @@ impl<'a> CommandContext<'a> {
     }
 }
 
+/// The room to jump to so a fight ends: the entrance, or the room the character is in on a map
+/// without one. Never "Blank": the server does not take that jump, so the monster goes on
+/// hitting and every trip is refused (live, 20261226: forest, bonecastle and bludrut).
+pub(crate) fn way_out(bot: &Bot) -> String {
+    let cells = bot.state.map_cells.read();
+    let here = bot.read_player(|p| p.cell.clone());
+    let no_entrance = !cells.is_empty() && !cells.iter().any(|c| c.trim().eq_ignore_ascii_case("Enter"));
+    if no_entrance && !here.is_empty() && !here.eq_ignore_ascii_case("Blank") { here } else { "Enter".into() }
+}
+
 pub fn sleep_interruptible(ms: u64, running: &AtomicBool) {
     let mut slept = 0u64;
     while slept < ms && running.load(Ordering::Acquire) {
         let step = (ms - slept).min(50);
-        std::thread::sleep(Duration::from_millis(step));
+        crate::clock::sleep(Duration::from_millis(step));
         slept += step;
     }
 }
@@ -153,6 +175,18 @@ pub fn sleep_interruptible(ms: u64, running: &AtomicBool) {
 enum DropAction {
     Pickup { packet: String },
     Reject { id: i32, name: String },
+}
+
+/// Whether a hunt step of the script goes on until this item is in the bag. Its Drops list may
+/// leave the item out; without the pick-up that step would never end.
+fn hunted_by_a_step(config: &BotConfig, name: &str) -> bool {
+    config.commands.iter().any(|cmd| match cmd {
+        BotCommand::KillFor { item_name, is_temp: false, quest_id: 0, .. }
+        | BotCommand::ShortHunt { item_name, is_temp: false, .. } => {
+            item_name.split(',').any(|item| crate::gbot::same_name(item.trim(), name))
+        }
+        _ => false,
+    })
 }
 
 fn plan_drops(bot: &Bot, config: &BotConfig) -> Vec<DropAction> {
@@ -177,7 +211,8 @@ fn plan_drops(bot: &Bot, config: &BotConfig) -> Vec<DropAction> {
             let in_whitelist = config
                 .drops
                 .iter()
-                .any(|d| crate::gbot::same_name(d, &drop.name));
+                .any(|d| crate::gbot::same_name(d, &drop.name))
+                || hunted_by_a_step(config, &drop.name);
             let want_pickup = config.enable_pickup_all
                 || (config.enable_pickup_ac_tagged && drop.is_ac)
                 || (config.enable_pickup && in_whitelist);
@@ -200,7 +235,7 @@ fn plan_drops(bot: &Bot, config: &BotConfig) -> Vec<DropAction> {
     wanted.sort_unstable();
     let waiting: Vec<i32> = bot.state.drop_list().iter().map(|d| d.id).collect();
     if !wanted.is_empty()
-        && let Some(id) = bot.drop_governor.ask(&wanted, &waiting, crate::drop_filter::bag(bot), crate::drop_filter::file_delay(bot), Instant::now())
+        && let Some(id) = bot.drop_governor.ask(&wanted, &waiting, crate::drop_filter::bag(bot), crate::drop_filter::file_delay(bot), crate::clock::now())
     {
         actions.push(DropAction::Pickup {
             packet: format!("%xt%zm%getDrop%{room_id}%{id}%"),
@@ -265,6 +300,7 @@ pub fn execute_command(ctx: &mut CommandContext<'_>, cmd: &BotCommand) -> usize 
         | BotCommand::Yulgar => map::execute(ctx, cmd),
 
         // Item
+        BotCommand::ChainAct { .. } => chain_shop::execute(ctx, cmd),
         BotCommand::GetDrop { .. }
         | BotCommand::LoadShop { .. }
         | BotCommand::Buy { .. }

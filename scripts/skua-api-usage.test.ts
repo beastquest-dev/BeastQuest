@@ -7,7 +7,7 @@
  */
 
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -131,6 +131,16 @@ describe.skipIf(!dotnet)("the compiler pass", () => {
   }, 60_000);
 });
 
+/** macOS can keep a remote session out of Documents, though the folder is there. */
+function readable(folder: string): boolean {
+  try {
+    readdirSync(folder);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 describe("docs/skua-api/SPEC.md", () => {
   test("has no em dashes and no home folder paths", () => {
     const spec = readFileSync(SPEC, "utf8");
@@ -139,7 +149,7 @@ describe("docs/skua-api/SPEC.md", () => {
   });
 
   // Another copy of the library gives other counts, so only the copy the spec was made from is checked.
-  const same = dotnet && existsSync(DEFAULT_SCRIPTS) && scriptsDigest(DEFAULT_SCRIPTS) === digestOf(readFileSync(SPEC, "utf8"));
+  const same = dotnet && readable(DEFAULT_SCRIPTS) && scriptsDigest(DEFAULT_SCRIPTS) === digestOf(readFileSync(SPEC, "utf8"));
   test.skipIf(!same)("matches the counts of the local script library", async () => {
     const run = Bun.spawn(["bun", join(import.meta.dir, "skua-api-usage.ts")], { stdout: "pipe", stderr: "pipe" });
     const [out, err, code] = await Promise.all([new Response(run.stdout).text(), new Response(run.stderr).text(), run.exited]);
