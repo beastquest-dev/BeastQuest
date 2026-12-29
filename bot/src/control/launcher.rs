@@ -501,6 +501,9 @@ fn end_state(outcome: RunOutcome, asked_to_stop: bool) -> SkuaRunState {
     }
 }
 
+// Save All Logs reads the tabs on every system; it lives where Windows builds it too.
+pub use super::log_export::{LogSnapshot, TabLog, tab_logs};
+
 /// The desktop app's launcher (installed with `skua::install_launcher`).
 pub struct HelperLauncher {
     server: Weak<ControlServer>,
@@ -527,6 +530,7 @@ pub struct HelperLauncher {
 impl HelperLauncher {
     pub fn new(server: &Arc<ControlServer>, config: LauncherConfig) -> Arc<Self> {
         let registry = server.host().registry.clone();
+        super::log_export::register_tabs(&registry);
         let launcher = Arc::new_cyclic(|me| Self {
             me: me.clone(),
             starting: Default::default(),

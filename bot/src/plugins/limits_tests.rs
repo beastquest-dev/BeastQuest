@@ -297,13 +297,32 @@ fn large_packets_do_not_pile_up() {
     let big = "x".repeat(1024 * 1024);
     for _ in 0..40 {
         bot.plugins.intercept(&mut MessageInfo::new(&big), false);
-    }
-    {
         let loaded = bot.plugins.loaded.read();
         let packets = &loaded.values().next().expect("loaded").packets;
         assert!(packets.bytes.load(Ordering::Acquire) <= MAX_QUEUED_BYTES);
         assert!(packets.queued.load(Ordering::Acquire) < 40);
-        assert!(packets.skipped.load(Ordering::Acquire) > 0);
+    }
+    // 40 MiB were offered against a 16 MiB queue, so some were skipped. The worker clears the
+    // count each time it takes a packet and logs what it cleared, so how fast it runs decides
+    // where the count is: look in both, waiting for the log line rather than a moment.
+    let reported = || {
+        bot.logs
+            .debug_snapshot()
+            .lines
+            .iter()
+            .any(|line| line.contains("fell behind the packets: skipped"))
+    };
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    loop {
+        let waiting = {
+            let loaded = bot.plugins.loaded.read();
+            loaded.values().next().expect("loaded").packets.skipped.load(Ordering::Acquire)
+        };
+        if waiting > 0 || reported() {
+            break;
+        }
+        assert!(std::time::Instant::now() < end, "no packet was skipped");
+        std::thread::sleep(std::time::Duration::from_millis(20));
     }
     bot.shutdown();
 }

@@ -114,6 +114,8 @@ struct Game {
     polls: AtomicUsize,
     /// The bank is not downloaded yet, as right after a login.
     no_bank_yet: std::sync::atomic::AtomicBool,
+    /// The game says the player is AFK.
+    afk: std::sync::atomic::AtomicBool,
 }
 
 impl Game {
@@ -180,6 +182,9 @@ impl FlashHost for Game {
             // Quest 5755 is ready after the second kill.
             ("canCompleteQuest", [Number(id)]) if *id == 5755.0 && self.args("attackMonster").len() >= 2 => "true",
             ("isShopLoaded", _) if !self.args("loadShop").is_empty() => "true",
+            // The host's code for a screen with nothing to log out from.
+            ("logout", _) => "no-logout",
+            ("IsAfk", _) if self.afk.load(Ordering::Relaxed) => "true",
             _ => "",
         }
         .into())
@@ -1013,4 +1018,36 @@ fn a_quest_part_is_counted_where_the_game_keeps_it() {
     };
     assert!(kills(None) > 0, "without the quest's data the bag is what it knows");
     assert_eq!(kills(Some(true)), 0, "the 15 are with the quest items");
+}
+
+/// A logout step the game cannot carry out says why in the script log.
+#[test]
+fn a_logout_step_the_game_refuses_says_why() {
+    let run = Run::new();
+    run.start(&[json!({"$type":"Grimoire.Botting.Commands.Misc.CmdLogout, Grimoire"}), stop()], false);
+    run.finish();
+    assert_eq!(run.game.args("logout").len(), 1);
+    assert!(run.log().contains("the game has no logout to call on this screen"), "{}", run.log());
+}
+
+/// The game stays AFK and has nothing to log out from: the AFK relogin asks again every 1.5 s
+/// as before, but says it could not log out once for the spell, not once per try.
+#[test]
+fn an_afk_logout_the_game_refuses_is_said_once_per_spell() {
+    let run = Run::new();
+    run.game.afk.store(true, Ordering::Relaxed);
+    let raw = script(&[json!({"$type":"CmdDelay","Delay":100})]);
+    run.bot.load_gbot_str("afk.gbot", &raw).unwrap();
+    let mut config = run.bot.runner.config();
+    config.auto_relogin = true;
+    config.auto_relogin_any = true;
+    run.bot.runner.update_config(config);
+    let mut state = ScriptsState::new_empty();
+    state.approve(&risk::analyze_gbot_text(&raw).approval_key);
+    state.save(&run.dir.join("state.json")).unwrap();
+    run.bot.try_start_bot().unwrap();
+    until(|| run.game.args("logout").len() >= 3);
+    run.bot.stop_bot();
+    let said = run.bot.logs.script_lines().iter().filter(|l| l.contains("Could not log out")).count();
+    assert_eq!(said, 1, "{}", run.log());
 }

@@ -133,9 +133,8 @@ impl ScriptsWindow {
         let when_reason = pick.reason().unwrap_or(("Last time".into(), false));
         let row = match pick_idx {
             Some(idx) => self.entry_row(lib, idx),
-            None => Row { title: pick_name.clone(), reason: None, detail: String::new(), blocked: None, has_options: false },
+            None => Row { title: pick_name.clone(), reason: None, detail: String::new(), blocked: None, has_options: false, profile: None },
         };
-        let has_options = row.has_options;
         let (when, bad) = when_reason;
         if let Some(why) = &row.blocked {
             note(ui, why);
@@ -146,8 +145,8 @@ impl ScriptsWindow {
             strip(ui, 40.0, |ui| {
                 let size = [92.0, Space::CONTROL_H];
                 again = theme::primary_button_enabled(ui, row.blocked.is_none(), "Run again", size).clicked();
-                if has_options {
-                    open_options = ui.link(RichText::new("Options").small()).clicked();
+                if row.has_options {
+                    open_options = ui.link(row.options_link()).clicked();
                 }
                 ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
                     let color = if bad { Palette::WARNING } else { Palette::TEXT_MUTED };

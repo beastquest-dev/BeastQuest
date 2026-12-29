@@ -23,6 +23,19 @@ pub(super) struct Row {
     pub blocked: Option<&'static str>,
     /// Whether an "Options" link should appear on a card for this script.
     pub has_options: bool,
+    /// The options profile a run starts with, when it is not Default. None while this script's
+    /// Run with defaults is the run going now.
+    pub profile: Option<String>,
+}
+
+impl Row {
+    /// The Options link, naming the profile a run uses when there is more than Default.
+    pub(super) fn options_link(&self) -> RichText {
+        match &self.profile {
+            Some(name) => RichText::new(format!("Options: {name}")).small(),
+            None => RichText::new("Options").small(),
+        }
+    }
 }
 
 const NO_HELPER: &str = this_computer!("C# scripts can't run on ", " yet: their helper is missing.");
@@ -83,6 +96,14 @@ pub(super) fn row(ui: &mut Ui, row: &Row, file: &str) -> Option<Pressed> {
     if run.clicked() { Some(Pressed::Run) } else { clicked.then_some(Pressed::Open) }
 }
 
+/// Names one load of the library: a new load (or another library) gives another value.
+fn list_load(lib: &Library) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (std::ptr::from_ref(lib) as usize, &lib.root, &lib.generated, lib.entries.len()).hash(&mut h);
+    h.finish()
+}
+
 impl ScriptsWindow {
     /// What a row says about a library entry.
     pub(super) fn entry_row(&self, lib: &Library, idx: usize) -> Row {
@@ -104,7 +125,12 @@ impl ScriptsWindow {
             None
         };
         let has_options = self.entry_has_options_cached(lib, idx);
-        Row { title: guide.title.clone(), reason, detail, blocked, has_options }
+        let path = lib.file_path(e);
+        let profile = has_options
+            .then(|| self.local_options.named_profile_for(list_load(lib), &self.root, &path, &e.sha256))
+            .flatten()
+            .filter(|_| !self.running_with_defaults(&path));
+        Row { title: guide.title.clone(), reason, detail, blocked, has_options, profile }
     }
 
     /// Says once, above the scripts, why Run is off for some or all of them.
@@ -209,7 +235,7 @@ impl ScriptsWindow {
                     if ui.link(RichText::new("Details").small()).clicked() {
                         pressed = Some(Pressed::Open);
                     }
-                    if text.has_options && ui.link(RichText::new("Options").small()).clicked() {
+                    if text.has_options && ui.link(text.options_link()).clicked() {
                         pressed = Some(Pressed::Options);
                     }
                 });

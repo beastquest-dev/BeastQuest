@@ -649,8 +649,10 @@ struct Node {
 #[derive(Clone)]
 pub(crate) struct ShapeSource {
     /// The movie by its address (see `Library::movie_addr`): a recording outlives the render
-    /// it was made in.
+    /// it was made in. With its library's serial, as the graphic may be gone when the recording
+    /// is replayed after a mid-frame change, and another movie loaded at the address.
     movie: usize,
+    serial: u64,
     shape: Arc<swf::Shape>,
     cache: Rc<RefCell<TessellationCache>>,
 }
@@ -1330,6 +1332,7 @@ impl<'gc> Recorder<'gc> {
         &mut self,
         commands: &CommandList,
         movie: usize,
+        serial: u64,
         shape: Arc<swf::Shape>,
         cache: Rc<RefCell<TessellationCache>>,
     ) {
@@ -1353,6 +1356,7 @@ impl<'gc> Recorder<'gc> {
             node,
             source: Rc::new(ShapeSource {
                 movie,
+                serial,
                 shape,
                 cache,
             }),
@@ -1709,7 +1713,7 @@ fn run<'gc>(
                 let transform = drawn.get(*node);
                 let movie = context
                     .library
-                    .library_at(source.movie)
+                    .library_at_serial(source.movie, source.serial)
                     .map(|library| library.movie());
                 if let Some(shape) = movie.and_then(|movie| {
                     Graphic::handle_for(

@@ -186,6 +186,20 @@ impl Prompt {
                 links: Vec::new(),
                 asked: false,
             },
+            Notice::SafeStart { turned_off, kept_as } => Self {
+                title: "Hardware choices back on Auto".to_string(),
+                body: format!(
+                    "BeastQuest closed before it showed anything the last time it started, \
+                    with these choices from Options > Performance > Advanced: {}. They're back \
+                    on Auto for now, so it could start. Your old settings are kept as \
+                    {kept_as} in the settings folder.",
+                    turned_off.join(", ")
+                ),
+                hint: Some("Turn them on again in Options > Performance > Advanced. This is only shown once."),
+                buttons: vec![("OK", None)],
+                links: Vec::new(),
+                asked: false,
+            },
         }
     }
 
@@ -363,6 +377,16 @@ mod tests {
             Prompt::notice(Notice::MemoryHigh {
                 now_mb: 12_345,
                 warn_mb: 1536,
+            }),
+            Prompt::notice(Notice::SafeStart {
+                turned_off: vec![
+                    "graphics NVIDIA GeForce RTX 4060 Laptop GPU".to_string(),
+                    "render thread On".to_string(),
+                    "present thread On".to_string(),
+                    "16 worker threads".to_string(),
+                    "MSAA edges".to_string(),
+                ],
+                kept_as: "beastquest-hardware-crashed-20261229-114200.txt".to_string(),
             }),
             Prompt::interpolation_restart(),
         ]

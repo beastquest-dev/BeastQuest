@@ -2,6 +2,7 @@
 
 pub mod about;
 pub mod ai_control;
+pub mod background_quality;
 pub mod perf;
 pub mod shell;
 pub mod bot_managers;
@@ -620,8 +621,13 @@ pub struct TabDescriptor {
     pub id: u64,
     pub label: String,
     pub logged_in: bool,
+    /// The tab's account name is known (logged in, and the name read): what low-memory mode is
+    /// saved under. Just after login the name can still be empty.
+    pub account_known: bool,
     pub bot_running: bool,
     pub low_resource: bool,
+    /// Low-memory mode (`tools::low_memory`) is on for this tab.
+    pub low_memory: bool,
 }
 
 pub use crate::tools::accounts::LaunchAccountSpec;
@@ -634,6 +640,8 @@ pub enum TabBarAction {
     NewTab,
     Close(u64),
     ToggleLowResource(u64),
+    /// Turn low-memory mode on or off for the tab: `(tab id, on)`.
+    SetLowMemory(u64, bool),
     LaunchAccounts(Vec<LaunchAccountSpec>),
 }
 
@@ -788,6 +796,13 @@ pub(crate) fn show_tab_context_menu(
     if theme::checkbox(ui, &mut low_res, "Low Resource Mode").changed() {
         *action = TabBarAction::ToggleLowResource(tab.id);
         ui.close();
+    }
+    if let Some(on) = crate::tools::low_memory::menu_entry(ui, tab.low_memory, tab.account_known) {
+        *action = TabBarAction::SetLowMemory(tab.id, on);
+        ui.close();
+    }
+    if tab.low_memory {
+        crate::tools::low_memory::status_note(ui);
     }
 
     if can_close {
@@ -1745,6 +1760,39 @@ impl GrimliteUi {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Just after login the account name can still be empty: low-memory mode, saved per
+    /// account, stays greyed out until it is read, so a click never silently does nothing.
+    /// (`theme::checkbox` has no accessibility node, so the menu is clicked row by row.)
+    #[test]
+    fn low_memory_waits_for_the_account_name() {
+        let clicks_reach = |account_known: bool| {
+            (0..160).step_by(4).any(|y| {
+                let tab = TabDescriptor {
+                    id: 1,
+                    label: "Account #1".into(),
+                    logged_in: true,
+                    account_known,
+                    bot_running: false,
+                    low_resource: false,
+                    low_memory: false,
+                };
+                let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(300.0, 200.0)).build_ui_state(
+                    move |ui, action: &mut TabBarAction| show_tab_context_menu(ui, &tab, false, action),
+                    TabBarAction::None,
+                );
+                h.run_steps(2);
+                let pos = egui::pos2(20.0, y as f32);
+                for pressed in [true, false] {
+                    h.event(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
+                    h.run_steps(1);
+                }
+                matches!(h.state(), TabBarAction::SetLowMemory(1, true))
+            })
+        };
+        assert!(clicks_reach(true), "with the name known the entry turns the mode on");
+        assert!(!clicks_reach(false), "logged in without a name yet: the entry is greyed out");
+    }
 
     #[test]
     fn detached_window_constrain_rect_allows_partial_off_edge_while_keeping_header_grab() {

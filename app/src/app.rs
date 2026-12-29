@@ -41,6 +41,10 @@ struct MainWindow {
     occluded: bool,
     /// AQW build: the tab's bot slowed to its background pace (see `sync_background_pace`).
     background_slowed: Option<std::sync::Arc<grimlite_bot::Bot>>,
+    /// AQW build: the tab drawn at stage quality Low while slowed down, and the quality it
+    /// gets back (see `sync_background_quality`).
+    background_quality:
+        grimlite_egui::background_quality::Lowering<ruffle_render::quality::StageQuality, u64>,
     mouse_pos: PhysicalPosition<f64>,
     /// Whether the cursor moved since the last hit-test. `CursorMoved` arrives at the
     /// mouse polling rate (1000+ Hz on gaming mice) and each `MouseMove` hit-tests the
@@ -75,6 +79,9 @@ struct MainWindow {
     last_redraw: Instant,
     /// With frame interpolation on: when the next in-between draw is due (see `pace_interpolation`).
     next_draw_time: Option<Instant>,
+    /// BeastQuest: when the shown low-memory tab's next picture may be drawn, while a game frame
+    /// waits for it (see `check_redraw`): the loop wakes then instead of asking at once.
+    slot_wake: std::cell::Cell<Option<Instant>>,
     /// When the last draw started.
     draw_started: Instant,
     /// Recent averages of a draw's and a SWF frame's time on the main thread (ms). AQW build:
@@ -173,6 +180,8 @@ struct PerfStats {
     interpolation_costs: [f64; 3],
     /// Uncapped frame pacing: `interpolation_rate` is then the FPS limit (infinite: none).
     interpolation_uncapped: bool,
+    /// Frame interpolation is on but paused now, and why (see `pause_reason`).
+    interpolation_paused: Option<&'static str>,
     /// AQW build: event-loop work in this window (see `LoopStats`).
     loop_stats: LoopStats,
     /// `ruffle_core::loop_counters` at the start of this window.
@@ -455,17 +464,26 @@ impl PerfStats {
         // And for cached blend layers (`no-layer-cache`, see `ruffle_render_wgpu::layer_cache`).
         let layers_were_on = ruffle_render_wgpu::layer_cache::enabled();
         ruffle_render_wgpu::layer_cache::set_enabled(!crate::mugetsu::exe_flag("no-layer-cache"));
+        // BeastQuest: which renderer drew these frames. The atlas, cache steps, glow batch,
+        // present and render threads and layer cache are wgpu's, so under the CPU renderer they show as unused, whatever their
+        // switches say.
+        let cpu = crate::cpu_renderer_in_use();
         tracing::info!(
             target: "ruffle_aqw_perf",
-            "render time per drawn frame (ms): build_commands {:.2}, {parts}; atlas {}; cache steps {}; glow batch {}; present thread {}; render thread {}; layer cache {}; interpolation {}",
+            "render time per drawn frame (ms): build_commands {:.2}, {parts}; renderer {}; atlas {}; cache steps {}; glow batch {}; present thread {}; render thread {}; layer cache {}; interpolation {}",
             avg((ruffle_core::render_walk_micros() - walk_at) as f64 / 1000.0, self.renders),
-            if atlas_was_on { "on" } else { "off" },
-            if steps_were_on { "on" } else { "off" },
-            if batch_was_on { "on" } else { "off" },
-            if ruffle_render_wgpu::present::PresentThread::enabled() { "on" } else { "off" },
-            if ruffle_render_wgpu::render_thread::enabled() { "on" } else { "off" },
-            if layers_were_on { "on" } else { "off" },
-            if ruffle_core::frame_interpolation::enabled() {
+            if cpu { "vello_cpu" } else { "wgpu" },
+            gpu_switch_state(cpu, atlas_was_on),
+            gpu_switch_state(cpu, steps_were_on),
+            gpu_switch_state(cpu, batch_was_on),
+            gpu_switch_state(cpu, ruffle_render_wgpu::present::PresentThread::enabled()),
+            gpu_switch_state(cpu, ruffle_render_wgpu::render_thread::enabled()),
+            gpu_switch_state(cpu, layers_were_on),
+            if ruffle_core::frame_interpolation::enabled()
+                && let Some(why) = self.interpolation_paused
+            {
+                format!("on, paused: {why}")
+            } else if ruffle_core::frame_interpolation::enabled() {
                 let [frame, picture, between] = self.interpolation_costs;
                 let aim = if !self.interpolation_uncapped {
                     format!("aiming for {:.0}/s", self.interpolation_rate)
@@ -541,6 +559,7 @@ impl PerfStats {
             interpolation_rate: self.interpolation_rate,
             interpolation_costs: self.interpolation_costs,
             interpolation_uncapped: self.interpolation_uncapped,
+            interpolation_paused: self.interpolation_paused,
             second: std::mem::take(&mut self.second),
             second_start: self.second_start,
             second_counts: std::mem::take(&mut self.second_counts),
@@ -748,7 +767,11 @@ fn memory_watch(player: &mut ruffle_core::Player) {
     // thousand shapes, 1 GB of geometry (which is the system's RAM on built-in graphics). So
     // the fuller the store, the sooner an unused shape goes: 10 minutes while the store is
     // small, 3 minutes above `mugetsu::shape_store_mb`, 2 minutes above twice that. What is
-    // on screen is drawn every picture and is never among them.
+    // on screen is never among them: a shape is stamped each picture it is drawn, and a shape
+    // inside a cacheAsBitmap clip, drawn from the cache's texture without being walked, is
+    // held by that cache, which is stamped each picture it is drawn (ruffle
+    // `tessellation_cache::Holder`). A clip hidden, taken off the stage or removed from the
+    // cached one is no longer drawn, and its shapes go on schedule.
     if crate::mugetsu::shape_eviction_enabled()
         && watch.last_sweep.is_none_or(|t| {
             t.elapsed() >= Duration::from_secs(crate::mugetsu::shape_eviction_interval_secs())
@@ -968,6 +991,13 @@ impl MainWindow {
             // surface also keeps the size it had before, as `GuiController::resize`
             // refuses to reconfigure it to a zero size.
             if !self.minimized && !self.occluded {
+                // Low-memory mode turned on or off (by the tab menu, or a login or logout), for
+                // each tab's player to take before this frame locks the shown one.
+                for (tab_id, on) in self.gui.take_low_memory_changes() {
+                    if !self.player.set_tab_low_memory(tab_id, on) {
+                        self.gui.retry_low_memory_change(tab_id, on);
+                    }
+                }
                 let started = Instant::now();
                 let timers_before = ruffle_render_wgpu::perf_counters::timers::snapshot();
                 let walk_before = ruffle_core::render_walk_micros();
@@ -976,6 +1006,7 @@ impl MainWindow {
                     .as_ref()
                     .map_or(1000.0 / 24.0, |player| 1000.0 / player.frame_rate());
                 let mut rendered_movie = false;
+                let mut slot_refused = false;
                 let mut replayed_picture = false;
                 let mut interpolating = false;
                 let mut uncapped = false;
@@ -1010,31 +1041,29 @@ impl MainWindow {
                             }
                         }
                     } else if interpolating {
-                        let interval = self.refresh_interval * self.draw_divisor;
-                        let due = self.picture_due + interval;
-                        if started + self.refresh_interval / 2 >= due {
-                            // Keep the rhythm, unless it fell more than a picture behind.
-                            self.picture_due = if started < due + interval {
-                                due
-                            } else {
-                                started
-                            };
-                            true
-                        } else {
-                            false
-                        }
+                        new_picture_due(
+                            &mut self.picture_due,
+                            started,
+                            self.refresh_interval,
+                            self.draw_divisor,
+                        )
                     } else {
                         self.frame_since_render
                     };
                     let low_resource = self.gui.is_active_tab_low_resource();
+                    // A shown low-memory tab draws 12 pictures a second; a normal tab as before.
                     if !low_resource
                         && (new_picture_due || !player.is_playing() || extra_renders_enabled())
                     {
-                        let replayed_before = ruffle_core::interpolation_replay::stats()[1];
-                        player.render();
-                        rendered_movie = true;
-                        replayed_picture =
-                            ruffle_core::interpolation_replay::stats()[1] > replayed_before;
+                        if self.player.take_active_draw_slot(Instant::now()) {
+                            let replayed_before = ruffle_core::interpolation_replay::stats()[1];
+                            player.render();
+                            rendered_movie = true;
+                            replayed_picture =
+                                ruffle_core::interpolation_replay::stats()[1] > replayed_before;
+                        } else {
+                            slot_refused = true;
+                        }
                     }
                 }
                 let movie_ms = started.elapsed().as_secs_f64() * 1000.0;
@@ -1111,7 +1140,8 @@ impl MainWindow {
                 self.perf.second.presents += 1;
                 self.presents_total += 1;
                 self.count_fps();
-                self.frame_since_render = false;
+                // A game frame the draw slot turned down is drawn when the slot opens.
+                self.frame_since_render = still_owed(self.frame_since_render, slot_refused);
                 self.last_redraw = Instant::now();
                 self.draw_started = started;
                 if rendered_movie {
@@ -1480,6 +1510,8 @@ impl MainWindow {
             Setting::Interpolation(on) => {
                 ruffle_core::frame_interpolation::set_enabled(on);
                 mugetsu::save_interpolation(on);
+                // Options > Performance shows it too ("Smooth to screen"), whichever changed it.
+                self.gui.perf_bridge().update_view(|view| view.smooth = on);
                 tracing::info!(
                     "Frame interpolation turned {}",
                     if on { "on" } else { "off" }
@@ -1672,6 +1704,7 @@ impl MainWindow {
             self.player.window_focused(),
             crate::mugetsu::slow_in_background(),
         );
+        self.sync_background_quality();
         let wanted = slow.then(|| self.player.active_bot()).flatten();
         let unchanged = match (&self.background_slowed, &wanted) {
             (Some(slowed), Some(wanted)) => std::sync::Arc::ptr_eq(slowed, wanted),
@@ -1694,6 +1727,64 @@ impl MainWindow {
             if wanted.is_some() { "on" } else { "off" }
         );
         self.background_slowed = wanted;
+    }
+
+    /// AQW build: "Lower quality in background" (Options > Performance): while the window
+    /// can't be seen (minimized, or occluded, which is also how macOS reports another Space),
+    /// the shown tab is drawn at the background render scale and (under MSAA on wgpu only, see
+    /// `mugetsu::background_quality_tab`) at stage quality Low; both
+    /// come back when it is shown. A window that is only unfocused is still watched (a bot on a
+    /// second monitor), so it is left as it is (see `background_quality::lower_now`).
+    /// The scale is an override in `mugetsu::render_scale`, so the user's own choice is never
+    /// changed. The quality goes back to the tab it was taken from, unless the game or the user
+    /// changed it meanwhile. Nothing the bot reads changes. Called on every turn of the loop.
+    fn sync_background_quality(&mut self) {
+        use ruffle_render::quality::StageQuality;
+        let lower = grimlite_egui::background_quality::lower_now(
+            self.minimized || self.occluded,
+            self.player.window_focused(),
+            grimlite_egui::background_quality::enabled(),
+        );
+        let shown = crate::mugetsu::background_quality_tab(
+            lower,
+            crate::mugetsu::renderer_smooths_edges(),
+            self.player.active_tab_id(),
+        );
+        let low = StageQuality::Low;
+        if self.background_quality.is_lowered() && self.background_quality.tab() != shown {
+            let player = &self.player;
+            let back = self
+                .background_quality
+                .restore(|tab| player.get_by_tab_id(tab).map(|mut p| p.quality()), low);
+            if let Some((tab, quality)) = back {
+                if self.player.hand_background_quality_to_low_memory(tab, quality) {
+                    // Low-memory mode was turned on meanwhile: the tab stays at Low, and gets
+                    // this quality back when the mode is turned off.
+                    tracing::info!(
+                        "Background quality off: tab {tab} stays at Low (low-memory mode), {quality:?} when the mode is off"
+                    );
+                } else if let Some(mut player) = self.player.get_by_tab_id(tab) {
+                    player.set_quality(quality);
+                    tracing::info!("Background quality off: tab {tab} back at {quality:?}");
+                }
+            }
+        }
+        if let Some(tab) = shown
+            && !self.background_quality.is_lowered()
+            && let Some(mut player) = self.player.get()
+        {
+            let now = player.quality();
+            if let Some(quality) = self.background_quality.lower(tab, now, low) {
+                player.set_quality(quality);
+                tracing::info!("Background quality on: tab {tab} from {now:?} to {quality:?}");
+            }
+        }
+        if crate::mugetsu::set_background_lowered(lower) {
+            // As after a resize: the movie is drawn at its new size from the next picture.
+            self.gui.sync_active_viewport_dimensions(&self.player);
+            self.frame_since_render = true;
+            self.gui.window().request_redraw();
+        }
     }
 
     /// AQW build: frames sent to the window wait for the monitor's refresh, or do not
@@ -2140,6 +2231,17 @@ impl MainWindow {
                                 "render thread: calls that waited for a picture: {waits}"
                             );
                         }
+                        if let Some(soft) = (player.renderer_mut() as &mut dyn std::any::Any)
+                            .downcast_mut::<ruffle_render_software::SoftwareRenderBackend<
+                                crate::gui::MovieViewSoftwareTarget,
+                            >>()
+                        {
+                            let note = partial_redraw_note(
+                                soft.partial_redraw_enabled(),
+                                soft.partial_redraw_stats(),
+                            );
+                            tracing::info!(target: "ruffle_aqw_perf", "{note}");
+                        }
                         memory_watch(&mut player);
                         crate::heap_cleanup::tick(self.player.active_bot().as_deref());
                         crate::mugetsu::memory_warning_tick(events);
@@ -2210,7 +2312,19 @@ impl MainWindow {
     fn pace_interpolation(&mut self) {
         self.next_draw_time = None;
         self.uncapped = false;
-        if self.minimized || self.occluded || self.gui.is_active_tab_low_resource() {
+        let low_resource = self.gui.is_active_tab_low_resource();
+        let nothing_drawn = self.minimized || self.occluded || low_resource;
+        // A low-memory tab draws 12 pictures a second, under one per game frame: no in-between
+        // pictures, and no redraw asked for on every refresh or turn of the loop.
+        let capped = self.player.active_tab_capped();
+        let hidden = self.minimized || self.occluded;
+        self.perf.interpolation_paused = (smoothing(
+            ruffle_core::frame_interpolation::enabled(),
+            nothing_drawn,
+            capped,
+        ) == Smoothing::Paused)
+            .then(|| pause_reason(hidden, low_resource, capped));
+        if nothing_drawn || capped {
             // (A step on trial cannot be judged while nothing is shown: it stands.)
             self.limit_trial = None;
             return;
@@ -2353,8 +2467,7 @@ impl MainWindow {
             thread_cost_ms * 1.3,
             pipeline,
         );
-        let once_per_frame =
-            (self.refresh_interval * self.draw_divisor).as_secs_f64() * 1.5 > 1.0 / frame_rate;
+        let once_per_frame = !smooths(self.refresh_interval, self.draw_divisor, frame_rate);
         let big_step = once_per_frame || affordable * 2 <= self.draw_divisor;
         // With the render thread: the pictures follow each other slower than aimed for, and
         // this thread spends much of the time between them waiting for the render thread
@@ -2508,11 +2621,10 @@ impl MainWindow {
             self.divisor_up_since = None;
             self.divisor_down_since = None;
         }
-        let interval = self.refresh_interval * self.draw_divisor;
         self.perf.interpolation_rate = refresh_hz / self.draw_divisor as f64;
         self.perf.interpolation_costs =
             [self.frame_cost_ms, self.draw_cost_ms, self.between_cost_ms];
-        if interval.as_secs_f64() * 1.5 > 1.0 / frame_rate {
+        if !smooths(self.refresh_interval, self.draw_divisor, frame_rate) {
             // Not even 1.5 draws per SWF frame: draw once per frame, as without interpolation.
             return;
         }
@@ -2550,6 +2662,7 @@ impl MainWindow {
         // turn of the loop: a minimized player kept one processor core busy (890-950 ms a
         // second of the main thread, with or without frame interpolation). When the window
         // is back, the next game frame asks.
+        self.slot_wake.set(None);
         if self.minimized || self.occluded {
             return;
         }
@@ -2577,7 +2690,15 @@ impl MainWindow {
         let gui_needs_render = self.gui.needs_render()
             && self.gui.wants_redraws()
             && (!self.no_gui || self.last_redraw.elapsed() >= Duration::from_millis(16));
-        if player_needs_render {
+        // A low-memory tab whose next picture is not due yet: the loop wakes for it then
+        // (`slot_wake`), and asking now would only spin.
+        let wait = if player_needs_render {
+            slot_wait(Instant::now(), self.player.active_slot_opens())
+        } else {
+            None
+        };
+        self.slot_wake.set(wait);
+        if player_needs_render && wait.is_none() {
             self.gui.window().request_redraw();
         } else if gui_needs_render {
             if self.gui.is_present_busy() {
@@ -2828,6 +2949,14 @@ impl ApplicationHandler<RuffleEvent> for App {
                 loaded = LoadingState::Loaded;
             }
 
+            // Options > Performance: "Smooth to screen" as saved, and whether the processor
+            // draws the game (its hover text then says what smoothing costs).
+            gui.perf_bridge().update_view(|view| {
+                view.smooth = ruffle_core::frame_interpolation::enabled();
+                view.software_drawing = crate::mugetsu::is_software_adapter()
+                    || crate::mugetsu::use_software_renderer();
+            });
+
             self.main_window = Some(MainWindow {
                 device_losses: Vec::new(),
                 device_given_up: false,
@@ -2844,6 +2973,7 @@ impl ApplicationHandler<RuffleEvent> for App {
                 minimized: false,
                 occluded: false,
                 background_slowed: None,
+                background_quality: grimlite_egui::background_quality::Lowering::new(),
                 mouse_pos: PhysicalPosition::new(0.0, 0.0),
                 mouse_move_pending: false,
                 test_pointer: TestPointer::from_env(),
@@ -2860,6 +2990,7 @@ impl ApplicationHandler<RuffleEvent> for App {
                 frame_since_render: true,
                 last_redraw: Instant::now(),
                 next_draw_time: None,
+                slot_wake: std::cell::Cell::new(None),
                 draw_started: Instant::now(),
                 draw_cost_ms: 2.0,
                 between_cost_ms: 2.0,
@@ -2989,6 +3120,12 @@ impl ApplicationHandler<RuffleEvent> for App {
                     }
                     grimlite_egui::TabBarAction::ToggleLowResource(tab_id) => {
                         main_window.gui.toggle_tab_low_resource(tab_id);
+                        true
+                    }
+                    grimlite_egui::TabBarAction::SetLowMemory(tab_id, on) => {
+                        if let Err(e) = main_window.gui.set_tab_low_memory(tab_id, on) {
+                            tracing::warn!("Low-memory mode: {e}");
+                        }
                         true
                     }
                     grimlite_egui::TabBarAction::LaunchAccounts(specs) => {
@@ -3128,10 +3265,14 @@ impl ApplicationHandler<RuffleEvent> for App {
             // only place where we're setting control flow, and events cancel wait.
             // Note: the control flow might be set to `ControlFlow::WaitUntil` with a
             // timestamp in the past! Take that into consideration when changing this code.
-            let wake = match (main_window.next_frame_time, main_window.next_draw_time) {
-                (Some(frame), Some(draw)) => Some(frame.min(draw)),
-                (frame, draw) => frame.or(draw),
-            };
+            let wake = [
+                main_window.next_frame_time,
+                main_window.next_draw_time,
+                main_window.slot_wake.get(),
+            ]
+            .into_iter()
+            .flatten()
+            .min();
             if let Some(wake) = wake {
                 event_loop.set_control_flow(ControlFlow::WaitUntil(wake));
             }
@@ -3335,9 +3476,150 @@ fn center_window_on_monitor(window: &winit::window::Window) {
     window.set_outer_position(PhysicalPosition::new(x.max(mon_pos.x), y.max(mon_pos.y)));
 }
 
+/// AQW build: what frame interpolation ("Smooth to screen") does now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Smoothing {
+    Off,
+    /// Turned on, but nothing is drawn (the window minimized or covered, or the tab in Low
+    /// Resource Mode), or the tab is capped (low-memory mode): no in-between pictures and no
+    /// redraws are asked for; back when shown.
+    Paused,
+    On,
+}
+
+fn smoothing(enabled: bool, nothing_drawn: bool, capped: bool) -> Smoothing {
+    match (enabled, nothing_drawn || capped) {
+        (false, _) => Smoothing::Off,
+        (true, true) => Smoothing::Paused,
+        (true, false) => Smoothing::On,
+    }
+}
+
+/// BeastQuest: why smoothing is paused, for the perf line: the window can't be seen, the tab is
+/// in Low Resource Mode (nothing drawn, whether low-memory mode is on or not), or the tab is in
+/// low-memory mode (`capped`: drawn 12 times a second, under one picture per game frame).
+fn pause_reason(hidden: bool, low_resource: bool, capped: bool) -> &'static str {
+    if hidden {
+        "the window is hidden or minimized (none drawn; back when shown)"
+    } else if low_resource || !capped {
+        "the tab is in Low Resource Mode (none drawn; back when it is off)"
+    } else {
+        "the tab is in low-memory mode (12 pictures a second; back when the mode is off)"
+    }
+}
+
+/// BeastQuest: the CPU renderer's partial redraw for the perf log, as its dirty tracker holds
+/// it (not the `RUFFLE_PARTIAL_REDRAW` default), with the frames it planned since it started.
+fn partial_redraw_note(enabled: bool, stats: ruffle_render_software::PartialRedrawStats) -> String {
+    format!(
+        "vello_cpu partial redraw {} (since start: {} clean, {} partial, {} full frames)",
+        if enabled { "on" } else { "off" },
+        stats.clean_frames,
+        stats.partial_frames,
+        stats.full_frames,
+    )
+}
+
+/// BeastQuest: when the shown tab is capped (low-memory mode) and its next picture is not due
+/// yet, the time to wake for it, instead of asking for a redraw now. `None`: ask now.
+fn slot_wait(now: Instant, opens: Option<Instant>) -> Option<Instant> {
+    opens.filter(|at| *at > now)
+}
+
+/// BeastQuest: whether the game frame not drawn yet is still owed after a redraw that wanted
+/// it: only when the capped tab's draw slot turned the picture down (it is drawn when the slot
+/// opens); a drawn picture pays it.
+fn still_owed(owed: bool, slot_refused: bool) -> bool {
+    owed && slot_refused
+}
+
+/// AQW build: whether a new in-between picture every `divisor` refreshes is worth drawing: at
+/// least 1.5 of them per game frame, else one per game frame, as without interpolation.
+fn smooths(refresh_interval: Duration, divisor: u32, frame_rate: f64) -> bool {
+    (refresh_interval * divisor).as_secs_f64() * 1.5 <= 1.0 / frame_rate
+}
+
+/// AQW build: with frame interpolation, whether the draw starting at `started` sends a new
+/// in-between picture: the first refresh after one is due, every `divisor` refreshes' time
+/// (timed, not counted: a long draw makes presents miss refreshes). Keeps the rhythm unless it
+/// fell more than a picture behind.
+fn new_picture_due(
+    picture_due: &mut Instant,
+    started: Instant,
+    refresh_interval: Duration,
+    divisor: u32,
+) -> bool {
+    let interval = refresh_interval * divisor;
+    let due = *picture_due + interval;
+    if started + refresh_interval / 2 >= due {
+        *picture_due = if started < due + interval { due } else { started };
+        true
+    } else {
+        false
+    }
+}
+
+/// BeastQuest: a wgpu-only speed-up's state for the perf line: "unused" under the CPU renderer
+/// (`cpu`), where it never runs, otherwise "on" or "off" as its switch says.
+fn gpu_switch_state(cpu: bool, on: bool) -> &'static str {
+    match (cpu, on) {
+        (true, _) => "unused",
+        (false, true) => "on",
+        (false, false) => "off",
+    }
+}
+
 #[cfg(test)]
 mod perf_tests {
     use super::*;
+
+    /// Smoothing paused by low-memory mode says so; a hidden window, and a tab drawing
+    /// nothing, say theirs.
+    #[test]
+    fn the_pause_names_its_cause() {
+        assert!(pause_reason(false, false, true).contains("low-memory mode"));
+        assert!(pause_reason(true, true, true).contains("hidden or minimized"));
+        assert!(pause_reason(false, true, false).contains("Low Resource Mode"));
+        // Low Resource Mode draws nothing, low-memory mode or not: it is named first.
+        assert!(pause_reason(false, true, true).contains("Low Resource Mode"), "{}", pause_reason(false, true, true));
+    }
+
+    /// Partial redraw is said as the tracker holds it, off included.
+    #[test]
+    fn partial_redraw_is_said_as_the_tracker_holds_it() {
+        let stats = ruffle_render_software::PartialRedrawStats {
+            clean_frames: 4,
+            partial_frames: 2,
+            full_frames: 1,
+            culled_draws: 0,
+        };
+        let on = partial_redraw_note(true, stats);
+        assert_eq!(on, "vello_cpu partial redraw on (since start: 4 clean, 2 partial, 1 full frames)");
+        assert!(partial_redraw_note(false, stats).starts_with("vello_cpu partial redraw off"));
+    }
+
+    /// Under vello_cpu every wgpu switch in the perf line shows as unused, the cache steps and
+    /// the present thread included.
+    #[test]
+    fn every_wgpu_switch_in_the_perf_line_goes_through_the_renderer_check() {
+        let src = include_str!("app.rs");
+        let code = src.split("#[cfg(test)]").next().unwrap_or(src);
+        let start = code.find("render time per drawn frame (ms)").expect("perf line");
+        let end = start + code[start..].find("self.interpolation_paused").expect("end of the perf line");
+        let line = &code[start..end];
+        assert!(!line.contains("if steps_were_on"), "cache steps read their switch alone");
+        assert!(!line.contains("PresentThread::enabled() { \"on\""), "present thread reads its switch alone");
+        assert!(line.contains("gpu_switch_state(cpu, steps_were_on)"));
+        assert!(line.contains("gpu_switch_state(cpu, ruffle_render_wgpu::present::PresentThread::enabled())"));
+    }
+
+    #[test]
+    fn wgpu_speed_ups_show_as_unused_under_the_cpu_renderer() {
+        assert_eq!(gpu_switch_state(true, true), "unused");
+        assert_eq!(gpu_switch_state(true, false), "unused");
+        assert_eq!(gpu_switch_state(false, true), "on");
+        assert_eq!(gpu_switch_state(false, false), "off");
+    }
 
     #[test]
     fn the_log_and_the_samples_each_see_every_count_and_a_short_background_pace() {
@@ -3352,5 +3634,285 @@ mod perf_tests {
         stats.sample(start + Duration::from_millis(300), Pace { background_pace: true, ..Pace::default() });
         stats.sample(start + Duration::from_millis(600), Pace::default());
         assert!(stats.second.pace.background_pace, "seen though it is off again");
+    }
+}
+
+/// "Smooth to screen" (frame interpolation), on a synthetic clock: a real player runs a 24 fps
+/// movie while the loop wakes as the app's does (a game frame when one is due; with smoothing,
+/// every refresh of a 60, 120 or 144 Hz monitor too). Ticks use the app's rule (`next_frame_time`),
+/// pictures `new_picture_due` and `smooths`, hiding `smoothing`.
+#[cfg(test)]
+mod smoothing_tests {
+    use super::{Smoothing, new_picture_due, slot_wait, smoothing, smooths, still_owed};
+    use grimlite_egui::tools::low_memory::TabDrawing;
+    use ruffle_core::FloatDuration;
+    use ruffle_core::swf::{self, Header, Tag};
+    use std::time::{Duration, Instant};
+
+    const SWF_FPS: f64 = 24.0;
+    const SECS: u32 = 10;
+
+    struct Run {
+        game_frames: u64,
+        pictures: u64,
+    }
+
+    fn movie() -> ruffle_core::tag_utils::SwfMovieData {
+        let mut header = Header::default_with_swf_version(10);
+        header.frame_rate = swf::Fixed8::from_f64(SWF_FPS);
+        header.num_frames = 2;
+        let mut bytes = Vec::new();
+        swf::write_swf(&header, &[Tag::ShowFrame, Tag::ShowFrame], &mut bytes).unwrap();
+        ruffle_core::tag_utils::SwfMovieData::from_data(&bytes, "file:///paced.swf".into(), None, None)
+            .unwrap()
+    }
+
+    /// `SECS` seconds of the loop at `hz` with a new picture every `divisor` refreshes.
+    /// `smooth`: frame interpolation on; `hidden`: the window minimized or covered.
+    fn run(hz: f64, divisor: u32, smooth: bool, hidden: bool) -> Run {
+        let player = ruffle_core::PlayerBuilder::new()
+            .with_movie(movie())
+            .with_autoplay(true)
+            .build();
+        let mut player = player.lock().unwrap();
+        assert_eq!(player.frame_rate(), SWF_FPS);
+        let refresh = Duration::from_secs_f64(1.0 / hz);
+        let start = Instant::now();
+        let end = start + Duration::from_secs(SECS.into());
+        let (mut now, mut last_tick) = (start, start);
+        let mut next_frame: Option<Instant> = None;
+        let mut next_refresh = start;
+        let mut picture_due = start;
+        let mut frame_since_render = false;
+        let mut pictures = 0;
+        let frames_before = player.frames_run();
+        let interpolating = match smoothing(smooth, hidden, false) {
+            Smoothing::On => smooths(refresh, divisor, player.frame_rate()),
+            Smoothing::Off | Smoothing::Paused => false,
+        };
+        while now < end {
+            // A game frame when one is due (the app's `next_frame_time` rule).
+            if next_frame.is_none_or(|t| now >= t) {
+                let frames = player.frames_run();
+                player.tick(FloatDuration::from_std(now.duration_since(last_tick)));
+                last_tick = now;
+                frame_since_render |= player.frames_run() != frames;
+                next_frame = Some(now + player.time_til_next_frame());
+            }
+            // A picture: nothing while hidden (`check_redraw`); with smoothing every refresh
+            // asks and a new one goes out when due; without, once per game frame.
+            if !hidden {
+                let new = if interpolating {
+                    now >= next_refresh && new_picture_due(&mut picture_due, now, refresh, divisor)
+                } else {
+                    frame_since_render
+                };
+                if new {
+                    player.render();
+                    pictures += 1;
+                    frame_since_render = false;
+                }
+            }
+            if now >= next_refresh {
+                next_refresh += refresh;
+            }
+            // The loop sleeps until the next game frame, or the next refresh while smoothing.
+            let frame_at = next_frame.unwrap_or(now);
+            now = if interpolating { frame_at.min(next_refresh) } else { frame_at }.max(now + Duration::from_micros(1));
+        }
+        Run {
+            game_frames: player.frames_run() - frames_before,
+            pictures,
+        }
+    }
+
+    fn per_sec(n: u64) -> f64 {
+        n as f64 / f64::from(SECS)
+    }
+
+    #[test]
+    fn smoothing_draws_at_the_screen_rate_and_the_game_keeps_its_own() {
+        let was = ruffle_core::frame_interpolation::enabled();
+        ruffle_core::frame_interpolation::set_enabled(true);
+        for hz in [60.0, 120.0, 144.0] {
+            let plain = run(hz, 1, false, false);
+            assert!((per_sec(plain.game_frames) - SWF_FPS).abs() <= 0.2, "{hz} Hz off: {}", plain.game_frames);
+            assert!((per_sec(plain.pictures) - SWF_FPS).abs() <= 0.2, "{hz} Hz off: one picture a game frame");
+            for divisor in [1, 2] {
+                let smooth = run(hz, divisor, true, false);
+                // The game runs exactly as without smoothing.
+                assert_eq!(smooth.game_frames, plain.game_frames, "{hz} Hz / {divisor}: game frames");
+                // Pictures follow the screen, every `divisor` refreshes; under 1.5 a game frame
+                // (60 Hz every 2nd: 30 for 24) one a game frame, as without smoothing.
+                let refresh = Duration::from_secs_f64(1.0 / hz);
+                let aimed = if smooths(refresh, divisor, SWF_FPS) {
+                    hz / f64::from(divisor)
+                } else {
+                    SWF_FPS
+                };
+                assert!(
+                    (per_sec(smooth.pictures) - aimed).abs() <= aimed * 0.02,
+                    "{hz} Hz / {divisor}: {} pictures a second, {aimed} aimed for",
+                    per_sec(smooth.pictures)
+                );
+            }
+        }
+        ruffle_core::frame_interpolation::set_enabled(was);
+    }
+
+    struct CappedRun {
+        game_frames: u64,
+        pictures: u64,
+        /// Redraws the loop asked for (each one presents a window frame).
+        redraws: u64,
+        /// Turns of the loop.
+        wakes: u64,
+    }
+
+    /// `SECS` seconds of the loop with the shown tab in low-memory mode (12 pictures a second),
+    /// by the app's rules: `smoothing` (`pace_interpolation`), `slot_wait` (`check_redraw`),
+    /// the draw slot and `still_owed` (the redraw handler). `uncapped`: smoothing asks for a
+    /// redraw on every turn (no FPS limit), as `pace_interpolation` does when uncapped.
+    fn run_capped(hz: f64, smooth: bool, uncapped: bool) -> CappedRun {
+        let player = ruffle_core::PlayerBuilder::new()
+            .with_movie(movie())
+            .with_autoplay(true)
+            .build();
+        let mut player = player.lock().unwrap();
+        let drawing = TabDrawing::for_tab(true);
+        let refresh = Duration::from_secs_f64(1.0 / hz);
+        let start = Instant::now();
+        let end = start + Duration::from_secs(SECS.into());
+        let (mut now, mut last_tick) = (start, start);
+        let mut next_frame: Option<Instant> = None;
+        let mut next_refresh = start;
+        let mut picture_due = start;
+        let mut last_picture = None;
+        let mut owed = false;
+        let (mut pictures, mut redraws, mut wakes) = (0, 0, 0);
+        let frames_before = player.frames_run();
+        let interpolating = match smoothing(smooth, false, true) {
+            Smoothing::On => true,
+            Smoothing::Off | Smoothing::Paused => false,
+        };
+        while now < end && wakes < 200_000 {
+            wakes += 1;
+            if next_frame.is_none_or(|t| now >= t) {
+                let frames = player.frames_run();
+                player.tick(FloatDuration::from_std(now.duration_since(last_tick)));
+                last_tick = now;
+                owed |= player.frames_run() != frames;
+                next_frame = Some(now + player.time_til_next_frame());
+            }
+            let mut slot_at = None;
+            let mut redraw = false;
+            if owed {
+                match slot_wait(now, drawing.slot_opens(last_picture)) {
+                    Some(at) => slot_at = Some(at),
+                    None => redraw = true,
+                }
+            }
+            if interpolating && (uncapped || now >= next_refresh) {
+                redraw = true;
+            }
+            if redraw {
+                redraws += 1;
+                let new = if interpolating {
+                    uncapped || new_picture_due(&mut picture_due, now, refresh, 1)
+                } else {
+                    owed
+                };
+                if new {
+                    if drawing.take_draw_slot(&mut last_picture, now) {
+                        player.render();
+                        pictures += 1;
+                        owed = false;
+                    } else {
+                        owed = still_owed(owed, true);
+                    }
+                }
+            }
+            if now >= next_refresh {
+                next_refresh += refresh;
+            }
+            let mut wake = next_frame.unwrap_or(now);
+            if interpolating {
+                wake = wake.min(if uncapped { now } else { next_refresh });
+            }
+            if let Some(at) = slot_at {
+                wake = wake.min(at);
+            }
+            now = wake.max(now + Duration::from_micros(1));
+        }
+        CappedRun { game_frames: player.frames_run() - frames_before, pictures, redraws, wakes }
+    }
+
+    #[test]
+    fn a_low_memory_tab_wakes_and_presents_only_for_its_12_pictures() {
+        let was = ruffle_core::frame_interpolation::enabled();
+        ruffle_core::frame_interpolation::set_enabled(true);
+        // Smoothing does not apply to a capped tab, like a tab that draws nothing.
+        assert_eq!(smoothing(true, false, true), Smoothing::Paused);
+        for (hz, smooth, uncapped) in [(60.0, false, false), (144.0, true, false), (144.0, true, true)] {
+            let run = run_capped(hz, smooth, uncapped);
+            let what = format!("{hz} Hz, smoothing {smooth}, uncapped {uncapped}");
+            assert!((per_sec(run.game_frames) - SWF_FPS).abs() <= 0.2, "{what}: the game keeps its rate");
+            assert!((per_sec(run.pictures) - 12.0).abs() <= 0.3, "{what}: {} pictures a second", per_sec(run.pictures));
+            // A redraw for each picture, none for a slot still closed.
+            assert!(run.redraws <= run.pictures + 2, "{what}: {} redraws for {} pictures", run.redraws, run.pictures);
+            // The loop wakes for game frames and pictures (a slot opening just before a game
+            // frame is a wake of its own), not on every refresh or turn of the loop.
+            assert!(per_sec(run.wakes) <= SWF_FPS + 2.0 * 12.0, "{what}: {} wakes a second", per_sec(run.wakes));
+        }
+        ruffle_core::frame_interpolation::set_enabled(was);
+    }
+
+    #[test]
+    fn a_frame_the_slot_turned_down_is_drawn_when_the_slot_opens() {
+        let start = Instant::now();
+        let opens = start + Duration::from_millis(83);
+        assert_eq!(slot_wait(start, Some(opens)), Some(opens), "wait for the slot, do not spin");
+        assert_eq!(slot_wait(opens, Some(opens)), None, "the slot is open: draw");
+        assert_eq!(slot_wait(start, None), None, "a normal tab draws at once");
+        assert!(still_owed(true, true), "turned down: still owed");
+        assert!(!still_owed(true, false), "drawn: paid");
+        assert!(!still_owed(false, true));
+    }
+
+    #[test]
+    fn hidden_or_minimized_pauses_smoothing_and_not_the_game() {
+        assert_eq!(smoothing(true, true, false), Smoothing::Paused);
+        assert_eq!(smoothing(true, false, false), Smoothing::On);
+        assert_eq!(smoothing(false, true, false), Smoothing::Off);
+        assert_eq!(smoothing(false, false, false), Smoothing::Off);
+        let hidden = run(144.0, 1, true, true);
+        assert_eq!(hidden.pictures, 0);
+        assert!((per_sec(hidden.game_frames) - SWF_FPS).abs() <= 0.2);
+    }
+
+    #[test]
+    fn too_few_pictures_a_game_frame_fall_back_to_plain_drawing() {
+        let at = |hz: f64| Duration::from_secs_f64(1.0 / hz);
+        // 1.5 pictures a game frame or more: smoothing.
+        assert!(smooths(at(60.0), 1, 24.0));
+        assert!(smooths(at(144.0), 4, 24.0));
+        // Fewer: one a game frame, as without it.
+        assert!(!smooths(at(60.0), 2, 24.0));
+        assert!(!smooths(at(144.0), 5, 24.0));
+        assert!(!smooths(at(60.0), 1, 60.0));
+    }
+
+    #[test]
+    fn a_picture_late_by_more_than_one_restarts_the_rhythm() {
+        let refresh = Duration::from_secs_f64(1.0 / 60.0);
+        let start = Instant::now();
+        let mut due = start;
+        assert!(!new_picture_due(&mut due, start, refresh, 2), "not yet");
+        assert!(new_picture_due(&mut due, start + refresh * 2, refresh, 2));
+        assert_eq!(due, start + refresh * 2, "on the rhythm");
+        // 10 refreshes late: from now, not catching up.
+        let late = start + refresh * 12;
+        assert!(new_picture_due(&mut due, late, refresh, 2));
+        assert_eq!(due, late);
     }
 }

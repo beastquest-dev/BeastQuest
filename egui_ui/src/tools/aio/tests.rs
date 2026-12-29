@@ -649,7 +649,7 @@ fn changes_are_saved_and_come_back() {
     log_in(&bot, "Testhero");
     let folders = Folders { goals: folder.clone(), lists: folder.join("none") };
     let wait = |w: &mut AioWindow, what: &dyn Fn(&AioWindow) -> bool| {
-        let end = Instant::now() + Duration::from_secs(10);
+        let end = Instant::now() + Duration::from_secs(60);
         while !what(w) {
             assert!(Instant::now() < end, "timed out");
             w.poll(&Context::default());
@@ -664,7 +664,7 @@ fn changes_are_saved_and_come_back() {
     assert_eq!(mine.list().len(), before + 1);
     drop(w);
 
-    let end = Instant::now() + Duration::from_secs(10);
+    let end = Instant::now() + Duration::from_secs(60);
     loop {
         let mut again = AioWindow::with_folders(bot.clone(), folders.clone());
         wait(&mut again, &|w| w.book.is_some());

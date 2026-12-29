@@ -33,6 +33,8 @@ pub mod server;
 #[cfg(all(unix, not(target_os = "android")))]
 pub mod launcher;
 
+pub mod log_export;
+
 #[cfg(all(unix, not(target_os = "android")))]
 pub mod helper_cache;
 #[cfg_attr(all(target_os = "linux", target_arch = "x86_64"), path = "helper_sandbox_linux.rs")]

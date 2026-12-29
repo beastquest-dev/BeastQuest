@@ -275,13 +275,12 @@ impl GuiController {
             #[cfg(windows)]
             crate::windows::test_native_crash();
             let surface = instance.create_surface(window.clone())?;
-            let (adapter, device, queue) = futures::executor::block_on(request_adapter_and_device(
+            let (adapter, device, queue) = open_adapter(
                 backend,
                 &instance,
-                Some(&surface),
+                &surface,
                 preferences.graphics_power_preference().into(),
-            ))
-            .map_err(|e| anyhow!(e.to_string()))?;
+            )?;
             Ok((instance, surface, adapter, device, queue))
         };
         // AQW build: DirectX 12 is the default on Windows. Where it is there but cannot be
@@ -362,6 +361,31 @@ impl GuiController {
         if adapter_info.device_type == wgpu::DeviceType::Cpu {
             crate::mugetsu::apply_software_adapter_defaults(&adapter_info.name);
             window.set_title(&crate::window_title());
+        }
+        // AQW build: the adapters Options > Performance offers, and what this run uses.
+        let hardware = crate::mugetsu::hardware_view(
+            gpu_list(&instance, wgpu::Backends::from(adapter_info.backend)),
+            adapter_info.name.clone(),
+            // The renderer `ActivePlayer::new` builds, now the software adapter defaults are in.
+            crate::mugetsu::use_software_renderer(),
+        );
+        tracing::info!(
+            target: "ruffle_aqw_perf",
+            "hardware: gpu {} ({:?}, {} found); renderer {}; worker threads {} of {} cores; anti-aliasing {}; present thread {}; render thread {}; memory {} MB",
+            hardware.in_use.gpu,
+            adapter_info.device_type,
+            hardware.gpus.len(),
+            if crate::mugetsu::use_software_renderer() { "vello_cpu" } else { "wgpu" },
+            hardware.in_use.worker_threads,
+            hardware.cores,
+            hardware.in_use.anti_aliasing.label(),
+            if hardware.in_use.present_thread { "on" } else { "off" },
+            if hardware.in_use.render_thread { "on" } else { "off" },
+            hardware.total_memory_mb,
+        );
+        // AQW build: hand-set hardware choices put back on Auto after a crashed start, said once.
+        if let Some(notice) = crate::mugetsu::take_safe_start_notice() {
+            let _ = event_loop.send_event(RuffleEvent::ClientNotice(notice));
         }
         if wanted.contains(wgpu::Backends::VULKAN) && adapter_info.backend != wgpu::Backend::Vulkan
         {
@@ -465,6 +489,7 @@ impl GuiController {
             LaunchOptions::from(&preferences),
             preferences.clone(),
         );
+        gui.perf_bridge().update_view(|view| view.hardware = hardware);
         let system_fonts = load_system_fonts(font_database, preferences.language());
         egui_winit.egui_ctx().set_fonts(system_fonts);
 
@@ -581,13 +606,12 @@ impl GuiController {
         let instance = self.descriptors.wgpu_instance.clone();
         let backend = wgpu::Backends::from(self.descriptors.adapter.get_info().backend);
         let mut slot = lock(&self.surface);
-        let (adapter, device, queue) = futures::executor::block_on(request_adapter_and_device(
+        let (adapter, device, queue) = open_adapter(
             backend,
             &instance,
-            Some(&slot.surface),
+            &slot.surface,
             self.preferences.graphics_power_preference().into(),
-        ))
-        .map_err(|e| anyhow!(e.to_string()))?;
+        )?;
         let adapter_info = adapter.get_info();
         crate::mugetsu::set_adapter_ids(adapter_info.vendor, adapter_info.device);
         #[cfg(not(windows))]
@@ -1361,6 +1385,21 @@ impl GuiController {
         self.gui.is_active_tab_low_resource()
     }
 
+    /// Turns low-memory mode on or off for a tab and saves it for its account.
+    pub fn set_tab_low_memory(&mut self, tab_id: u64, on: bool) -> Result<(), String> {
+        self.gui.set_tab_low_memory(tab_id, on)
+    }
+
+    /// Low-memory changes the tabs' players still have to take: `(tab id, on)`.
+    pub fn take_low_memory_changes(&mut self) -> Vec<(u64, bool)> {
+        self.gui.take_low_memory_changes()
+    }
+
+    /// Puts back a low-memory change a busy player could not take yet.
+    pub fn retry_low_memory_change(&mut self, tab_id: u64, on: bool) {
+        self.gui.retry_low_memory_change(tab_id, on);
+    }
+
     /// Toggles Low Resource Mode (Flash rendering suspended) for a specific account tab.
     pub fn toggle_tab_low_resource(&self, tab_id: u64) {
         self.gui.toggle_tab_low_resource(tab_id);
@@ -1423,6 +1462,70 @@ impl GuiController {
                 ExportBundleDialogConfiguration::new(content_descriptor, player_options),
             )));
         self.gui.on_player_destroyed();
+    }
+}
+
+/// AQW build: opens the graphics adapter saved in Options > Performance (by name), or Auto:
+/// the power-preference pick, as before the setting. A saved one that is not there (another
+/// computer, a removed card, another graphics API) or will not start falls back to Auto, and the
+/// log says so.
+fn open_adapter(
+    backend: wgpu::Backends,
+    instance: &wgpu::Instance,
+    surface: &wgpu::Surface<'static>,
+    power: wgpu::PowerPreference,
+) -> anyhow::Result<(wgpu::Adapter, wgpu::Device, wgpu::Queue)> {
+    if let Some(name) = crate::mugetsu::hardware_at_start().gpu.as_deref() {
+        let found = futures::executor::block_on(instance.enumerate_adapters(backend))
+            .into_iter()
+            .find(|adapter| adapter.get_info().name == name && adapter.is_surface_supported(surface));
+        match found {
+            Some(adapter) => match futures::executor::block_on(
+                ruffle_render_wgpu::backend::request_device(&adapter),
+            ) {
+                Ok((device, queue)) => {
+                    tracing::info!(target: "ruffle_aqw_perf", "using the saved GPU {name}");
+                    return Ok((adapter, device, queue));
+                }
+                Err(error) => tracing::warn!(
+                    target: "ruffle_aqw_perf",
+                    "the saved GPU {name} could not be started ({error}); using Auto"
+                ),
+            },
+            None => tracing::warn!(
+                target: "ruffle_aqw_perf",
+                "the saved GPU {name} is not on this computer with {}; using Auto",
+                format_list(&get_backend_names(backend), "or")
+            ),
+        }
+    }
+    futures::executor::block_on(request_adapter_and_device(backend, instance, Some(surface), power))
+        .map_err(|e| anyhow!(e.to_string()))
+}
+
+/// Every adapter `backend` has, for Options > Performance's GPU choice.
+fn gpu_list(instance: &wgpu::Instance, backend: wgpu::Backends) -> Vec<grimlite_egui::perf::GpuInfo> {
+    futures::executor::block_on(instance.enumerate_adapters(backend))
+        .into_iter()
+        .map(|adapter| {
+            let info = adapter.get_info();
+            grimlite_egui::perf::GpuInfo {
+                kind: gpu_kind(info.device_type),
+                backend: info.backend.to_str().to_owned(),
+                name: info.name,
+            }
+        })
+        .collect()
+}
+
+fn gpu_kind(kind: wgpu::DeviceType) -> grimlite_egui::perf::GpuKind {
+    use grimlite_egui::perf::GpuKind;
+    match kind {
+        wgpu::DeviceType::DiscreteGpu => GpuKind::Discrete,
+        wgpu::DeviceType::IntegratedGpu => GpuKind::Integrated,
+        wgpu::DeviceType::VirtualGpu => GpuKind::Virtual,
+        wgpu::DeviceType::Cpu => GpuKind::Software,
+        wgpu::DeviceType::Other => GpuKind::Other,
     }
 }
 
@@ -2134,6 +2237,22 @@ fn fps_counter(ctx: &egui::Context, origin_px: (f64, f64)) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The hardware view is taken once a CPU adapter's defaults are in, for the renderer the
+    /// player is built with (`use_software_renderer`, the same call `ActivePlayer::new` makes):
+    /// taken before, a CPU adapter's run read as wgpu with its render thread on.
+    #[test]
+    fn the_hardware_view_follows_the_renderer_the_player_builds() {
+        let src = include_str!("controller.rs");
+        let code = src.split("#[cfg(test)]").next().unwrap_or(src);
+        let defaults = code.find("apply_software_adapter_defaults(").expect("software defaults");
+        let view = code.find("mugetsu::hardware_view(").expect("hardware view");
+        assert!(defaults < view, "the view is taken before the software adapter defaults");
+        let call = &code[view..view + code[view..].find(");").expect("end of call")];
+        assert!(call.contains("use_software_renderer()"), "{call}");
+        let player = include_str!("../player.rs");
+        assert!(player.contains("if crate::mugetsu::use_software_renderer() {"));
+    }
 
     fn chrome() -> ChromeState {
         ChromeState {

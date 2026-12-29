@@ -10,6 +10,8 @@ mod filters;
 mod scene;
 mod shape;
 mod strip_cache;
+#[cfg(test)]
+mod parity_tests;
 
 pub use dirty::{PartialRedrawStats, default_partial_redraw_enabled};
 pub use strip_cache::{DEFAULT_STRIP_CACHE_MB, StripCacheStats, default_strip_cache_bytes};
@@ -651,10 +653,10 @@ fn aliasing_threshold_for_quality(_quality: StageQuality) -> Option<u8> {
 mod tests {
     use super::*;
     use ruffle_render::bitmap::{BitmapFormat, PixelSnapping};
-    use ruffle_render::commands::CommandHandler;
+    use ruffle_render::commands::{CommandHandler, RenderBlendMode};
     use ruffle_render::matrix::Matrix;
     use ruffle_render::transform::Transform;
-    use swf::Twips;
+    use swf::{BlendMode as SwfBlendMode, Twips};
 
     #[derive(Default)]
     struct RecordingTarget {
@@ -679,6 +681,123 @@ mod tests {
         ) {
             self.uploads.push((y_offset, rows_height, rgba_rows.to_vec()));
         }
+    }
+
+    fn test_rect(color: Color, x: f64, y: f64, w: f64, h: f64) -> CommandList {
+        let mut commands = CommandList::new();
+        commands.draw_rect(
+            color,
+            Matrix::create_box(w as f32, h as f32, Twips::from_pixels(x), Twips::from_pixels(y)),
+        );
+        commands
+    }
+
+    fn pixel(bytes: &[u8], width: usize, x: usize, y: usize) -> &[u8] {
+        &bytes[(y * width + x) * 4..(y * width + x) * 4 + 4]
+    }
+
+    #[test]
+    fn alpha_and_erase_without_layer_leave_backdrop_unchanged() {
+        for mode in [SwfBlendMode::Alpha, SwfBlendMode::Erase] {
+            let dims = ViewportDimensions {
+                width: 8,
+                height: 8,
+                scale_factor: 1.0,
+            };
+            let mut backend = SoftwareRenderBackend::new(RecordingTarget::default(), dims);
+            let mut commands = test_rect(Color::RED, 0.0, 0.0, 8.0, 8.0);
+            commands.blend(
+                test_rect(Color::WHITE, 2.0, 2.0, 2.0, 2.0),
+                RenderBlendMode::Builtin(mode),
+            );
+            backend.submit_frame(Color::BLACK, commands, Vec::new());
+            let bytes = &backend.target().uploads[0].2;
+            assert_eq!(pixel(bytes, 8, 0, 0), &[255, 0, 0, 255]);
+            assert_eq!(pixel(bytes, 8, 2, 2), &[255, 0, 0, 255]);
+        }
+    }
+
+    #[test]
+    fn alpha_inside_layer_is_confined_to_layer_content() {
+        let dims = ViewportDimensions {
+            width: 8,
+            height: 8,
+            scale_factor: 1.0,
+        };
+        let mut backend = SoftwareRenderBackend::new(RecordingTarget::default(), dims);
+        let mut commands = test_rect(Color::BLUE, 0.0, 0.0, 8.0, 8.0);
+        let mut layer = test_rect(Color::RED, 1.0, 1.0, 5.0, 5.0);
+        layer.blend(
+            test_rect(Color::WHITE, 2.0, 2.0, 2.0, 2.0),
+            RenderBlendMode::Builtin(SwfBlendMode::Alpha),
+        );
+        commands.blend(layer, RenderBlendMode::Builtin(SwfBlendMode::Layer));
+        backend.submit_frame(Color::BLACK, commands, Vec::new());
+        let bytes = &backend.target().uploads[0].2;
+        assert_eq!(pixel(bytes, 8, 0, 0), &[0, 0, 255, 255]);
+        assert_eq!(pixel(bytes, 8, 2, 2), &[255, 0, 0, 255]);
+        assert_eq!(pixel(bytes, 8, 5, 5), &[255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn alpha_clip_preserves_far_layer_pixel_when_source_is_off_origin() {
+        let dims = ViewportDimensions {
+            width: 32,
+            height: 32,
+            scale_factor: 1.0,
+        };
+        let mut backend = SoftwareRenderBackend::new(RecordingTarget::default(), dims);
+        let mut commands = test_rect(Color::BLUE, 0.0, 0.0, 32.0, 32.0);
+        let mut layer = test_rect(Color::RED, 1.0, 1.0, 30.0, 30.0);
+        layer.blend(
+            test_rect(Color::WHITE, 12.0, 12.0, 3.0, 3.0),
+            RenderBlendMode::Builtin(SwfBlendMode::Alpha),
+        );
+        commands.blend(layer, RenderBlendMode::Builtin(SwfBlendMode::Layer));
+        backend.submit_frame(Color::BLACK, commands, Vec::new());
+        let bytes = &backend.target().uploads[0].2;
+        assert_eq!(pixel(bytes, 32, 13, 13), &[255, 0, 0, 255]);
+        assert_eq!(pixel(bytes, 32, 25, 25), &[255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn offscreen_alpha_without_layer_leaves_existing_pixels_unchanged() {
+        let dims = ViewportDimensions {
+            width: 8,
+            height: 8,
+            scale_factor: 1.0,
+        };
+        let mut backend = SoftwareRenderBackend::new(RecordingTarget::default(), dims);
+        let handle = backend
+            .create_empty_texture(NonZeroU32::new(8).unwrap(), NonZeroU32::new(8).unwrap())
+            .unwrap();
+        backend
+            .render_offscreen(
+                handle.clone(),
+                test_rect(Color::RED, 0.0, 0.0, 8.0, 8.0),
+                StageQuality::High,
+                PixelRegion::for_whole_size(8, 8),
+            )
+            .unwrap();
+        let mut commands = CommandList::new();
+        commands.blend(
+            test_rect(Color::WHITE, 2.0, 2.0, 2.0, 2.0),
+            RenderBlendMode::Builtin(SwfBlendMode::Alpha),
+        );
+        let sync = backend
+            .render_offscreen(
+                handle,
+                commands,
+                StageQuality::High,
+                PixelRegion::for_whole_size(8, 8),
+            )
+            .unwrap();
+        let mut bytes = Vec::new();
+        backend
+            .resolve_sync_handle(sync, Box::new(|buf, _| bytes.extend_from_slice(buf)))
+            .unwrap();
+        assert_eq!(pixel(&bytes, 8, 0, 0), &[255, 0, 0, 255]);
+        assert_eq!(pixel(&bytes, 8, 2, 2), &[255, 0, 0, 255]);
     }
 
     #[test]
@@ -1780,5 +1899,13 @@ mod tests {
             partial.framebuffer.data_as_u8_slice(),
             reference.framebuffer.data_as_u8_slice()
         );
+    }
+}
+
+impl<T: SoftwareTarget> SoftwareRenderBackend<T> {
+    /// BeastQuest: whether partial redraw is on, as the dirty tracker holds it (the log reads
+    /// this, not the `RUFFLE_PARTIAL_REDRAW` default).
+    pub fn partial_redraw_enabled(&self) -> bool {
+        self.dirty_tracker.is_enabled()
     }
 }

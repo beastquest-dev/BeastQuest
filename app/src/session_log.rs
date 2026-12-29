@@ -7,7 +7,9 @@
 //!   (the session log is written on another thread and may not get the last lines out), kept
 //!   `CRASH_KEEP_DAYS` days.
 //!
-//! Every line written to either passes through `redact_line` first.
+//! Every line written to either passes through `redact_line` first. Save All Logs (Report a
+//! problem) copies the session log into a folder of its own under `Saved logs` here, which
+//! `tidy` leaves alone.
 
 use chrono::{DateTime, NaiveDateTime, Utc};
 use std::borrow::Cow;
@@ -139,6 +141,7 @@ pub fn open_session(dir: &Path, now: DateTime<Utc>) -> io::Result<(PathBuf, Sess
         eprintln!("Couldn't tidy the logs folder: {err}");
     }
     let (path, file) = create_new_named(dir, SESSION_PREFIX, now, SESSION_SUFFIX)?;
+    grimlite_egui::tools::report::save_logs::note_session_log(&path);
     Ok((path, SessionWriter::new(file, redact_line, SESSION_CAP_BYTES)))
 }
 
@@ -207,6 +210,111 @@ impl<W: Write> Drop for SessionWriter<W> {
     fn drop(&mut self) {
         let _ = self.flush();
     }
+}
+
+/// The longest Save All Logs waits for the session log's writer. It waits on the window's
+/// thread, so the window stays frozen that long at most.
+pub const SAVE_FLUSH_WAIT: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// Lines waiting for the log's own thread; past this, new lines are dropped so the game never
+/// waits on the disk (what `tracing_appender::non_blocking` did before).
+const PIPE_LINES: usize = 128_000;
+
+enum PipeMsg {
+    Line(Vec<u8>),
+    /// Everything sent before it is in the file once the answer comes.
+    Flush(std::sync::mpsc::Sender<()>),
+    Stop,
+}
+
+/// The session log's writer for `tracing`: each line goes to the log's own thread. Unlike
+/// `tracing_appender::non_blocking`, `PipeFlush::flush` waits until every earlier line is in
+/// the file, so Save All Logs copies the whole log.
+#[derive(Clone)]
+pub struct PipeWriter(std::sync::mpsc::SyncSender<PipeMsg>);
+
+impl Write for PipeWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        // Full or closed: the line is dropped, never waited for.
+        let _ = self.0.try_send(PipeMsg::Line(buf.to_vec()));
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Asks the log's thread to write out everything sent so far.
+#[derive(Clone)]
+pub struct PipeFlush(std::sync::mpsc::SyncSender<PipeMsg>);
+
+impl PipeFlush {
+    /// Waits, at most `timeout`, until every line sent before this call is in the file. False
+    /// when the time ran out or the log's thread has ended.
+    pub fn flush(&self, timeout: std::time::Duration) -> bool {
+        let (done, wait) = std::sync::mpsc::channel::<()>();
+        let deadline = std::time::Instant::now() + timeout;
+        send_by(&self.0, PipeMsg::Flush(done), deadline)
+            && wait.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())).is_ok()
+    }
+}
+
+/// Ends the log's thread when dropped, after it writes out what it holds (waiting at most a
+/// second, as `tracing_appender`'s guard did).
+pub struct PipeGuard {
+    tx: std::sync::mpsc::SyncSender<PipeMsg>,
+    done: std::sync::mpsc::Receiver<()>,
+}
+
+impl Drop for PipeGuard {
+    fn drop(&mut self) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        if send_by(&self.tx, PipeMsg::Stop, deadline) {
+            let _ = self.done.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()));
+        }
+    }
+}
+
+/// Sends `msg` when the queue has room by `deadline`; false when it had none or the thread ended.
+fn send_by(tx: &std::sync::mpsc::SyncSender<PipeMsg>, mut msg: PipeMsg, deadline: std::time::Instant) -> bool {
+    loop {
+        match tx.try_send(msg) {
+            Ok(()) => return true,
+            Err(std::sync::mpsc::TrySendError::Full(back)) if std::time::Instant::now() < deadline => {
+                msg = back;
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            Err(_) => return false,
+        }
+    }
+}
+
+/// Starts the log's thread over `writer`.
+pub fn pipe<W: Write + Send + 'static>(mut writer: W) -> (PipeWriter, PipeFlush, PipeGuard) {
+    let (tx, rx) = std::sync::mpsc::sync_channel(PIPE_LINES);
+    let (finished, done) = std::sync::mpsc::channel();
+    let spawned = std::thread::Builder::new().name("session log".into()).spawn(move || {
+        for msg in rx {
+            match msg {
+                PipeMsg::Line(line) => {
+                    let _ = writer.write_all(&line);
+                }
+                PipeMsg::Flush(answer) => {
+                    let _ = writer.flush();
+                    let _ = answer.send(());
+                }
+                PipeMsg::Stop => break,
+            }
+        }
+        let _ = writer.flush();
+        drop(writer);
+        let _ = finished.send(());
+    });
+    if let Err(err) = spawned {
+        eprintln!("Couldn't start the session log's thread: {err}");
+    }
+    (PipeWriter(tx.clone()), PipeFlush(tx.clone()), PipeGuard { tx, done })
 }
 
 /// What a crash file says: the error, where it happened, the game script's stack if there was
@@ -403,6 +511,33 @@ mod tests {
     }
 
     #[test]
+    fn saved_logs_folders_are_left_alone_and_get_this_session() {
+        use grimlite_egui::tools::report::save_logs;
+        let dir = TempDir::new("saved");
+        let kept = dir.0.join(save_logs::SAVED_DIR).join("20261201-0900");
+        fs::create_dir_all(&kept).unwrap();
+        fs::write(kept.join("Hero.log"), "old save\n").unwrap();
+        for day in 1..=9 {
+            let (_, mut writer) = open_session(&dir.0, at(day, 9)).unwrap();
+            writeln!(writer, "session {day}").unwrap();
+        }
+        assert_eq!(fs::read_to_string(kept.join("Hero.log")).unwrap(), "old save\n");
+        assert_eq!(names(&dir.0, SESSION_PREFIX).len(), MAX_SESSIONS);
+
+        // A save goes beside the session logs and takes this session's log, cut. (`save_now`
+        // reads the path `open_session` noted, which the other tests here change as they run.)
+        let (path, mut writer) = open_session(&dir.0, at(10, 9)).unwrap();
+        writeln!(writer, "map loaded").unwrap();
+        drop(writer);
+        let snapshot = grimlite_bot::control::log_export::LogSnapshot { stamp: "20261210-0900".into(), tabs: vec![] };
+        let root = path.parent().unwrap().join(save_logs::SAVED_DIR);
+        let saved = save_logs::save_all(&root, &snapshot, Some(&path)).unwrap();
+        assert!(saved.folder.starts_with(dir.0.join(save_logs::SAVED_DIR)), "{}", saved.folder.display());
+        assert!(saved.files.iter().any(|f| f == save_logs::SESSION_FILE));
+        assert!(fs::read_to_string(saved.folder.join(save_logs::SESSION_FILE)).unwrap().contains("map loaded"));
+    }
+
+    #[test]
     fn old_sessions_give_way_to_keep_the_total_under_the_cap() {
         let dir = TempDir::new("total");
         let big = vec![b'x'; 6 * 1024 * 1024];
@@ -533,5 +668,59 @@ mod tests {
             #[cfg(target_os = "macos")]
             assert!(text.contains("~/Library/Logs/BeastQuest"), "{text}");
         }
+    }
+
+    /// A writer that takes its time with each line, like a slow disk.
+    struct Slow(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl Write for Slow {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_flush_waits_until_every_earlier_line_is_written() {
+        let out = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (mut writer, flush, guard) = pipe(Slow(out.clone()));
+        for n in 1..=5 {
+            writer.write_all(format!("line {n}\n").as_bytes()).unwrap();
+        }
+        assert!(flush.flush(std::time::Duration::from_secs(5)));
+        let text = String::from_utf8(out.lock().unwrap().clone()).unwrap();
+        assert_eq!(text, "line 1\nline 2\nline 3\nline 4\nline 5\n");
+        drop(guard);
+        writer.write_all(b"after the end\n").unwrap();
+        assert!(!flush.flush(std::time::Duration::from_millis(200)), "the thread has ended");
+    }
+
+    /// A writer stuck on a slow disk holds Save All Logs (and the window) for `SAVE_FLUSH_WAIT`
+    /// at most, and the answer says it did not finish.
+    #[test]
+    fn a_stuck_writer_holds_a_save_for_a_moment_only() {
+        assert!(SAVE_FLUSH_WAIT <= std::time::Duration::from_millis(300), "{SAVE_FLUSH_WAIT:?}");
+        struct Stuck;
+        impl Write for Stuck {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                std::thread::sleep(std::time::Duration::from_secs(3));
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let (mut writer, flush, guard) = pipe(Stuck);
+        writer.write_all(b"a line the disk is slow to take\n").unwrap();
+        let asked = std::time::Instant::now();
+        assert!(!flush.flush(SAVE_FLUSH_WAIT), "the writer had not finished");
+        assert!(asked.elapsed() < std::time::Duration::from_millis(800), "{:?}", asked.elapsed());
+        drop(guard);
     }
 }

@@ -41,16 +41,68 @@ fn is_in(bot: &Bot, flash: &Flash) -> bool {
     bot.is_logged_in() || flash.call_bool("isLoggedIn", &[]).unwrap_or(false)
 }
 
-/// Logs out and waits until the game says so. `false` when it does not, or `go_on` said no.
-fn log_out(bot: &Bot, flash: &Flash, go_on: &dyn Fn() -> bool) -> bool {
-    let _ = flash.call_bool("logout", &[]);
-    relogin::poll(go_on, LOGOUT_LIMIT, || !is_in(bot, flash)) == Some(true)
+/// What the host said to `logout` (`Player.Logout` in the host movie). The host answers `true`
+/// or one of its own codes, never the game's words; the reasons here are made from that code.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum LogoutAnswer {
+    /// Taken, or no clear answer (an older host movie, or the call did not get through): wait
+    /// for the game to leave, as before.
+    Taken,
+    /// Nothing will log out (the game is not loaded, or has no logout to call): said at once.
+    Refused(String),
+    /// The game threw while logging out. It may have logged out all the same, so this is waited
+    /// on like `Taken`; the reason is only given when the game did not leave.
+    Threw(String),
+}
+
+/// Asks the game to log out.
+pub(crate) fn ask_logout(flash: &Flash) -> LogoutAnswer {
+    flash.call_str("logout", &[]).map_or(LogoutAnswer::Taken, |answer| read_logout(&answer))
+}
+
+/// Reads the host's answer to `logout`.
+pub(crate) fn read_logout(answer: &str) -> LogoutAnswer {
+    let code = answer.trim().trim_matches('"');
+    match code {
+        _ if code.is_empty() || code.eq_ignore_ascii_case("true") => LogoutAnswer::Taken,
+        "no-game" => LogoutAnswer::Refused("the game is not loaded".into()),
+        "no-logout" => LogoutAnswer::Refused("the game has no logout to call on this screen".into()),
+        _ => LogoutAnswer::Threw(match code.strip_prefix("error:") {
+            Some(id) if !id.is_empty() && id.len() <= 6 && id.bytes().all(|b| b.is_ascii_digit()) => {
+                format!("the game raised error #{id}")
+            }
+            _ if code.starts_with("error") => "the game raised an error".into(),
+            _ => "the game said no".into(),
+        }),
+    }
+}
+
+/// Why logging out did not end with the tab out.
+enum NotOut {
+    /// The host said nothing will log out.
+    Refused(String),
+    /// Still in after `LOGOUT_LIMIT`, or `go_on` said no; with why, when the game threw.
+    Waited(Option<String>),
+}
+
+/// Logs out and waits until the game says so.
+fn log_out(bot: &Bot, flash: &Flash, go_on: &dyn Fn() -> bool) -> Result<(), NotOut> {
+    let threw = match ask_logout(flash) {
+        LogoutAnswer::Refused(why) => return Err(NotOut::Refused(why)),
+        LogoutAnswer::Threw(why) => Some(why),
+        LogoutAnswer::Taken => None,
+    };
+    if relogin::poll(go_on, LOGOUT_LIMIT, || !is_in(bot, flash)) == Some(true) {
+        Ok(())
+    } else {
+        Err(NotOut::Waited(threw))
+    }
 }
 
 /// Undoes a login that must not stay, also one that comes in late.
 fn undo_login(bot: &Bot, flash: &Flash, go_on: &dyn Fn() -> bool) -> bool {
     (0..LOGOUTS).any(|_| {
-        log_out(bot, flash, go_on) && relogin::poll(go_on, LATE_LOGIN, || is_in(bot, flash)) == Some(false)
+        log_out(bot, flash, go_on).is_ok() && relogin::poll(go_on, LATE_LOGIN, || is_in(bot, flash)) == Some(false)
     })
 }
 
@@ -183,8 +235,20 @@ fn log_out_and_in(
     if !wanted() {
         return Err(stopped().unwrap_or_else(switched_off));
     }
-    if is_in(bot, flash) && !log_out(bot, flash, &wanted) {
-        return Err(stopped().unwrap_or_else(|| ControlError::new(ErrorCode::GameError, "The game did not log out.")));
+    if is_in(bot, flash) {
+        match log_out(bot, flash, &wanted) {
+            Ok(()) => {}
+            // Said at once, and no login goes out.
+            Err(NotOut::Refused(why)) => {
+                return Err(ControlError::new(ErrorCode::GameError, format!("Logout failed: {why}.")));
+            }
+            Err(NotOut::Waited(threw)) => {
+                return Err(stopped().unwrap_or_else(|| match threw {
+                    Some(why) => ControlError::new(ErrorCode::GameError, format!("Logout failed: {why}.")),
+                    None => ControlError::new(ErrorCode::GameError, "The game did not log out."),
+                }));
+            }
+        }
     }
 
     let why = match relogin::bring_back_once(bot, server, Duration::ZERO, &go_on, permit) {

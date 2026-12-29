@@ -130,6 +130,9 @@ pub struct RuffleGui {
     drop_filter_generation: Option<u64>,
     /// Where the last UI pass left room for the game, in points (`None` until a tab shows).
     game_rect: Option<egui::Rect>,
+    /// Low-memory mode per tab, saved per account (made with the first tab, which knows where
+    /// settings are kept).
+    low_memory: Option<grimlite_egui::tools::low_memory::LowMemoryTabs>,
 }
 
 impl RuffleGui {
@@ -140,6 +143,9 @@ impl RuffleGui {
         default_launch_options: LaunchOptions,
         preferences: GlobalPreferences,
     ) -> Self {
+        let control_registry = Arc::new(grimlite_bot::control::registry::TabRegistry::default());
+        // Save All Logs lists these tabs on every system (the helper launcher is Unix only).
+        grimlite_bot::control::log_export::register_tabs(&control_registry);
         Self {
             was_suspended_before_debug: false,
 
@@ -162,6 +168,7 @@ impl RuffleGui {
             preferences,
             tab_uis: HashMap::new(),
             tab_bots: Vec::new(),
+            low_memory: None,
             active_tab_id: 0,
             perf_bridge: Arc::new(grimlite_egui::perf::PerfBridge::new(
                 grimlite_egui::perf::PerfView {
@@ -170,9 +177,11 @@ impl RuffleGui {
                     settings: crate::mugetsu::perf_settings(),
                     retina: false,
                     last_freed: None,
+                    hardware: Default::default(),
+                    ..Default::default()
                 },
             )),
-            control_registry: Arc::new(grimlite_bot::control::registry::TabRegistry::default()),
+            control_registry,
             control_bridge: cfg!(unix).then(|| {
                 Arc::new(grimlite_egui::ai_control::ControlBridge::new(
                     grimlite_egui::ai_control::ControlView::default(),
@@ -233,6 +242,10 @@ impl RuffleGui {
         );
         self.control_registry.register(tab_id, &bot);
         alerts().attach(tab_id, &bot);
+        if self.low_memory.is_none() {
+            let path = grimlite_egui::tools::low_memory::LowMemoryStore::path_for(&bot.scripts_state_path());
+            self.low_memory = Some(grimlite_egui::tools::low_memory::LowMemoryTabs::new(path));
+        }
         if !self.tab_bots.iter().any(|(id, _)| *id == tab_id) {
             self.tab_bots.push((tab_id, bot));
         }
@@ -289,6 +302,9 @@ impl RuffleGui {
     pub fn remove_tab(&mut self, tab_id: u64) {
         self.tab_uis.remove(&tab_id);
         self.tab_bots.retain(|(id, _)| *id != tab_id);
+        if let Some(low_memory) = &mut self.low_memory {
+            low_memory.remove(tab_id);
+        }
         alerts().detach(tab_id);
         self.control_registry.remove(tab_id);
     }
@@ -300,6 +316,11 @@ impl RuffleGui {
         }
         self.active_tab_id = 0;
         self.control_registry.clear();
+        // The tabs are gone and their ids are never used again: their low-memory state and
+        // changes not taken yet go too (the saved choice per account stays).
+        if let Some(low_memory) = &mut self.low_memory {
+            low_memory.clear();
+        }
     }
 
     /// Renders all of the main Ruffle UI, including the main menu and context menus.
@@ -328,6 +349,7 @@ impl RuffleGui {
         self.dialogs.show(&locale, egui_ctx, player.as_deref_mut());
 
         // Account tabs: drawn in the shell's top bar.
+        let low_memory = &mut self.low_memory;
         let descriptors: Vec<grimlite_egui::TabDescriptor> = self
             .tab_bots
             .iter()
@@ -342,11 +364,22 @@ impl RuffleGui {
                     id: *id,
                     label,
                     logged_in: snap.logged_in,
+                    account_known: snap.logged_in && !snap.username.trim().is_empty(),
                     bot_running,
                     low_resource: bot.options.is_low_resource_mode(),
+                    low_memory: low_memory.as_mut().is_some_and(|tabs| {
+                        let account = (snap.logged_in && !snap.username.trim().is_empty()).then_some(snap.username.as_str());
+                        tabs.seen(*id, account);
+                        tabs.is_on(*id)
+                    }),
                 }
             })
             .collect();
+        let busy = grimlite_egui::perf::RestartBusy {
+            logged_in_tabs: descriptors.iter().filter(|tab| tab.logged_in).count(),
+            running_bots: descriptors.iter().filter(|tab| tab.bot_running).count(),
+        };
+        self.perf_bridge.update_view(|view| view.busy = busy);
         if let Some(active_ui) = self.tab_uis.get_mut(&self.active_tab_id) {
             let frame = active_ui.show_desktop(egui_ctx, egui_ui, &descriptors, self.active_tab_id);
             self.game_rect = Some(frame.game_rect);
@@ -372,7 +405,10 @@ impl RuffleGui {
                     PerfAction::SetSettings(settings) => Setting::PerfSettings(settings),
                     PerfAction::ApplyPreset(preset) => Setting::LagPreset(preset),
                     PerfAction::FreeMemoryNow => Setting::FreeMemory,
+                    PerfAction::SetHardware(settings) => { crate::mugetsu::save_hardware(settings); continue; }
                     PerfAction::RestartGame => Setting::RestartGame,
+                    PerfAction::SetSmooth(on) => Setting::Interpolation(on),
+                    PerfAction::RestartApp => Setting::Restart,
                 };
                 let _ = self
                     .event_loop
@@ -534,6 +570,24 @@ impl RuffleGui {
     }
 
     /// Toggles Low Resource Mode (Flash rendering suspended) for a specific account tab.
+    /// Turns low-memory mode on or off for a tab and saves it for its account; the player
+    /// takes it through [`Self::take_low_memory_changes`].
+    pub fn set_tab_low_memory(&mut self, tab_id: u64, on: bool) -> Result<(), String> {
+        self.low_memory.as_mut().ok_or("No tab is open yet.")?.set(tab_id, on)
+    }
+
+    /// Low-memory changes the tabs' players still have to take: `(tab id, on)`.
+    pub fn take_low_memory_changes(&mut self) -> Vec<(u64, bool)> {
+        self.low_memory.as_mut().map(|tabs| tabs.take_pending()).unwrap_or_default()
+    }
+
+    /// Puts back a change a busy player could not take yet.
+    pub fn retry_low_memory_change(&mut self, tab_id: u64, on: bool) {
+        if let Some(tabs) = &mut self.low_memory {
+            tabs.retry(tab_id, on);
+        }
+    }
+
     pub fn toggle_tab_low_resource(&self, tab_id: u64) {
         if let Some((_, bot)) = self.tab_bots.iter().find(|(id, _)| *id == tab_id) {
             let cur = bot.options.is_low_resource_mode();

@@ -104,6 +104,9 @@ pub struct MovieLibrary<'gc> {
     /// AQW build: see `Library::finalize_movie_libraries`.
     #[collect(require_static)]
     aqw_gc: LibraryGcState,
+    /// AQW build: which library this is, among all ever made (see `Library::library_at_serial`).
+    #[collect(require_static)]
+    aqw_serial: u64,
     swf: SwfMovie<'gc>,
     characters: HashMap<CharacterId, Character<'gc>>,
     export_characters: Avm1PropertyMap<'gc, CharacterId>,
@@ -119,9 +122,19 @@ impl<'gc> MovieLibrary<'gc> {
         self.swf
     }
 
+    /// AQW build: which library this is: a new library at the address of a freed one has
+    /// another (see `Library::library_at_serial`).
+    pub fn serial(&self) -> u64 {
+        self.aqw_serial
+    }
+
     pub fn new(swf: SwfMovie<'gc>) -> Self {
+        thread_local! {
+            static NEXT_SERIAL: std::cell::Cell<u64> = const { std::cell::Cell::new(1) };
+        }
         Self {
             aqw_gc: Default::default(),
+            aqw_serial: NEXT_SERIAL.with(|next| next.replace(next.get() + 1)),
             swf,
             characters: HashMap::new(),
             imported_assets: HashMap::new(),
@@ -524,6 +537,30 @@ impl<'gc> Trace<'gc> for Revive<'_, 'gc> {
     fn trace_gc_weak(&mut self, _gc: gc_arena::GcWeak<'gc, ()>) {}
 }
 
+/// AQW build: the libraries freed and not replaced since, and the lookups of them (see
+/// `Library::report_freed_lookup`). An address leaves it only when a new library is made there,
+/// so a lookup long after the free is still counted.
+#[derive(Default)]
+struct FreedRecord {
+    /// By address: the freed movie's URL, and whether the sweep that freed it is through.
+    addresses: std::cell::RefCell<FnvHashMap<usize, (String, bool)>>,
+    /// Lookups counted, all of them and those by address alone (`Library::library_at`).
+    lookups: std::cell::Cell<u64>,
+    by_address: std::cell::Cell<u64>,
+    /// The URL of the last one counted.
+    last: std::cell::RefCell<String>,
+    /// Warnings logged (the first few lookups only).
+    warned: std::cell::Cell<u32>,
+}
+
+impl FreedRecord {
+    /// The most freed addresses kept: the allocator reuses addresses, so it rarely gets near;
+    /// past it the record starts over.
+    const MAX: usize = 16384;
+    /// The lookups that also log a warning.
+    const WARNINGS: u32 = 50;
+}
+
 /// AQW build: by the movie's address (`Library::movie_addr`): a library holds its movie
 /// (`MovieLibrary::swf`), so an address in here is a live movie's, and a library can be found
 /// from a place that can't hold a `'gc` handle (see `Library::library_at`).
@@ -671,11 +708,10 @@ pub struct Library<'gc> {
     /// prototypes.
     avm2_class_registry: Avm2ClassRegistry<'gc>,
 
-    /// AQW build: libraries freed so far, and the movies they belonged to, by address with
-    /// their URL (to report any later lookup, which would mean a library was freed while still
-    /// needed; an address is forgotten when a new library is made at it).
+    /// AQW build: the number of libraries freed so far, and the record of them kept to count
+    /// any later lookup (which would mean a library was freed while still needed).
     #[collect(require_static)]
-    aqw_freed: (usize, FnvHashMap<usize, String>),
+    aqw_freed: (usize, FreedRecord),
 
     /// AQW build: of those, gear SWFs freed out of a domain still in use (see the end of
     /// `sweep_movie_libraries`).
@@ -773,23 +809,41 @@ impl<'gc> Library<'gc> {
     /// one now. (If that movie is gone and a new one was loaded at the same address, this is
     /// the new one's: whoever asks draws for something that is gone too.)
     pub fn library_at(&self, addr: usize) -> Option<&MovieLibrary<'gc>> {
-        self.movie_libraries.0.get(&addr)
+        let library = self.movie_libraries.0.get(&addr);
+        if library.is_none() {
+            self.report_freed_lookup(addr, None);
+        }
+        library
+    }
+
+    /// AQW build: `library_at`, if the library there is still the one with this serial
+    /// (`MovieLibrary::serial`). For a recording that outlives the render it was made in: its
+    /// graphic may be gone by the time it is drawn again, its library freed and another movie
+    /// loaded at the same address.
+    pub fn library_at_serial(&self, addr: usize, serial: u64) -> Option<&MovieLibrary<'gc>> {
+        self.library_at(addr).filter(|library| library.aqw_serial == serial)
     }
 
     pub fn library_for_movie(&self, movie: SwfMovie<'gc>) -> Option<&MovieLibrary<'gc>> {
         let library = self.movie_libraries.get(movie);
         if library.is_none() {
-            self.report_freed_lookup(movie);
+            self.report_freed_lookup(Self::movie_addr(movie), Some(movie.url()));
         }
         library
     }
 
     pub fn library_for_movie_mut(&mut self, movie: SwfMovie<'gc>) -> &mut MovieLibrary<'gc> {
         if self.movie_libraries.get(movie).is_none() {
-            self.report_freed_lookup(movie);
+            let addr = Self::movie_addr(movie);
+            // (After the sweep no handle to the freed movie is left: one here is a new movie
+            // at its address, about to get its library. Before, it is the freed one.)
+            let swept = self.aqw_freed.1.addresses.get_mut().get(&addr).map(|e| e.1);
+            if swept == Some(false) {
+                self.report_freed_lookup(addr, Some(movie.url()));
+            }
             // (A new library at this address from here on: a new movie's, or this one's
             // again.)
-            self.aqw_freed.1.remove(&Self::movie_addr(movie));
+            self.aqw_freed.1.addresses.get_mut().remove(&addr);
         }
         self.movie_libraries.get_or_insert_mut(movie)
     }
@@ -799,24 +853,44 @@ impl<'gc> Library<'gc> {
     /// at such an address is not the freed one "still used" (that was reported once in a
     /// session that freed 5,400 libraries: the same file loaded again).
     pub fn forget_freed_addresses(&mut self) {
-        self.aqw_freed.1.clear();
+        for entry in self.aqw_freed.1.addresses.get_mut().values_mut() {
+            entry.1 = true;
+        }
     }
 
-    /// AQW build: warns (a limited number of times) when a freed library is looked up again.
-    fn report_freed_lookup(&self, movie: SwfMovie<'gc>) {
-        use std::sync::atomic::{AtomicU32, Ordering};
-        static REPORTED: AtomicU32 = AtomicU32::new(0);
-        if self
-            .aqw_freed
-            .1
-            .get(&Self::movie_addr(movie))
-            .is_some_and(|url| url == movie.url())
-            && REPORTED.fetch_add(1, Ordering::Relaxed) < 50
-        {
+    /// AQW build: counts a lookup that found no library at `addr` if a library freed there was
+    /// not replaced since (by a movie of `url`, if the lookup has a movie), and warns for the
+    /// first few. Lookups of libraries that were never there are not counted, nor lookups by a
+    /// movie once the sweep is through (that movie is a new one).
+    fn report_freed_lookup(&self, addr: usize, url: Option<&str>) {
+        let record = &self.aqw_freed.1;
+        let addresses = record.addresses.borrow();
+        let Some((freed_url, swept)) = addresses.get(&addr) else {
+            return;
+        };
+        if url.is_some_and(|url| url != freed_url) {
+            return;
+        }
+        // After the sweep no handle to the freed movie is left: a lookup by movie is a new
+        // movie at the address (the same file loaded again), whose library is not made yet.
+        if url.is_some() && *swept {
+            return;
+        }
+        record.lookups.set(record.lookups.get() + 1);
+        if url.is_none() {
+            record.by_address.set(record.by_address.get() + 1);
+        }
+        if *record.last.borrow() != *freed_url {
+            *record.last.borrow_mut() = freed_url.clone();
+        }
+        let warned = record.warned.get();
+        if warned < FreedRecord::WARNINGS {
+            record.warned.set(warned + 1);
             tracing::warn!(
                 target: "ruffle_aqw_perf",
-                "library of {} was freed but is still used",
-                movie.url()
+                "library of {freed_url} was freed but is still used (looked up by {}, {} its sweep)",
+                if url.is_some() { "movie" } else { "address" },
+                if *swept { "after" } else { "before" },
             );
         }
     }
@@ -847,6 +921,23 @@ impl<'gc> Library<'gc> {
             .known_movies()
             .find(|movie| movie.is_movie() && !movie.data().is_empty() && matches(movie.url()))
             .map(|movie| std::sync::Arc::new((*movie).clone()))
+    }
+
+    /// AQW build: the library at `addr` (of the movie at `url`) was freed.
+    fn note_freed(&mut self, addr: usize, url: String) {
+        self.aqw_freed.0 += 1;
+        self.aqw_freed.1.addresses.get_mut().insert(addr, (url, false));
+    }
+
+    /// AQW build, for the perf log: lookups of freed libraries so far (all, those by address
+    /// alone) and the URL of the last one.
+    pub fn freed_lookups(&self) -> (u64, u64, String) {
+        let record = &self.aqw_freed.1;
+        (
+            record.lookups.get(),
+            record.by_address.get(),
+            record.last.borrow().clone(),
+        )
     }
 
     /// AQW build, for the perf log.
@@ -940,8 +1031,8 @@ impl<'gc> Library<'gc> {
             .filter(|(_, library)| library.aqw_gc.testing.get())
             .map(|(addr, _)| *addr)
             .collect();
-        if self.aqw_freed.1.len() > 4096 {
-            self.aqw_freed.1.clear();
+        if self.aqw_freed.1.addresses.get_mut().len() > FreedRecord::MAX {
+            self.aqw_freed.1.addresses.get_mut().clear();
         }
         for addr in dead {
             if let Some(library) = self.movie_libraries.0.remove(&addr) {
@@ -963,9 +1054,8 @@ impl<'gc> Library<'gc> {
                     }),
                 );
                 drop(shared);
-                self.aqw_freed.0 += 1;
                 // (Its movie wasn't reached, but nothing is swept yet: it can still be read.)
-                self.aqw_freed.1.insert(addr, library.swf.url().to_owned());
+                self.note_freed(addr, library.swf.url().to_owned());
             }
         }
 
@@ -1498,5 +1588,87 @@ impl<'gc> FontMap<'gc> {
 
     pub fn iter_all(&self) -> impl Iterator<Item = Font<'gc>> {
         self.0.values().copied()
+    }
+}
+
+#[cfg(test)]
+mod freed_lookup_tests {
+    use super::*;
+
+    const URL: &str = "https://game.aq.com/game/gamefiles/maps/town.swf";
+
+    /// After the sweep no handle to the freed movie is left, so a movie at that address is a new
+    /// one (the same file loaded again): looking for its library before it is made is no use of
+    /// the freed one. Before the sweep the same lookup is the freed movie, and counts.
+    /// A recording keeps a movie by its address (replay's `ShapeSource`), and frame
+    /// interpolation replays it after a mid-frame change, when its graphic may be gone. If the
+    /// library there was freed and a new one made at the same address, the recording must not
+    /// get the new one: it asks with the serial of the library it saw.
+    #[test]
+    fn a_lookup_with_an_old_librarys_serial_misses_the_new_library_at_its_address() {
+        gc_arena::arena::rootless_mutate(|mc| {
+            let movie = SwfMovie::new(mc, SwfMovieData::error_movie(URL.to_owned()));
+            let addr = Library::movie_addr(movie);
+            let mut library = Library::empty();
+            let old = library.library_for_movie_mut(movie).serial();
+            assert!(library.library_at_serial(addr, old).is_some());
+
+            library.movie_libraries.0.remove(&addr);
+            library.note_freed(addr, URL.to_owned());
+            library.forget_freed_addresses();
+            let new = library.library_for_movie_mut(movie).serial();
+            assert_ne!(old, new);
+            assert!(library.library_at(addr).is_some(), "the new library is there");
+            assert!(library.library_at_serial(addr, old).is_none(), "but not for the old recording");
+            assert!(library.library_at_serial(addr, new).is_some());
+        });
+    }
+
+    #[test]
+    fn a_new_movie_at_a_swept_address_is_not_a_freed_lookup() {
+        gc_arena::arena::rootless_mutate(|mc| {
+            let movie = SwfMovie::new(mc, SwfMovieData::error_movie(URL.to_owned()));
+            let addr = Library::movie_addr(movie);
+            let mut library = Library::empty();
+            library.note_freed(addr, URL.to_owned());
+            assert!(library.library_for_movie(movie).is_none());
+            assert_eq!(library.freed_lookups(), (1, 0, URL.to_owned()), "before the sweep: the freed movie");
+            library.forget_freed_addresses();
+            assert!(library.library_for_movie(movie).is_none());
+            assert_eq!(library.freed_lookups(), (1, 0, URL.to_owned()), "after the sweep: a new movie, not counted");
+            library.library_for_movie_mut(movie);
+            assert!(library.library_for_movie(movie).is_some());
+            assert_eq!(library.freed_lookups().0, 1);
+        });
+    }
+
+    #[test]
+    fn a_freed_library_looked_up_again_is_counted_until_a_new_one_is_made_there() {
+        gc_arena::arena::rootless_mutate(|mc| {
+            let movie = SwfMovie::new(mc, SwfMovieData::error_movie(URL.to_owned()));
+            let addr = Library::movie_addr(movie);
+            let mut library = Library::empty();
+            library.library_for_movie_mut(movie);
+            assert!(library.library_at(addr).is_some());
+            assert!(library.library_at(addr + 8).is_none(), "never a library: not counted");
+            assert_eq!(library.freed_lookups(), (0, 0, String::new()));
+
+            // Freed, and its sweep through: still counted.
+            library.movie_libraries.0.remove(&addr);
+            library.note_freed(addr, URL.to_owned());
+            library.forget_freed_addresses();
+            assert!(library.library_at(addr).is_none());
+            assert_eq!(library.freed_lookups(), (1, 1, URL.to_owned()), "by address");
+            assert!(library.library_for_movie(movie).is_none());
+            assert_eq!(library.freed_lookups(), (1, 1, URL.to_owned()), "by movie after the sweep: a new movie");
+
+            // A new library at that address (a movie loaded there) ends the record.
+            library.library_for_movie_mut(movie);
+            assert!(library.library_at(addr).is_some());
+            assert!(library.library_for_movie(movie).is_some());
+            library.movie_libraries.0.remove(&addr);
+            assert!(library.library_at(addr).is_none(), "gone, but never freed");
+            assert_eq!(library.freed_lookups(), (1, 1, URL.to_owned()));
+        });
     }
 }

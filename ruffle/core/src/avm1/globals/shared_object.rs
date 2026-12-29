@@ -142,6 +142,7 @@ fn get_local<'gc>(
     let movie = activation.base_clip().movie();
     let Some(full_name) = local_shared_object_key(
         movie.url(),
+        movie.url(),
         &name.to_utf8_lossy(),
         local_path.as_deref(),
         secure,

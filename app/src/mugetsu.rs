@@ -241,6 +241,10 @@ pub fn graphics_startup_begin(vulkan_wanted: bool, dx12_wanted: bool) {
 
 /// Called after every presented frame.
 pub fn frame_presented() {
+    // The first picture is shown: a start with hand-set hardware choices went well.
+    if HARDWARE_STARTING.load(Ordering::Relaxed) {
+        hardware_start_ended();
+    }
     if (VULKAN_STARTING.load(Ordering::Relaxed) || DX12_STARTING.load(Ordering::Relaxed))
         && FIRST_PRESENT.get_or_init(Instant::now).elapsed() > VULKAN_STARTUP_WINDOW
     {
@@ -512,6 +516,10 @@ pub enum Notice {
     },
     /// BeastQuest's memory passed the warning level of Options > Performance.
     MemoryHigh { now_mb: u64, warn_mb: u32 },
+    /// The last start ended before its first picture with hand-set hardware choices: these
+    /// (`turned_off`, in plain words) are on Auto now, the old settings kept as `kept_as`
+    /// (see `settle_hardware_start`).
+    SafeStart { turned_off: Vec<String>, kept_as: String },
 }
 
 /// Opens Windows' per-program graphics settings (the built-in graphics notice's button).
@@ -946,9 +954,45 @@ fn logical_scale(factor: f64) -> f64 {
 }
 
 /// The share of the window's width and height the game is drawn at (1 without Performance
-/// mode).
+/// mode), lower while the shown tab is lowered in the background (see
+/// `set_background_lowered`). The user's own choice is read each time, so one made while
+/// lowered is the one that comes back.
 pub fn render_scale() -> f64 {
-    performance().scale()
+    grimlite_egui::background_quality::drawn_scale(
+        performance().scale(),
+        BACKGROUND_LOWERED.load(Ordering::Relaxed),
+    )
+}
+
+/// Whether the shown tab is drawn at the background scale ("Lower quality in background").
+static BACKGROUND_LOWERED: AtomicBool = AtomicBool::new(false);
+
+/// The tab whose stage quality goes to Low while lowered (`active`), or `None`: none while not
+/// lowered, and none when the renderer draws its own smooth edges (`own_edges`, see
+/// `smooth_edges_for`). There a lower quality saves nothing and only changes what the game
+/// looks like (and, with Flash-style edges, swaps the process-wide edge mode, so a long hide
+/// would cost a tessellation of every shape on screen when shown); only the render scale drops.
+pub fn background_quality_tab(lower: bool, own_edges: bool, active: Option<u64>) -> Option<u64> {
+    if lower && !own_edges { active } else { None }
+}
+
+/// Whether the renderer draws its own smooth edges, so a lower stage quality saves nothing:
+/// Flash-style edges on wgpu (`flash_aa`), or the CPU renderer (`vello_cpu`, analytic edges at
+/// any quality; it turns the Flash-style switch off, so that switch alone reads as MSAA there).
+/// Only MSAA on wgpu draws less at Low.
+pub fn smooth_edges_for(flash_aa: bool, cpu_renderer: bool) -> bool {
+    flash_aa || cpu_renderer
+}
+
+/// `smooth_edges_for` the renderer this run draws with.
+pub fn renderer_smooths_edges() -> bool {
+    smooth_edges_for(ruffle_render::tessellator::flash_aa_switch(), crate::cpu_renderer_in_use())
+}
+
+/// Draws the shown tab at the background scale, or at the user's own again. -> whether it
+/// changed (the movie's size then needs working out again, as after a resize).
+pub fn set_background_lowered(on: bool) -> bool {
+    BACKGROUND_LOWERED.swap(on, Ordering::Relaxed) != on
 }
 
 /// A length of the window in the pixels the game is drawn at: the same without Performance
@@ -980,6 +1024,335 @@ pub fn slow_in_background() -> bool {
         .map_or_else(|| SLOW_IN_BACKGROUND.load(Ordering::Relaxed), |on| on != 0)
 }
 
+// --- Hardware settings (Options > Performance > Advanced) ----------------------------------
+//
+// GPU, render and present threads, worker threads and anti-aliasing, saved in their own file
+// (`grimlite_egui::perf::HARDWARE_FILE`). They are read once, before any thread exists, and take
+// effect at the next start; the defaults are what BeastQuest did before they existed.
+
+fn hardware_path() -> Option<PathBuf> {
+    config_dir().map(|dir| dir.join(grimlite_egui::perf::HARDWARE_FILE))
+}
+
+/// The hardware settings as saved when this run started (the defaults in tests), or Auto
+/// when the last start died before its first picture with hand-set choices (see
+/// `hardware_for_start`).
+pub fn hardware_at_start() -> &'static grimlite_egui::perf::HardwareSettings {
+    static AT_START: OnceLock<grimlite_egui::perf::HardwareSettings> = OnceLock::new();
+    AT_START.get_or_init(|| {
+        if cfg!(test) {
+            return Default::default();
+        }
+        config_dir().map(|dir| hardware_for_start(&dir)).unwrap_or_default()
+    })
+}
+
+// --- Safe start after a hand-set hardware choice ------------------------------------------
+//
+// A hardware choice made by hand in Options > Performance > Advanced (a graphics card, the
+// render or present thread, worker threads, MSAA) is used from the next start. Should one of
+// them crash BeastQuest before it shows anything (the present thread has never been run on
+// Linux or macOS), every later start would crash the same way. So a start with hand-set
+// choices leaves `HARDWARE_STARTING_FILE` until its first picture is shown (or it quits
+// normally before that); finding it, the next start runs with every choice on Auto, keeps the
+// saved file under a dated name and tells the player once. That start has no hand-set choices,
+// so it leaves no marker: a second crash in a row is an ordinary crash, never a loop.
+//
+// Only read before the single-instance lock (`hardware_for_start`, from `launch_args`): a
+// second copy started while the first is still starting must not move its files. The files
+// are moved and the marker written once the lock is held (`settle_hardware_start`).
+
+/// Left while a start with hand-set hardware choices has not shown its first picture.
+const HARDWARE_STARTING_FILE: &str = "beastquest-hardware-starting.txt";
+
+/// Whether this run left `HARDWARE_STARTING_FILE` (cleared at the first picture).
+static HARDWARE_STARTING: AtomicBool = AtomicBool::new(false);
+
+/// What the safe start turned off, for the player (see `Notice::SafeStart`).
+static SAFE_START_NOTICE: Mutex<Option<SafeStart>> = Mutex::new(None);
+
+/// A start that fell back to Auto: the hand-set `turned_off` choices, in plain words, and
+/// the file name the old settings are kept under.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SafeStart {
+    pub turned_off: Vec<String>,
+    pub kept_as: String,
+}
+
+/// The hand-set choices in `settings`, in plain words; none when everything is on Auto.
+fn hand_set_choices(settings: &grimlite_egui::perf::HardwareSettings) -> Vec<String> {
+    use grimlite_egui::perf::{AntiAliasing, Toggle};
+    let mut choices = Vec::new();
+    if let Some(gpu) = &settings.gpu {
+        choices.push(format!("graphics {gpu}"));
+    }
+    for (what, toggle) in [
+        ("render thread", settings.render_thread),
+        ("present thread", settings.present_thread),
+    ] {
+        if toggle != Toggle::Auto {
+            choices.push(format!("{what} {}", toggle.label()));
+        }
+    }
+    if settings.worker_threads != 0 {
+        choices.push(format!("{} worker threads", settings.worker_threads));
+    }
+    if settings.anti_aliasing != AntiAliasing::default() {
+        choices.push(format!("{} edges", settings.anti_aliasing.label()));
+    }
+    choices
+}
+
+/// The settings a start in `dir` uses: as saved, or the defaults (Auto) when the last start
+/// died before its first picture with hand-set choices. Reads only.
+fn hardware_for_start(dir: &Path) -> grimlite_egui::perf::HardwareSettings {
+    if dir.join(HARDWARE_STARTING_FILE).exists() {
+        grimlite_egui::perf::HardwareSettings::default()
+    } else {
+        grimlite_egui::perf::HardwareSettings::load(&dir.join(grimlite_egui::perf::HARDWARE_FILE))
+    }
+}
+
+/// Once the single-instance lock is held, at `now`: when the last start in `dir` died
+/// before its first picture, keeps the saved file under a dated name (never deleted) and
+/// returns what was turned off; then leaves the marker if `started` (what this run uses) has
+/// hand-set choices. Returns whether the marker was left.
+fn settle_start(
+    dir: &Path,
+    started: &grimlite_egui::perf::HardwareSettings,
+    now: chrono::DateTime<chrono::Local>,
+) -> (Option<SafeStart>, bool) {
+    let marker = dir.join(HARDWARE_STARTING_FILE);
+    let mut safe = None;
+    if marker.exists() {
+        let saved = dir.join(grimlite_egui::perf::HARDWARE_FILE);
+        let turned_off = hand_set_choices(&grimlite_egui::perf::HardwareSettings::load(&saved));
+        let stamp = now.format("%Y%m%d-%H%M%S");
+        let mut kept = dir.join(format!("beastquest-hardware-crashed-{stamp}.txt"));
+        let mut n = 2;
+        while kept.exists() {
+            kept = dir.join(format!("beastquest-hardware-crashed-{stamp}-{n}.txt"));
+            n += 1;
+        }
+        if saved.exists() {
+            // A rename keeps the file whole; should it fail, a copy, and the saved file set
+            // back to Auto (it must not hold the choices that crashed).
+            if std::fs::rename(&saved, &kept).is_err()
+                && std::fs::copy(&saved, &kept).is_ok()
+            {
+                let _ = std::fs::write(&saved, grimlite_egui::perf::HardwareSettings::default().to_text());
+            }
+        }
+        let _ = std::fs::remove_file(&marker);
+        if !turned_off.is_empty() {
+            let kept_as = kept
+                .file_name()
+                .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+            safe = Some(SafeStart { turned_off, kept_as });
+        }
+    }
+    let left = !hand_set_choices(started).is_empty()
+        && std::fs::create_dir_all(dir).is_ok()
+        && std::fs::write(&marker, started.to_text()).is_ok();
+    (safe, left)
+}
+
+/// Clears the marker this run left in `dir`: its first picture is shown, or it quits
+/// normally before that.
+fn start_went_well(dir: &Path) {
+    let _ = std::fs::remove_file(dir.join(HARDWARE_STARTING_FILE));
+}
+
+/// Called in `main` once the single-instance lock is held (see the section above).
+pub fn settle_hardware_start() {
+    let Some(dir) = config_dir() else {
+        return;
+    };
+    let (safe, left) = settle_start(&dir, hardware_at_start(), chrono::Local::now());
+    HARDWARE_STARTING.store(left, Ordering::SeqCst);
+    if let Some(safe) = safe {
+        tracing::warn!(
+            "The last start ended before its first picture with hand-set hardware choices ({}); they are on Auto for this start, the old settings kept as {}",
+            safe.turned_off.join(", "),
+            safe.kept_as
+        );
+        *SAFE_START_NOTICE.lock().unwrap_or_else(|e| e.into_inner()) = Some(safe);
+    }
+}
+
+/// The safe start's notice, the first time it is asked for (see `settle_hardware_start`).
+pub fn take_safe_start_notice() -> Option<Notice> {
+    take_safe_start(&SAFE_START_NOTICE).map(|safe| Notice::SafeStart {
+        turned_off: safe.turned_off,
+        kept_as: safe.kept_as,
+    })
+}
+
+fn take_safe_start(pending: &Mutex<Option<SafeStart>>) -> Option<SafeStart> {
+    pending.lock().unwrap_or_else(|e| e.into_inner()).take()
+}
+
+/// The first picture was shown, or BeastQuest is quitting normally: this start went well.
+pub fn hardware_start_ended() {
+    if HARDWARE_STARTING.swap(false, Ordering::SeqCst)
+        && let Some(dir) = config_dir()
+    {
+        start_went_well(&dir);
+    }
+}
+
+/// What the next start uses: the last saved (`save_hardware`), else as this run started.
+static HARDWARE_SAVED: Mutex<Option<grimlite_egui::perf::HardwareSettings>> = Mutex::new(None);
+
+pub fn saved_hardware() -> grimlite_egui::perf::HardwareSettings {
+    HARDWARE_SAVED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .unwrap_or_else(|| hardware_at_start().clone())
+}
+
+/// Saves a change from Options > Performance; it takes effect at the next start.
+pub fn save_hardware(settings: grimlite_egui::perf::HardwareSettings) {
+    tracing::info!(
+        target: "ruffle_aqw_perf",
+        "hardware settings saved for the next start: {}",
+        settings.to_text().trim().replace('\n', ", ")
+    );
+    if let Some(path) = hardware_path()
+        && let Err(error) = settings.save(&path)
+    {
+        tracing::warn!(
+            "Couldn't save the hardware settings to {}: {error}",
+            grimlite_bot::home_path::display_path(&path)
+        );
+    }
+    *HARDWARE_SAVED.lock().unwrap_or_else(|e| e.into_inner()) = Some(settings);
+}
+
+/// Flash-style edge smoothing (light on laptops) unless MSAA was picked in Options >
+/// Performance or the `msaa` switch is on (the way back should an item look wrong).
+pub fn flash_aa_on() -> bool {
+    flash_aa_for(exe_flag("msaa"), hardware_at_start().anti_aliasing)
+}
+
+fn flash_aa_for(msaa_switch: bool, picked: grimlite_egui::perf::AntiAliasing) -> bool {
+    !msaa_switch && picked == grimlite_egui::perf::AntiAliasing::FlashStyle
+}
+
+/// What the Performance window shows about the hardware: the settings (saved now and as this
+/// run started), what this run uses (`cpu_renderer`: the game is drawn by `vello_cpu`, see
+/// `hardware_in_use`), the adapters `gpus` found, cores and memory.
+pub fn hardware_view(
+    gpus: Vec<grimlite_egui::perf::GpuInfo>,
+    gpu_in_use: String,
+    cpu_renderer: bool,
+) -> grimlite_egui::perf::HardwareView {
+    use grimlite_egui::perf::HardwareView;
+    HardwareView {
+        saved: saved_hardware(),
+        started: hardware_at_start().clone(),
+        in_use: hardware_in_use(
+            gpu_in_use,
+            cpu_renderer,
+            ruffle_render_wgpu::render_thread::enabled(),
+            ruffle_render_wgpu::present::PresentThread::enabled(),
+            ruffle_render::tessellator::flash_aa_switch(),
+        ),
+        gpus,
+        cores: std::thread::available_parallelism().map_or(0, std::num::NonZero::get),
+        total_memory_mb: total_memory_mb(),
+    }
+}
+
+/// What this run draws with. The render and present threads and both kinds of wgpu edges are
+/// wgpu's: under the CPU renderer none of them runs, whatever their switches say, and its edges
+/// are analytic.
+fn hardware_in_use(
+    gpu: String,
+    cpu_renderer: bool,
+    render_thread: bool,
+    present_thread: bool,
+    flash_aa: bool,
+) -> grimlite_egui::perf::HardwareInUse {
+    use grimlite_egui::perf::AntiAliasing;
+    grimlite_egui::perf::HardwareInUse {
+        gpu,
+        render_thread: render_thread && !cpu_renderer,
+        present_thread: present_thread && !cpu_renderer,
+        worker_threads: rayon::current_num_threads(),
+        anti_aliasing: if cpu_renderer {
+            AntiAliasing::Analytic
+        } else if flash_aa {
+            AntiAliasing::FlashStyle
+        } else {
+            AntiAliasing::Msaa
+        },
+    }
+}
+
+/// The computer's memory in MB; 0 when it cannot be read.
+pub fn total_memory_mb() -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_to_string("/proc/meminfo").map_or(0, |text| meminfo_total_mb(&text))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut bytes: u64 = 0;
+        let mut size = std::mem::size_of::<u64>();
+        // SAFETY: `hw.memsize` is a 64-bit integer; `bytes` and `size` describe its buffer.
+        let read = unsafe {
+            libc::sysctlbyname(
+                c"hw.memsize".as_ptr(),
+                (&raw mut bytes).cast(),
+                &raw mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if read == 0 { bytes / (1024 * 1024) } else { 0 }
+    }
+    #[cfg(windows)]
+    {
+        // `MEMORYSTATUSEX` (sysinfoapi.h).
+        #[repr(C)]
+        #[derive(Default)]
+        struct Status {
+            length: u32,
+            memory_load: u32,
+            total_phys: u64,
+            avail_phys: u64,
+            total_page_file: u64,
+            avail_page_file: u64,
+            total_virtual: u64,
+            avail_virtual: u64,
+            avail_extended_virtual: u64,
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GlobalMemoryStatusEx(status: *mut Status) -> i32;
+        }
+        let mut status = Status { length: std::mem::size_of::<Status>() as u32, ..Default::default() };
+        // SAFETY: `status` is a `MEMORYSTATUSEX` with its length set, as the call requires.
+        if unsafe { GlobalMemoryStatusEx(&mut status) } != 0 { status.total_phys / (1024 * 1024) } else { 0 }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    {
+        0
+    }
+}
+
+/// `MemTotal` from `/proc/meminfo` (in kB there), in MB.
+#[cfg(any(target_os = "linux", test))]
+fn meminfo_total_mb(meminfo: &str) -> u64 {
+    meminfo
+        .lines()
+        .find_map(|line| line.strip_prefix("MemTotal:"))
+        .and_then(|rest| rest.split_whitespace().next()?.parse::<u64>().ok())
+        .map_or(0, |kb| kb / 1024)
+}
+
 fn perf_settings_path() -> Option<PathBuf> {
     config_dir().map(|dir| dir.join(grimlite_egui::perf::SETTINGS_FILE))
 }
@@ -992,6 +1365,11 @@ pub fn load_perf_settings() {
     grimlite_bot::options::set_new_tab_fps(settings.fps_cap);
     SLOW_IN_BACKGROUND.store(settings.slow_in_background, Ordering::Relaxed);
     *PERF_SETTINGS.lock().unwrap_or_else(|e| e.into_inner()) = Some(settings);
+    if let Some(dir) = config_dir() {
+        grimlite_egui::background_quality::load(
+            &dir.join(grimlite_egui::background_quality::SETTINGS_FILE),
+        );
+    }
 }
 
 /// The settings in force: the player's own, with what is held over them.
@@ -1520,8 +1898,48 @@ const BY_FILE: [(&str, &str); 11] = [
 ];
 
 /// The variables to set for the switches (`flag`, see `exe_flag`) and the saved frame
-/// interpolation setting: see `apply_drawing_switches`.
+/// interpolation setting, with the render and present threads left on Auto: see
+/// `apply_drawing_switches`.
 fn drawing_variables(flag: impl Fn(&str) -> bool, interpolation: bool) -> Vec<&'static str> {
+    use grimlite_egui::perf::Toggle;
+    drawing_variables_with(flag, interpolation, Toggle::Auto, Toggle::Auto)
+}
+
+/// Frames are shown from their own thread (`ruffle_render_wgpu::present`: on by default on
+/// Windows only); `SERIAL_PRESENT` keeps them on the main thread everywhere.
+const PRESENT_THREAD: &str = "RUFFLE_PRESENT_THREAD";
+const SERIAL_PRESENT: &str = "RUFFLE_SERIAL_PRESENT";
+
+/// `drawing_variables`, with the render and present threads as Options > Performance saved
+/// them. Auto keeps the rules from before the setting; On and Off set the thread, and the
+/// troubleshooting switches still have the last word (`no-render-thread`, and never a render
+/// thread without shape uploads).
+///
+/// The render thread needs the present thread: the window's frame goes to the present thread
+/// after the movie's own submit (`ruffle_render_wgpu::render_thread::run_after_picture`);
+/// without one the main thread shows it at once, before the render thread has submitted the
+/// picture. So a render thread turned on by hand (the setting or the `render-thread` file)
+/// brings the present thread with it where Auto leaves it off (off Windows), and a present
+/// thread turned Off keeps the render thread off. Auto never turns either on off Windows,
+/// where neither has been run.
+fn drawing_variables_with(
+    flag: impl Fn(&str) -> bool,
+    interpolation: bool,
+    render_thread: grimlite_egui::perf::Toggle,
+    present_thread: grimlite_egui::perf::Toggle,
+) -> Vec<&'static str> {
+    drawing_variables_for(flag, interpolation, render_thread, present_thread, cfg!(windows))
+}
+
+/// `drawing_variables_with` on Windows (`windows`) or elsewhere, for the tests of both.
+fn drawing_variables_for(
+    flag: impl Fn(&str) -> bool,
+    interpolation: bool,
+    render_thread: grimlite_egui::perf::Toggle,
+    present_thread: grimlite_egui::perf::Toggle,
+    windows: bool,
+) -> Vec<&'static str> {
+    use grimlite_egui::perf::Toggle;
     let mut vars = Vec::new();
     let safe = flag("safe-drawing");
     if safe {
@@ -1533,9 +1951,14 @@ fn drawing_variables(flag: impl Fn(&str) -> bool, interpolation: bool) -> Vec<&'
             vars.push(var);
         }
     }
-    // (Only where it has been tried: on Windows, with Vulkan and DirectX 12.)
-    if interpolation && !safe && cfg!(windows) {
+    // Auto: only where it has been tried, on Windows, with Vulkan and DirectX 12.
+    if render_thread.resolve(interpolation && !safe && windows) {
         vars.push(RENDER_THREAD);
+    }
+    match present_thread {
+        Toggle::Auto => {}
+        Toggle::On => vars.push(PRESENT_THREAD),
+        Toggle::Off => vars.push(SERIAL_PRESENT),
     }
     for (file, var) in BY_FILE {
         if flag(file) && !vars.contains(&var) {
@@ -1543,8 +1966,16 @@ fn drawing_variables(flag: impl Fn(&str) -> bool, interpolation: bool) -> Vec<&'
         }
     }
     // The render thread counts on new shapes having their own uploads: never without them.
-    if flag("no-render-thread") || !vars.contains(&"RUFFLE_SHAPE_UPLOADS") {
+    if flag("no-render-thread")
+        || !vars.contains(&"RUFFLE_SHAPE_UPLOADS")
+        || (render_thread == Toggle::Off && !flag("render-thread"))
+        || present_thread == Toggle::Off
+    {
         vars.retain(|var| *var != RENDER_THREAD);
+    }
+    // A render thread on where the present thread is not on by default: bring it along.
+    if vars.contains(&RENDER_THREAD) && !windows && !vars.contains(&PRESENT_THREAD) {
+        vars.push(PRESENT_THREAD);
     }
     vars
 }
@@ -1554,7 +1985,11 @@ fn drawing_variables(flag: impl Fn(&str) -> bool, interpolation: bool) -> Vec<&'
 pub fn render_thread_needs_restart() -> bool {
     plays_aqw()
         && !ruffle_render_wgpu::render_thread::enabled()
-        && drawing_variables(exe_flag, true).contains(&RENDER_THREAD)
+        && {
+            let saved = saved_hardware();
+            drawing_variables_with(exe_flag, true, saved.render_thread, saved.present_thread)
+                .contains(&RENDER_THREAD)
+        }
 }
 
 /// Called in `main` before any other thread exists, when AQW is played. The speed-ups of
@@ -1565,7 +2000,13 @@ pub fn render_thread_needs_restart() -> bool {
 /// `no-glow-batch` and `no-cache-steps` are checked while running).
 pub fn apply_drawing_switches() {
     let mut set_here = Vec::new();
-    for var in drawing_variables(exe_flag, saved_interpolation()) {
+    let hardware = hardware_at_start();
+    for var in drawing_variables_with(
+        exe_flag,
+        saved_interpolation(),
+        hardware.render_thread,
+        hardware.present_thread,
+    ) {
         // A value given from outside stays (`RUFFLE_LEAN_RENDER=every`, for tests).
         if std::env::var_os(var).is_none() {
             // SAFETY: called in `main`, before any other thread exists.
@@ -2137,6 +2578,73 @@ pub fn check_gpu_choice(
 
 #[cfg(test)]
 mod tests {
+    /// "Lower quality in background": a hidden tab is drawn at the background scale and gets
+    /// the user's own back when shown, also one the user picked while it was hidden.
+    #[test]
+    fn a_hidden_tab_drops_to_the_low_scale_and_returns_to_the_users_own() {
+        use super::*;
+        use grimlite_egui::background_quality::BACKGROUND_SCALE;
+        let before = PERFORMANCE.load(Ordering::Relaxed);
+        PERFORMANCE.store(Performance::Off as u8, Ordering::Relaxed);
+        assert_eq!(render_scale(), 1.0);
+        assert!(set_background_lowered(true), "hidden");
+        assert!(!set_background_lowered(true), "a second turn changes nothing");
+        assert_eq!(render_scale(), BACKGROUND_SCALE);
+        assert_eq!(drawn_len(1000), 500);
+        // The user picks Balanced while it is hidden (as `set_performance` does, without the file).
+        PERFORMANCE.store(Performance::Balanced as u8, Ordering::Relaxed);
+        assert_eq!(render_scale(), BACKGROUND_SCALE);
+        assert!(set_background_lowered(false), "shown");
+        assert_eq!(render_scale(), Performance::Balanced.scale());
+        PERFORMANCE.store(before, Ordering::Relaxed);
+    }
+
+    /// With Flash-style edges hiding drops only the scale: the edge switch and the process-wide
+    /// edge mode stay as they were through hide and show. Under MSAA the quality drops too.
+    #[test]
+    fn hiding_with_flash_style_edges_leaves_the_edge_mode_alone() {
+        use super::*;
+        use ruffle_render::tessellator::{edge_mode, flash_aa_switch};
+        let before = (flash_aa_switch(), edge_mode());
+        // Hidden, Flash-style edges.
+        set_background_lowered(true);
+        assert_eq!(background_quality_tab(true, true, Some(3)), None, "no quality change");
+        assert_eq!((flash_aa_switch(), edge_mode()), before);
+        // Shown again.
+        set_background_lowered(false);
+        assert_eq!(background_quality_tab(false, true, Some(3)), None);
+        assert_eq!((flash_aa_switch(), edge_mode()), before);
+        // Under MSAA the shown tab goes to Low while hidden, and not once shown.
+        assert_eq!(background_quality_tab(true, false, Some(3)), Some(3));
+        assert_eq!(background_quality_tab(false, false, Some(3)), None);
+    }
+
+    /// Under the CPU renderer the panel and the log never claim a wgpu thread or wgpu edges.
+    #[test]
+    fn the_cpu_renderer_is_shown_as_what_it_uses() {
+        use super::*;
+        use grimlite_egui::perf::AntiAliasing;
+        let cpu = hardware_in_use("llvmpipe".into(), true, true, true, false);
+        assert!(!cpu.render_thread && !cpu.present_thread);
+        assert_eq!(cpu.anti_aliasing, AntiAliasing::Analytic);
+        assert_eq!(hardware_in_use("x".into(), true, false, false, true).anti_aliasing, AntiAliasing::Analytic);
+        let gpu = hardware_in_use("RTX".into(), false, true, true, false);
+        assert!(gpu.render_thread && gpu.present_thread);
+        assert_eq!(gpu.anti_aliasing, AntiAliasing::Msaa);
+        assert_eq!(hardware_in_use("RTX".into(), false, false, false, true).anti_aliasing, AntiAliasing::FlashStyle);
+    }
+
+    /// The CPU renderer turns the Flash-style switch off, yet draws exact smooth edges at any
+    /// quality: hiding never drops its quality, as with Flash-style edges.
+    #[test]
+    fn hiding_under_the_cpu_renderer_keeps_the_quality() {
+        use super::*;
+        assert!(smooth_edges_for(false, true), "vello_cpu draws its own smooth edges");
+        assert!(smooth_edges_for(true, false) && !smooth_edges_for(false, false));
+        assert_eq!(background_quality_tab(true, smooth_edges_for(false, true), Some(3)), None);
+        assert_eq!(background_quality_tab(true, smooth_edges_for(false, false), Some(3)), Some(3));
+    }
+
     #[test]
     fn a_held_performance_setting_is_never_saved_as_the_players_own() {
         use super::*;
@@ -2278,6 +2786,123 @@ mod tests {
         assert_eq!(vars.iter().filter(|var| **var == THREAD).count(), 1);
     }
 
+    /// The drawing variables with the threads saved as `render` and `present`.
+    fn with(files: &[&str], interpolation: bool, render: Toggle, present: Toggle) -> Vec<&'static str> {
+        super::drawing_variables_with(|name| files.contains(&name), interpolation, render, present)
+    }
+
+    use grimlite_egui::perf::{AntiAliasing, HardwareSettings, Toggle};
+
+    #[test]
+    fn an_unchanged_install_starts_with_the_threads_and_edges_of_before() {
+        let unchanged = HardwareSettings::default();
+        let switch_sets: [&[&str]; 7] = [
+            &[],
+            &["safe-drawing"],
+            &["render-thread"],
+            &["no-render-thread"],
+            &["no-shape-uploads"],
+            &["render-thread", "no-shape-uploads"],
+            &["safe-drawing", "render-thread", "shape-uploads"],
+        ];
+        for files in switch_sets {
+            for interpolation in [false, true] {
+                let vars = with(files, interpolation, unchanged.render_thread, unchanged.present_thread);
+                // The rule from before the setting, written out.
+                let has = |name: &str| files.contains(&name);
+                let uploads = vars.contains(&"RUFFLE_SHAPE_UPLOADS");
+                let render_before = ((interpolation && !has("safe-drawing") && cfg!(windows)) || has("render-thread"))
+                    && !has("no-render-thread")
+                    && uploads;
+                assert_eq!(vars.contains(&THREAD), render_before, "{files:?} {interpolation}");
+                // The present thread is left to the renderer's own default (on on Windows),
+                // except that a render thread turned on by file brings it along elsewhere.
+                assert!(!vars.contains(&super::SERIAL_PRESENT), "{files:?}");
+                assert_eq!(vars.contains(&super::PRESENT_THREAD), render_before && !cfg!(windows), "{files:?}");
+                assert_eq!(vars, super::drawing_variables(|name| files.contains(&name), interpolation));
+            }
+        }
+        // Edges: Flash-style, MSAA only with its switch, as before.
+        assert_eq!(unchanged.anti_aliasing, AntiAliasing::FlashStyle);
+        assert!(super::flash_aa_for(false, unchanged.anti_aliasing));
+        assert!(!super::flash_aa_for(true, unchanged.anti_aliasing));
+    }
+
+    #[test]
+    fn the_saved_threads_and_edges_reach_the_renderer() {
+        // Render thread on without interpolation, off with it.
+        assert!(with(&[], false, Toggle::On, Toggle::Auto).contains(&THREAD));
+        assert!(!with(&[], true, Toggle::Off, Toggle::Auto).contains(&THREAD));
+        // The troubleshooting switches still have the last word, and never without uploads.
+        assert!(!with(&["no-render-thread"], false, Toggle::On, Toggle::Auto).contains(&THREAD));
+        assert!(!with(&["no-shape-uploads"], false, Toggle::On, Toggle::Auto).contains(&THREAD));
+        assert!(with(&["render-thread"], false, Toggle::Off, Toggle::Auto).contains(&THREAD));
+        // Present thread: on everywhere, or kept on the main thread (Windows too).
+        let on = with(&[], false, Toggle::Auto, Toggle::On);
+        assert!(on.contains(&super::PRESENT_THREAD) && !on.contains(&super::SERIAL_PRESENT));
+        let off = with(&[], false, Toggle::Auto, Toggle::Off);
+        assert!(off.contains(&super::SERIAL_PRESENT) && !off.contains(&super::PRESENT_THREAD));
+        // MSAA picked: no Flash-style edges.
+        assert!(!super::flash_aa_for(false, AntiAliasing::Msaa));
+    }
+
+    /// The drawing variables on Windows (`windows`) or elsewhere.
+    fn on(windows: bool, files: &[&str], interpolation: bool, render: Toggle, present: Toggle) -> Vec<&'static str> {
+        super::drawing_variables_for(|name| files.contains(&name), interpolation, render, present, windows)
+    }
+
+    /// The window's frame is sent through the present thread after the render thread's
+    /// submit; without a present thread the main thread would show the picture before. So
+    /// the render thread never runs without it (review perf-ui#0).
+    #[test]
+    fn the_render_thread_never_runs_without_the_present_thread() {
+        // Linux or macOS, Render thread On, Present thread Auto (off there): it comes along.
+        let vars = with(&[], false, Toggle::On, Toggle::Auto);
+        assert!(vars.contains(&THREAD), "{vars:?}");
+        assert_eq!(vars.contains(&super::PRESENT_THREAD), !cfg!(windows), "{vars:?}");
+        let vars = on(false, &["render-thread"], false, Toggle::Auto, Toggle::Auto);
+        assert!(vars.contains(&THREAD) && vars.contains(&super::PRESENT_THREAD), "{vars:?}");
+        // On Windows it is on by default: nothing to add.
+        let vars = on(true, &[], true, Toggle::Auto, Toggle::Auto);
+        assert!(vars.contains(&THREAD) && !vars.contains(&super::PRESENT_THREAD), "{vars:?}");
+        for windows in [false, true] {
+            // Present thread Off: no render thread, whatever turned it on.
+            for (files, render) in [
+                (&[][..], Toggle::On),
+                (&[][..], Toggle::Auto),
+                (&["render-thread"][..], Toggle::Auto),
+            ] {
+                let vars = on(windows, files, true, render, Toggle::Off);
+                assert!(!vars.contains(&THREAD), "windows {windows} {files:?} {render:?}: {vars:?}");
+                assert!(vars.contains(&super::SERIAL_PRESENT) && !vars.contains(&super::PRESENT_THREAD));
+            }
+            // No render thread: the present thread is left alone.
+            let vars = on(windows, &[], true, Toggle::Off, Toggle::Auto);
+            assert!(!vars.contains(&THREAD) && !vars.contains(&super::PRESENT_THREAD), "{vars:?}");
+        }
+    }
+
+    /// Off Windows, where neither thread has been run, Auto turns neither on (the lead's
+    /// rule for review perf-ui#1 and app-core#0); only On by hand does.
+    #[test]
+    fn auto_never_turns_the_threads_on_off_windows() {
+        for interpolation in [false, true] {
+            let vars = on(false, &[], interpolation, Toggle::Auto, Toggle::Auto);
+            assert!(!vars.contains(&THREAD) && !vars.contains(&super::PRESENT_THREAD), "{vars:?}");
+        }
+        let vars = on(false, &[], false, Toggle::Auto, Toggle::On);
+        assert!(vars.contains(&super::PRESENT_THREAD) && !vars.contains(&THREAD), "{vars:?}");
+    }
+
+    #[test]
+    fn total_memory_is_read_from_meminfo() {
+        let meminfo = "MemTotal:       16303104 kB\nMemFree:         1000000 kB\n";
+        assert_eq!(super::meminfo_total_mb(meminfo), 15921);
+        assert_eq!(super::meminfo_total_mb("nothing here"), 0);
+        #[cfg(target_os = "linux")]
+        assert!(super::total_memory_mb() > 0);
+    }
+
     #[test]
     fn the_render_thread_is_never_on_without_the_shape_uploads() {
         for files in [
@@ -2315,7 +2940,9 @@ mod tests {
             assert_eq!(vars.iter().filter(|v| **v == var).count(), 1, "{var}");
         }
         assert!(!vars.contains(&"RUFFLE_LEAN_POOLS"));
-        assert_eq!(vars.len(), NEW.len() + 3);
+        // The render thread brings the present thread along where it is not on by default.
+        assert_eq!(vars.contains(&super::PRESENT_THREAD), !cfg!(windows));
+        assert_eq!(vars.len(), NEW.len() + 3 + usize::from(!cfg!(windows)));
     }
 }
 
@@ -2555,5 +3182,177 @@ mod switch_tests {
             assert!(!switch.hint.is_empty() && !switch.hint.contains('\u{2014}'), "{}", switch.name);
             assert!(!SWITCHES[..i].iter().any(|s| s.name == switch.name), "{} twice", switch.name);
         }
+    }
+}
+
+/// The safe start after a hand-set hardware choice crashed BeastQuest before its first
+/// picture (job 19, review app-core#0), one test per rule, in a settings folder of its own.
+#[cfg(test)]
+mod safe_start_tests {
+    use super::{
+        HARDWARE_STARTING_FILE, SafeStart, hand_set_choices, hardware_for_start, settle_start,
+        start_went_well, take_safe_start,
+    };
+    use chrono::TimeZone;
+    use grimlite_egui::perf::{AntiAliasing, HARDWARE_FILE, HardwareSettings, Toggle};
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+
+    struct Folder(PathBuf);
+
+    impl Folder {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("bq-safe-start-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn now() -> chrono::DateTime<chrono::Local> {
+        chrono::Local.with_ymd_and_hms(2026, 12, 29, 11, 42, 0).unwrap()
+    }
+
+    fn threads_on() -> HardwareSettings {
+        HardwareSettings {
+            render_thread: Toggle::On,
+            present_thread: Toggle::On,
+            ..HardwareSettings::default()
+        }
+    }
+
+    fn save(dir: &Path, settings: &HardwareSettings) {
+        std::fs::write(dir.join(HARDWARE_FILE), settings.to_text()).unwrap();
+    }
+
+    /// One start: the settings it uses, what it said, whether it left the marker.
+    fn start(dir: &Path) -> (HardwareSettings, Option<SafeStart>, bool) {
+        let used = hardware_for_start(dir);
+        let (safe, left) = settle_start(dir, &used, now());
+        assert_eq!(left, dir.join(HARDWARE_STARTING_FILE).exists());
+        (used, safe, left)
+    }
+
+    #[test]
+    fn a_start_that_dies_before_its_first_picture_puts_hand_set_choices_back_on_auto() {
+        let folder = Folder::new("crash");
+        let dir = &folder.0;
+        save(dir, &threads_on());
+        let (used, safe, left) = start(dir);
+        assert_eq!((used, safe, left), (threads_on(), None, true));
+        // It crashes before its first picture: the marker stays. The next start is on Auto.
+        let (used, safe, left) = start(dir);
+        assert_eq!(used, HardwareSettings::default());
+        let kept_as = "beastquest-hardware-crashed-20261229-114200.txt";
+        assert_eq!(
+            safe,
+            Some(SafeStart {
+                turned_off: vec!["render thread On".into(), "present thread On".into()],
+                kept_as: kept_as.into(),
+            })
+        );
+        assert!(!left, "an Auto start left the marker");
+        // The old settings are kept whole under the dated name; nothing hand-set is left.
+        assert_eq!(HardwareSettings::load(&dir.join(kept_as)), threads_on());
+        assert_eq!(HardwareSettings::load(&dir.join(HARDWARE_FILE)), HardwareSettings::default());
+        assert!(!dir.join(HARDWARE_STARTING_FILE).exists());
+    }
+
+    #[test]
+    fn the_player_is_told_once() {
+        let pending = Mutex::new(Some(SafeStart { turned_off: vec!["present thread On".into()], kept_as: "x.txt".into() }));
+        assert!(take_safe_start(&pending).is_some());
+        assert_eq!(take_safe_start(&pending), None);
+        // And the start after the safe one has nothing to tell.
+        let folder = Folder::new("once");
+        let dir = &folder.0;
+        save(dir, &threads_on());
+        start(dir);
+        assert!(start(dir).1.is_some());
+        assert_eq!(start(dir).1, None);
+    }
+
+    /// A first picture shown (also a crash or a kill by the OS after it) or a normal quit
+    /// before it clears the marker: the next start keeps the choices.
+    #[test]
+    fn a_start_that_went_well_or_quit_normally_keeps_the_choices() {
+        let folder = Folder::new("well");
+        let dir = &folder.0;
+        save(dir, &threads_on());
+        for _ in 0..3 {
+            let (used, safe, left) = start(dir);
+            assert_eq!((used, safe, left), (threads_on(), None, true));
+            start_went_well(dir);
+            assert!(!dir.join(HARDWARE_STARTING_FILE).exists());
+        }
+        assert_eq!(HardwareSettings::load(&dir.join(HARDWARE_FILE)), threads_on());
+    }
+
+    #[test]
+    fn a_start_without_hand_set_choices_never_falls_back() {
+        let folder = Folder::new("auto");
+        let dir = &folder.0;
+        // No settings file, then one with everything on Auto: no marker, so a crash before
+        // the first picture changes nothing.
+        for _ in 0..2 {
+            assert_eq!(start(dir), (HardwareSettings::default(), None, false));
+            save(dir, &HardwareSettings::default());
+        }
+        let names: Vec<_> = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.file_name()).collect();
+        assert_eq!(names, [HARDWARE_FILE], "{names:?}");
+    }
+
+    #[test]
+    fn two_crashed_starts_in_a_row_never_loop() {
+        let folder = Folder::new("twice");
+        let dir = &folder.0;
+        let picked = HardwareSettings { gpu: Some("NVIDIA GeForce RTX 3060".into()), anti_aliasing: AntiAliasing::Msaa, ..HardwareSettings::default() };
+        save(dir, &picked);
+        assert!(start(dir).2);
+        // Crash 1: the safe start, which leaves no marker.
+        let (_, safe, left) = start(dir);
+        assert!(safe.is_some() && !left);
+        // Crash 2 (any cause): an ordinary Auto start, nothing said, nothing moved again.
+        for _ in 0..3 {
+            assert_eq!(start(dir), (HardwareSettings::default(), None, false));
+        }
+        let kept = dir.join("beastquest-hardware-crashed-20261229-114200.txt");
+        assert_eq!(HardwareSettings::load(&kept), picked, "the kept settings were lost");
+    }
+
+    #[test]
+    fn a_second_safe_start_the_same_second_keeps_both_files() {
+        let folder = Folder::new("same-second");
+        let dir = &folder.0;
+        for workers in [4, 8] {
+            save(dir, &HardwareSettings { worker_threads: workers, ..HardwareSettings::default() });
+            start(dir);
+            start(dir);
+        }
+        let first = HardwareSettings::load(&dir.join("beastquest-hardware-crashed-20261229-114200.txt"));
+        let second = HardwareSettings::load(&dir.join("beastquest-hardware-crashed-20261229-114200-2.txt"));
+        assert_eq!((first.worker_threads, second.worker_threads), (4, 8));
+    }
+
+    #[test]
+    fn the_choices_are_named_in_plain_words() {
+        assert!(hand_set_choices(&HardwareSettings::default()).is_empty());
+        let all = HardwareSettings {
+            gpu: Some("Radeon RX 6600".into()),
+            render_thread: Toggle::Off,
+            present_thread: Toggle::On,
+            worker_threads: 6,
+            anti_aliasing: AntiAliasing::Msaa,
+        };
+        assert_eq!(
+            hand_set_choices(&all),
+            ["graphics Radeon RX 6600", "render thread Off", "present thread On", "6 worker threads", "MSAA edges"]
+        );
     }
 }

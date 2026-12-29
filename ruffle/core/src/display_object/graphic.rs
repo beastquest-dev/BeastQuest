@@ -437,9 +437,14 @@ impl<'gc> TDisplayObject<'gc> for Graphic<'gc> {
                     && recorder.recording()
                 {
                     let shared = self.0.shared.get();
+                    let serial = context
+                        .library
+                        .library_for_movie(shared.movie)
+                        .map_or(0, |library| library.serial());
                     recorder.shape(
                         &context.commands,
                         crate::library::Library::movie_addr(shared.movie),
+                        serial,
                         shared.shape(),
                         shared.scaled_handle().clone(),
                     );
@@ -847,6 +852,10 @@ pub mod deferred_shapes {
         /// The movie by its address (see `Library::movie_addr`): a job can outlive the render
         /// it was queued in, and this is a thread-local.
         movie: usize,
+        /// Its library's serial (`MovieLibrary::serial`), taken when the job starts: by the time
+        /// it's done its graphic may be gone, the library freed and another movie loaded at the
+        /// same address.
+        serial: u64,
         shape: Arc<swf::Shape>,
         scale: Measure,
         cache: Rc<RefCell<TessellationCache>>,
@@ -1079,6 +1088,7 @@ pub mod deferred_shapes {
         JOBS.with_borrow_mut(|jobs| {
             jobs.push(Job {
                 movie: Library::movie_addr(movie),
+                serial: 0,
                 shape,
                 scale,
                 cache,
@@ -1120,9 +1130,9 @@ pub mod deferred_shapes {
                     .library_at(movie)
                     .map(|library| MovieLibrarySource { library })
             };
-            let url_of = |movie: usize| {
+            let url_of = |movie: usize, serial: u64| {
                 library
-                    .library_at(movie)
+                    .library_at_serial(movie, serial)
                     .map(|library| library.movie().url().to_owned())
                     .unwrap_or_default()
             };
@@ -1130,13 +1140,15 @@ pub mod deferred_shapes {
             let new_count = jobs.len();
             let mut tickets = Vec::with_capacity(jobs.len());
             let mut sources = Vec::with_capacity(jobs.len());
-            for job in jobs {
+            for mut job in jobs {
                 let Some(source) = source_of(job.movie) else {
                     // Its movie's library is gone: nothing to tessellate it with.
                     job.cache.borrow_mut().replace(&job.placeholder, None);
                     results.insert(key(&job.placeholder), None);
                     continue;
                 };
+                // (Queued in this render, so its movie is alive: this is its library.)
+                job.serial = source.library.serial();
                 let ticket = NEXT_TICKET.with(|next| next.replace(next.get() + 1));
                 if job.wait || WAIT.with(Cell::get).is_none() {
                     tickets.push(ticket);
@@ -1232,7 +1244,9 @@ pub mod deferred_shapes {
                     continue;
                 };
                 let (micros, vertices) = (tessellated.micros, tessellated.vertices);
-                let handle = source_of(job.movie)
+                let handle = library
+                    .library_at_serial(job.movie, job.serial)
+                    .map(|library| MovieLibrarySource { library })
                     .and_then(|source| renderer.upload_tessellated(tessellated, &source));
                 // AQW build: a single shape that took long to tessellate, with where it's from
                 // and what it was drawn at.
@@ -1244,7 +1258,7 @@ pub mod deferred_shapes {
                         "slow shape: {} ms for shape {} of {} ({} records, {:.0}x{:.0} px, drawn at scale {:.2}) -> {} vertices",
                         micros / 1000,
                         job.shape.id,
-                        url_of(job.movie),
+                        url_of(job.movie, job.serial),
                         job.shape.shape.len(),
                         job.shape.shape_bounds.width().to_pixels(),
                         job.shape.shape_bounds.height().to_pixels(),
@@ -1258,7 +1272,7 @@ pub mod deferred_shapes {
                         target: "ruffle_aqw_perf",
                         "Flash-style edges: shape {} of {} has a fill whose outline crosses itself; drawn with hard edges",
                         job.shape.id,
-                        url_of(job.movie)
+                        url_of(job.movie, job.serial)
                     );
                 }
                 job.cache

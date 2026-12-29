@@ -30,15 +30,17 @@ pub const GAME_HOST: &str = "game.aq.com";
 /// `<host>/<movie path>/<name>`). BeastQuest's root movie is its local host movie
 /// (`host_movie`), so the game's objects are under `localhost/<that movie's path>`; a launcher
 /// that ran the game's own loader as the root movie kept them under `game.aq.com`. Every other
-/// site, and every other local movie, is left behind. Unconfirmed against the live game: which
-/// objects the game keeps, and whether it ever passes a shorter local path (an object kept under
-/// a shorter path, such as `localhost/<name>`, is not copied).
+/// site, and every other local movie, is left behind. Read from the game (Game4000r10.swf and
+/// charselect.swf, 20261229): `AQWChars`, `AQWUserPref`, `AQLite_Data` and `ignoreList` pass the
+/// local path `/`, so they are kept as `localhost/<name>` and are not copied; only `AQW_GUID`,
+/// `FBT` and `FBTSA` pass none and are kept under the host movie's path. A folder in that path
+/// may start with a dot (`~/.local/share` on Linux), as the player keys it so.
 pub fn game_saved_data_roots(host_movie: &Path) -> Vec<PathBuf> {
     let mut roots = vec![PathBuf::from(GAME_HOST)];
     if let Ok(url) = url::Url::from_file_path(host_movie) {
         let path = url.path().trim_matches('/');
         let parts: Vec<&str> = path.split('/').collect();
-        if !path.is_empty() && !parts.iter().any(|part| part.is_empty() || part.starts_with('.')) {
+        if !path.is_empty() && !parts.iter().any(|part| part.is_empty() || *part == "." || *part == "..") {
             let mut root = PathBuf::from("localhost");
             root.extend(parts);
             roots.push(root);
@@ -717,7 +719,12 @@ mod tests {
         assert_eq!(roots, [PathBuf::from(GAME_HOST), PathBuf::from(HOST_ROOT)]);
         // A path the player could not have keyed gives the site only.
         assert_eq!(game_saved_data_roots(Path::new("relative/grimlite.swf")), [PathBuf::from(GAME_HOST)]);
-        assert_eq!(game_saved_data_roots(Path::new("/a/.hidden/grimlite.swf")), [PathBuf::from(GAME_HOST)]);
+        assert_eq!(game_saved_data_roots(Path::new("/a/../grimlite.swf")), [PathBuf::from(GAME_HOST)]);
+        // Linux keeps the host movie under `~/.local/share`, and the player keys that path as is.
+        assert_eq!(
+            game_saved_data_roots(Path::new("/home/p/.local/share/BeastQuest/grimlite.swf")),
+            [PathBuf::from(GAME_HOST), PathBuf::from("localhost/home/p/.local/share/BeastQuest/grimlite.swf")]
+        );
         // A root that climbs out of the folder is never used.
         let l = layout("climb");
         put(&l.old.settings.join("x/Prefs.sol"), &sol(&[("a", "b")]));

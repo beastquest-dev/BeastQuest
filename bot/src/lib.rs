@@ -250,12 +250,11 @@ impl Bot {
                 b.runner.disable_auto_relogin();
                 b.stop_bot_because(
                     crate::engine::run_record::RunOutcome::StoppedByRule,
-                    "Game staff came into the map: the run stopped, auto relogin was turned off and the game logged out.",
+                    "Game staff came into the map: the run stopped, auto relogin was turned off and the game was asked to log out.",
                 );
                 b.auto_attack.stop(b.clone());
                 b.maid.stop(&b);
                 b.plugins.unload_all();
-                b.spawn_flash_action("logout", vec![]);
                 b.anti_mod.set_alert(StaffAlert {
                     username: username.to_string(),
                     access_level,
@@ -263,13 +262,34 @@ impl Bot {
                     map: map.clone(),
                     timestamp: chrono::Local::now().format("%H:%M:%S").to_string(),
                 });
-                b.state.push_alert(crate::game::state::BotAlert {
-                    kind: crate::game::state::BotAlertKind::StaffDetected,
-                    title: "Game Staff Detected".to_string(),
-                    body: format!(
-                        "{username} (Access {access_level}) in {map} — bots stopped & logged out"
-                    ),
+                // The alert says what the game answered, so the logout is asked off this
+                // (packet) thread and the alert follows the answer.
+                let username = username.to_string();
+                let bot = b.clone();
+                let asked = crate::clock::Builder::new().name("staff logout".into()).spawn(move || {
+                    use crate::control::relogin_cmd::{LogoutAnswer, ask_logout};
+                    let outcome = match bot.flash().map(|flash| ask_logout(&flash)) {
+                        None => Some("could not log out: the game is not there".to_string()),
+                        Some(LogoutAnswer::Taken) => None,
+                        Some(LogoutAnswer::Refused(why)) => Some(format!("could not log out: {why}")),
+                        Some(LogoutAnswer::Threw(why)) => Some(format!("the logout may have failed: {why}")),
+                    };
+                    let body = match &outcome {
+                        None => format!("{username} (Access {access_level}) in {map}: bots stopped and logged out"),
+                        Some(what) => {
+                            bot.logs.push_debug(format!("[AntiMod] Bots stopped, but {what}. Log out by hand."));
+                            format!("{username} (Access {access_level}) in {map}: bots stopped, but {what}. Log out by hand.")
+                        }
+                    };
+                    bot.state.push_alert(crate::game::state::BotAlert {
+                        kind: crate::game::state::BotAlertKind::StaffDetected,
+                        title: "Game Staff Detected".to_string(),
+                        body,
+                    });
                 });
+                if let Err(err) = asked {
+                    b.logs.push_debug(format!("[AntiMod] Could not ask the game to log out: {err}"));
+                }
             }));
         }
 
@@ -1484,6 +1504,39 @@ mod tests {
         fn call(&self, _name: &str, _args: &[FlashArg]) -> Result<String, crate::host::BotError> {
             Ok(String::new())
         }
+    }
+
+    /// A game with nothing to log out from (the host's `no-game`, as while the movie reloads).
+    struct NoGame;
+
+    impl FlashHost for NoGame {
+        fn call(&self, name: &str, _args: &[FlashArg]) -> Result<String, crate::host::BotError> {
+            Ok(if name == "logout" { "no-game" } else { "" }.to_string())
+        }
+    }
+
+    /// Staff came in and the game would not log out: the alert and the log say so, and never
+    /// that the character logged out.
+    #[test]
+    fn a_staff_logout_the_game_refuses_is_said_in_the_alert_and_the_log() {
+        let bot = Bot::new();
+        bot.set_host(Arc::new(NoGame));
+        bot.state.update_player(crate::state::PlayerSnapshot { logged_in: true, username: "Hero".into(), ..Default::default() });
+        bot.auto_attack.start(bot.clone());
+        assert!(bot.auto_attack.is_running());
+        bot.anti_mod.check_player("Staffer", 60);
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let alert = loop {
+            if let Some(alert) = bot.drain_alerts().into_iter().find(|a| a.kind == crate::game::state::BotAlertKind::StaffDetected) {
+                break alert;
+            }
+            assert!(std::time::Instant::now() < end, "no staff alert");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        assert!(alert.body.contains("could not log out: the game is not loaded"), "{}", alert.body);
+        assert!(!alert.body.contains("logged out"), "{}", alert.body);
+        let debug = bot.logs.debug_lines().join("\n");
+        assert!(debug.contains("could not log out: the game is not loaded"), "{debug}");
     }
 
     /// A Flash host that keeps every `setInfiniteRange` argument.

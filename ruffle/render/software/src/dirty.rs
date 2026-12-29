@@ -139,9 +139,15 @@ struct TrackedItem {
     bounds: Option<DirtyRect>,
 }
 
-/// Resolves whether dirty-rect partial redraw is enabled (`RUFFLE_PARTIAL_REDRAW=0` disables).
+/// Resolves whether dirty-rect partial redraw is enabled. It is off unless
+/// `RUFFLE_PARTIAL_REDRAW=1`: live, the room map went black for whole episodes with it on
+/// (black map trials, 20261229) while every parity test passes, so the cause is still unknown.
 pub fn default_partial_redraw_enabled() -> bool {
-    std::env::var("RUFFLE_PARTIAL_REDRAW").map_or(true, |v| v.trim() != "0")
+    partial_redraw_from_env(std::env::var("RUFFLE_PARTIAL_REDRAW").ok().as_deref())
+}
+
+pub(crate) fn partial_redraw_from_env(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim() == "1")
 }
 
 pub struct DirtyTracker {
@@ -472,6 +478,90 @@ fn hash_command(
     }
 }
 
+/// Returns the exact device-space union of drawable content, or `None` if any command
+/// cannot be bounded. Unlike dirty tracking, this does not add AA padding or tile alignment.
+pub(crate) fn blend_content_bounds(commands: &CommandList, w: u16, h: u16) -> Option<Rect> {
+    fn union_into(dst: &mut Option<Rect>, rect: Option<Rect>) {
+        if let Some(rect) = rect {
+            *dst = Some(dst.map_or(rect, |old| old.union(rect)));
+        }
+    }
+
+    let mut bounds = None;
+    for command in &commands.commands {
+        let rect = match command {
+            Command::DrawRect { matrix, .. } => {
+                Some(device_rect_for_rect(Rect::new(0.0, 0.0, 1.0, 1.0), matrix, 0.0)?)
+            }
+            Command::DrawLine { matrix, .. } => {
+                Some(device_rect_for_rect(Rect::new(0.0, -1.0, 1.0, 1.0), matrix, 2.0)?)
+            }
+            Command::DrawLineRect { matrix, .. } => {
+                Some(device_rect_for_rect(Rect::new(0.0, 0.0, 1.0, 1.0), matrix, 2.0)?)
+            }
+            Command::RenderShape { shape, transform } => {
+                let Some(shape) = as_software_shape(shape) else {
+                    return None;
+                };
+                let Some(local) = shape.overall_bbox else {
+                    return None;
+                };
+                Some(device_rect_for_rect(
+                    Rect::new(
+                        local.x0 - shape.max_local_stroke_pad,
+                        local.y0 - shape.max_local_stroke_pad,
+                        local.x1 + shape.max_local_stroke_pad,
+                        local.y1 + shape.max_local_stroke_pad,
+                    ),
+                    &transform.matrix,
+                    shape.max_device_stroke_pad,
+                )?)
+            }
+            Command::RenderBitmap { region, transform, pixel_snapping, .. } => {
+                let mut matrix = transform.matrix;
+                pixel_snapping.apply(&mut matrix);
+                Some(device_rect_for_rect(
+                    Rect::new(0.0, 0.0, f64::from(region.width()), f64::from(region.height())),
+                    &matrix,
+                    0.0,
+                )?)
+            }
+            Command::RenderStage3D { bitmap, transform } => {
+                let Some(texture) = as_software_texture(bitmap) else {
+                    return None;
+                };
+                let pixmap = texture.pixmap();
+                Some(device_rect_for_rect(
+                    Rect::new(0.0, 0.0, f64::from(pixmap.width()), f64::from(pixmap.height())),
+                    &transform.matrix,
+                    0.0,
+                )?)
+            }
+            Command::Blend(children, _) => blend_content_bounds(children, w, h),
+            Command::RenderAlphaMask { maskee_commands, .. } => {
+                blend_content_bounds(maskee_commands, w, h)
+            }
+            Command::PushMask | Command::ActivateMask | Command::DeactivateMask | Command::PopMask => {
+                return None;
+            }
+        };
+        if matches!(command, Command::Blend(_, _) | Command::RenderAlphaMask { .. }) && rect.is_none() {
+            return None;
+        }
+        union_into(&mut bounds, rect);
+    }
+
+    let bounds = bounds?;
+    let viewport = Rect::new(0.0, 0.0, f64::from(w), f64::from(h));
+    let clipped = Rect::new(
+        bounds.x0.max(viewport.x0),
+        bounds.y0.max(viewport.y0),
+        bounds.x1.min(viewport.x1),
+        bounds.y1.min(viewport.y1),
+    );
+    (clipped.x0 < clipped.x1 && clipped.y0 < clipped.y1).then_some(clipped)
+}
+
 pub fn screen_bounds_for_shape(
     shape: &SoftwareShape,
     matrix: &Matrix,
@@ -517,6 +607,14 @@ fn screen_bounds_for_rect(
     scene_w: u16,
     scene_h: u16,
 ) -> Option<DirtyRect> {
+    // Non-finite geometry dirties the whole scene, as before `device_rect_for_rect` existed.
+    let Some(device) = device_rect_for_rect(local, matrix, device_pad) else {
+        return DirtyRect::from_screen_bounds(f64::INFINITY, 0.0, 0.0, 0.0, scene_w, scene_h);
+    };
+    DirtyRect::from_screen_bounds(device.x0, device.y0, device.x1, device.y1, scene_w, scene_h)
+}
+
+fn device_rect_for_rect(local: Rect, matrix: &Matrix, device_pad: f64) -> Option<Rect> {
     let a = f64::from(matrix.a);
     let b = f64::from(matrix.b);
     let c = f64::from(matrix.c);
@@ -541,14 +639,20 @@ fn screen_bounds_for_rect(
         max_x = max_x.max(sx);
         max_y = max_y.max(sy);
     }
-    DirtyRect::from_screen_bounds(
+    if !min_x.is_finite()
+        || !min_y.is_finite()
+        || !max_x.is_finite()
+        || !max_y.is_finite()
+        || !device_pad.is_finite()
+    {
+        return None;
+    }
+    Some(Rect::new(
         min_x - device_pad,
         min_y - device_pad,
         max_x + device_pad,
         max_y + device_pad,
-        scene_w,
-        scene_h,
-    )
+    ))
 }
 
 #[inline]

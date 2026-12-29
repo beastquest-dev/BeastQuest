@@ -106,7 +106,7 @@ pub fn execute(ctx: &mut CommandContext<'_>, cmd: &BotCommand) -> usize {
             ctx.bot.options.update(|o| o.fps = *fps);
         }
         BotCommand::Logout => {
-            let _ = ctx.flash.call_bool("logout", &[]);
+            let _ = crate::engine::runner::ask_logout_and_say_why(ctx.bot, ctx.flash);
             ctx.sleep(500);
         }
         BotCommand::Beep { times } => {

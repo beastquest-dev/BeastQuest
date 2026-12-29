@@ -1944,6 +1944,9 @@ struct Server {
     /// The character that is there after a login.
     who: Mutex<String>,
     join: Mutex<&'static str>,
+    /// What the host answers to `logout` ("true", or a code from `Player.Logout`), and whether
+    /// the game leaves.
+    logout: Mutex<(&'static str, bool)>,
     calls: Mutex<Vec<String>>,
 }
 
@@ -1969,8 +1972,11 @@ impl FlashHost for Server {
         let logged_in = self.bot.upgrade().is_some_and(|b| b.is_logged_in());
         Ok(match name {
             "logout" => {
-                self.set_logged_in(false);
-                "true".into()
+                let (answer, leaves) = *self.logout.lock();
+                if leaves {
+                    self.set_logged_in(false);
+                }
+                answer.into()
             }
             "connectServer" => {
                 let answer = *self.join.lock();
@@ -2016,7 +2022,7 @@ struct Run2 {
 impl Run2 {
     fn new(mode: &str, times: RestartTimes) -> Self {
         let f = Fixture::timed(mode, Duration::from_millis(600), true, times);
-        let game = Arc::new(Server { bot: Arc::downgrade(&f.bot), who: Mutex::new("Hero".into()), join: Mutex::new("connecting"), calls: Mutex::default() });
+        let game = Arc::new(Server { bot: Arc::downgrade(&f.bot), who: Mutex::new("Hero".into()), join: Mutex::new("connecting"), logout: Mutex::new(("true", true)), calls: Mutex::default() });
         f.bot.set_host(game.clone());
         f.bot.set_scripts_state_path(Some(f.dir.join("scripts-state.json")));
         let r = Self { f, game };
@@ -2343,6 +2349,36 @@ fn a_stuck_run_with_the_box_on_logs_in_once_and_then_stops() {
     let why = r.end();
     assert!(why.contains("already started over once for being stuck"), "{why}");
     assert_eq!((r.logins(), r.game.count("logout")), (1, 1));
+}
+
+#[test]
+fn a_stuck_run_whose_logout_cannot_happen_says_so_at_once_and_does_not_log_in() {
+    let r = Run2::new("farm", QUICK);
+    *r.game.logout.lock() = ("no-logout", false);
+    r.start(true);
+    let why = r.end();
+    assert!(why.ends_with(" Logout failed: the game has no logout to call on this screen."), "{why}");
+    assert_eq!((r.logins(), r.game.count("logout"), r.game.count("relogin")), (0, 1, 0));
+}
+
+#[test]
+fn a_stuck_run_whose_logout_threw_but_took_logs_in_again() {
+    let r = Run2::new("farm", QUICK);
+    *r.game.logout.lock() = ("error:1009", true);
+    r.start(true);
+    let why = r.end();
+    assert!(why.contains("already started over once for being stuck"), "{why}");
+    assert_eq!((r.logins(), r.game.count("logout")), (1, 1));
+}
+
+#[test]
+fn a_stuck_run_whose_logout_threw_and_never_took_ends_with_the_error() {
+    let r = Run2::new("farm", QUICK);
+    *r.game.logout.lock() = ("error:1009", false);
+    r.start(true);
+    let why = r.end();
+    assert!(why.ends_with(" Logout failed: the game raised error #1009."), "{why}");
+    assert_eq!((r.logins(), r.game.count("relogin")), (0, 0));
 }
 
 #[test]

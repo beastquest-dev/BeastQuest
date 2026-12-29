@@ -1675,8 +1675,10 @@ mod tests {
             id: 1,
             label: "Acc #1".to_string(),
             logged_in: false,
+            account_known: false,
             bot_running: false,
             low_resource: false,
+            low_memory: false,
         }];
         let mut collapsed = false;
 

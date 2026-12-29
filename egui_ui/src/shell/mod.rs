@@ -42,6 +42,15 @@ const ROW_H: f32 = 32.0;
 const CAPTION_H: f32 = 26.0;
 /// Height of the rule that stands in for a section name (icons only).
 const CAPTION_H_COLLAPSED: f32 = 14.0;
+/// Where a row's icon starts, from the row's left edge. Sidebar and Settings menu rows share it,
+/// so their icons form one column.
+const ICON_X: f32 = 10.0;
+/// Where a row's label starts, from the row's left edge: one edge for every row, icon or not.
+const LABEL_X: f32 = 36.0;
+/// The gap `theme::checkbox` leaves between its box and its label.
+const CHECKBOX_GAP: f32 = 8.0;
+/// The Settings menu's width: its longest row on one line, without growing over the game.
+const SETTINGS_MENU_W: f32 = 340.0;
 /// The sidebar footer's rows: Log in (logged out only) and Settings.
 fn footer_height(logged_in: bool) -> f32 {
     let rows = if logged_in { 1.0 } else { 2.0 };
@@ -857,7 +866,7 @@ impl GrimliteUi {
                     .gap(Space::SM)
                     .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                     .show(|ui| {
-                        ui.set_min_width(250.0);
+                        ui.set_width(SETTINGS_MENU_W);
                         crate::theme::comfortable(ui);
                         ui.spacing_mut().item_spacing.y = Space::XXS;
                         for tool in TOOLS.iter().filter(|t| t.section == Section::Settings) {
@@ -872,14 +881,14 @@ impl GrimliteUi {
                         }
                         ui.separator();
                         let mut advanced = show_advanced;
-                        if theme::checkbox(ui, &mut advanced, "Show advanced tools")
+                        if menu_checkbox(ui, &mut advanced, "Show advanced tools")
                             .on_hover_text("Logs, Packet Log, Packet Sender, Packet Editor and Plugins, in the sidebar")
                             .changed()
                         {
                             self.set_show_advanced(advanced);
                         }
                         let mut icons_only = collapsed;
-                        if theme::checkbox(ui, &mut icons_only, "Icons only").changed()
+                        if menu_checkbox(ui, &mut icons_only, "Icons only").changed()
                             // Narrow window: labels come back when the window is wider.
                             && (icons_only || window_w >= AUTO_COLLAPSE_BELOW || saved_collapsed)
                         {
@@ -887,25 +896,24 @@ impl GrimliteUi {
                         }
                         ui.separator();
                         section_caption(ui, "Help", false);
-                        onboarding::entry_points(ui);
-                        if ui
-                            .button("Report a problem")
-                            .on_hover_text("Make a short report to post on our Discord or GitHub. Asks before it collects anything")
-                            .clicked()
-                        {
-                            crate::tools::report::request(ctx);
-                            ui.close();
-                        }
-                        crate::tools::discord::help_items(ui);
-                        ui.label(
-                            RichText::new("Each tool's ? button opens its own short guide.")
-                                .size(Type::CAPTION)
-                                .color(Palette::TEXT_MUTED),
-                        );
+                        at_label_edge(ui, onboarding::entry_buttons);
+                        onboarding::tour_next_toggle(ui, menu_checkbox);
+                        at_label_edge(ui, |ui| {
+                            if ui
+                                .button("Report a problem")
+                                .on_hover_text("Make a short report to post on our Discord or GitHub. Asks before it collects anything")
+                                .clicked()
+                            {
+                                crate::tools::report::request(ctx);
+                                ui.close();
+                            }
+                            crate::tools::discord::help_items(ui);
+                        });
+                        menu_note(ui, "Each tool's ? button opens its own short guide.");
                         ui.separator();
                         if crate::tools::discord::has_alerts(ctx) {
                             section_caption(ui, "Tools", false);
-                            crate::tools::discord::tools_item(ui);
+                            at_label_edge(ui, crate::tools::discord::tools_item);
                             ui.separator();
                         }
                         if nav_row(ui, Icon::About, "About", "Version, updates and credits", self.about.open, false)
@@ -1131,7 +1139,7 @@ fn nav_row(
         let icon_center = if collapsed {
             rect.center()
         } else {
-            egui::pos2(rect.left() + 10.0 + icons::SIZE * 0.5, rect.center().y)
+            egui::pos2(rect.left() + ICON_X + icons::SIZE * 0.5, rect.center().y)
         };
         let icon_color = if selected {
             Palette::ACCENT_BRAND
@@ -1148,7 +1156,7 @@ fn nav_row(
         );
         if !collapsed {
             p.text(
-                egui::pos2(rect.left() + 36.0, rect.center().y),
+                egui::pos2(rect.left() + LABEL_X, rect.center().y),
                 egui::Align2::LEFT_CENTER,
                 label,
                 egui::FontId::proportional(Type::BODY),
@@ -1167,6 +1175,50 @@ fn nav_row(
     } else {
         resp.on_hover_text(hint)
     }
+}
+
+/// A checkbox row in the Settings menu: its box sits in the icon column and its label at the
+/// label edge, like every other row there.
+pub(crate) fn menu_checkbox(ui: &mut Ui, checked: &mut bool, label: &str) -> Response {
+    let mut job = egui::text::LayoutJob::default();
+    RichText::new(label).append_to(&mut job, ui.style(), egui::FontSelection::Default, egui::Align::Center);
+    if let Some(first) = job.sections.first_mut() {
+        first.leading_space = (LABEL_X - ICON_X - icons::SIZE - CHECKBOX_GAP).max(0.0);
+    }
+    from_x(ui, ICON_X, |ui| theme::checkbox(ui, checked, job))
+}
+
+/// Lays out `add` starting `x` in from the left edge, no taller than what it adds (a horizontal
+/// row would be a whole control tall, and the menu has to fit the smallest window).
+fn from_x<R>(ui: &mut Ui, x: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let mut rect = ui.available_rect_before_wrap();
+    rect.min.x += x;
+    ui.scope_builder(
+        egui::UiBuilder::new()
+            .max_rect(rect)
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+        add,
+    )
+    .inner
+}
+
+/// Plain buttons in the Settings menu, with their text at the label edge and the icon column
+/// left empty.
+fn at_label_edge<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
+    ui.scope(|ui| {
+        ui.spacing_mut().button_padding.x = LABEL_X;
+        add(ui)
+    })
+    .inner
+}
+
+/// A note in the Settings menu, starting at the label edge.
+fn menu_note(ui: &mut Ui, text: &str) {
+    from_x(ui, LABEL_X, |ui| {
+        ui.add(
+            egui::Label::new(RichText::new(text).size(Type::CAPTION).color(Palette::TEXT_MUTED)).wrap(),
+        );
+    });
 }
 
 /// The account tabs: one pill per game account, then a + button.
@@ -1347,8 +1399,10 @@ mod tests {
             id: 1,
             label: "Account #1".into(),
             logged_in: false,
+            account_known: false,
             bot_running: false,
             low_resource: false,
+            low_memory: false,
         }];
         let mut game = Rect::NOTHING;
         let input = egui::RawInput {

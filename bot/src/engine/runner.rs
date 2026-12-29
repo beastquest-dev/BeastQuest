@@ -3,6 +3,7 @@
 
 use crate::Bot;
 use crate::commands::{CommandContext, execute_command, handle_drops, misc, sleep_interruptible};
+use crate::control::relogin_cmd::{LogoutAnswer, ask_logout};
 use crate::engine::relogin;
 use crate::engine::run_record::{
     ActiveRun, RecoveryRung, RunEnd, RunKind, RunOrigin, RunOutcome, RunRecord, RunStart, RunTracker, Scrubber,
@@ -1025,6 +1026,9 @@ impl BotRunner {
                 let mut reached_stop = false;
                 // Set when the script ended itself with a Stop step, at any depth.
                 let mut self_stop: Option<String> = None;
+                // What the AFK relogin last said about a logout that did not go through, once per
+                // AFK spell: the game asked every 1.5 s gives the same answer each time.
+                let mut afk_said: Option<String> = None;
 
                 while run_flag.load(Ordering::Acquire) {
                     if config.commands.is_empty() {
@@ -1176,11 +1180,20 @@ impl BotRunner {
                     if (config.auto_relogin && config.auto_relogin_any) || config.restart_on_afk {
                         let is_afk = bot.state.is_afk()
                             || flash.call_bool("IsAfk", &[]).unwrap_or(false);
+                        if !is_afk {
+                            afk_said = None;
+                        }
                         if is_afk {
                             bot.state.set_afk(false);
                             if config.auto_relogin && config.auto_relogin_any {
                                 bot.logs.push_debug("[Bot] Player AFK — logging out for auto-relogin");
-                                let _ = flash.call_bool("logout", &[]);
+                                let said = logout_line(&ask_logout(&flash));
+                                if let Some(line) = &said
+                                    && afk_said.as_ref() != Some(line)
+                                {
+                                    bot.logs.push_script(line.clone());
+                                }
+                                afk_said = said;
                                 sleep_interruptible(1500, &run_flag);
                                 continue;
                             } else if config.restart_on_afk {
@@ -1716,6 +1729,25 @@ fn run_may_act(bot: &Bot, started_as: &str) -> bool {
         .is_none_or(|alive| matches!(alive, Ok(()) | Err(Denied::NoAccount)))
 }
 
+/// Asks the game to log out, as a bot step, the AFK relogin and recovery do. When the host says
+/// it cannot, or the game threw, the script log says why; the answer is returned for the caller.
+pub(crate) fn ask_logout_and_say_why(bot: &Bot, flash: &crate::flash::Flash) -> LogoutAnswer {
+    let answer = ask_logout(flash);
+    if let Some(line) = logout_line(&answer) {
+        bot.logs.push_script(line);
+    }
+    answer
+}
+
+/// The script log's line for a logout the host did not take, `None` when it did.
+fn logout_line(answer: &LogoutAnswer) -> Option<String> {
+    match answer {
+        LogoutAnswer::Refused(why) => Some(format!("Could not log out: {why}.")),
+        LogoutAnswer::Threw(why) => Some(format!("Logging out: {why}.")),
+        LogoutAnswer::Taken => None,
+    }
+}
+
 enum Relog {
     Back,
     /// The run was stopped, or auto relogin was turned off meanwhile.
@@ -1764,17 +1796,39 @@ fn recover_by_relog(bot: &Arc<Bot>, run_flag: &Arc<AtomicBool>, grant: &RunGrant
             Err(relogin::NoRoute::Stopped) => {}
         }
     };
-    let _ = flash.call_bool("logout", &[]);
+    // Recovery says each outcome once, when it knows it: a refusal that ends the run is said by
+    // the Stopped line, and an error is only worth a line once it is known whether the game left.
+    let (threw, out_already) = match ask_logout(&flash) {
+        LogoutAnswer::Refused(why) if bot.is_logged_in() => {
+            return Relog::Failed(
+                RunOutcome::StallGaveUp,
+                format!("The run made no progress, and recovery could not log out: {why}."),
+            );
+        }
+        // Nothing to log out from, and nobody is in (the movie reloads): log back in.
+        LogoutAnswer::Refused(why) => (None, Some(why)),
+        LogoutAnswer::Threw(why) => (Some(why), None),
+        LogoutAnswer::Taken => (None, None),
+    };
     drop(route);
+    if let Some(why) = out_already {
+        bot.logs.push_script(format!("Recovery found the game logged out already ({why}); logging back in."));
+    }
     if !wait_for(10_000, run_flag, || !bot.is_logged_in()) {
         return if run_flag.load(Ordering::Acquire) {
             Relog::Failed(
                 RunOutcome::StallGaveUp,
-                "The run made no progress, and recovery could not log out: the game did not answer.".into(),
+                format!(
+                    "The run made no progress, and recovery could not log out: {}.",
+                    threw.as_deref().unwrap_or("the game did not answer")
+                ),
             )
         } else {
             Relog::Ended
         };
+    }
+    if let Some(why) = threw {
+        bot.logs.push_script(format!("Recovery logged out, though {why}."));
     }
     for n in 1..=RELOG_TRIES {
         // Read all the time: the staff check may turn it off. A pause only holds the login back.

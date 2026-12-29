@@ -301,10 +301,10 @@ fn default_launch_args(
     ruffle_core::set_shape_wait(mugetsu::shape_wait());
     ruffle_core::set_forgiving_removal(true);
     // Flash-style edge smoothing (much lighter on laptops). MSAA was a choice in the menu
-    // until 2.0.0 (the user: not needed any more); the `msaa` switch (see `mugetsu::exe_flag`)
-    // still draws with it, as the way back should an item look wrong. What an earlier version
-    // saved (`mugetsu-edges.txt`) is not read any more.
-    ruffle_render::tessellator::set_flash_aa(!mugetsu::exe_flag("msaa"));
+    // until 2.0.0 and is again in Options > Performance > Advanced, for strong graphics cards;
+    // the `msaa` switch (see `mugetsu::exe_flag`) still draws with it, as the way back should
+    // an item look wrong. What an earlier version saved (`mugetsu-edges.txt`) is not read.
+    ruffle_render::tessellator::set_flash_aa(mugetsu::flash_aa_on());
     mugetsu::load_show_fps();
     mugetsu::load_pacing();
     mugetsu::load_performance();
@@ -448,12 +448,58 @@ fn parse_worker_qos(value: Option<&str>) -> (u32, &'static str) {
 }
 
 /// How many worker threads to start: `BEASTQUEST_WORKER_THREADS` if it is between 1 and the
-/// number of cores, otherwise one per core.
-fn worker_thread_count(value: Option<&str>, cores: usize) -> usize {
+/// number of cores, else the count saved in Options > Performance (`saved`, 0 for none) if it
+/// is in that range too, otherwise one per core (as before the setting existed).
+fn worker_thread_count(value: Option<&str>, saved: u32, cores: usize) -> usize {
+    let in_range = |n: &usize| (1..=cores).contains(n);
     value
         .and_then(|v| v.parse().ok())
-        .filter(|n| (1..=cores).contains(n))
+        .filter(in_range)
+        .or_else(|| usize::try_from(saved).ok().filter(in_range))
         .unwrap_or(cores)
+}
+
+/// The log's filter when `RUST_LOG` isn't set. By default the log keeps warnings, crash details
+/// and the performance/memory summaries (`ruffle_aqw_perf`), but not AQW's own trace output (it
+/// includes the login response with the account's email and username) or its script errors
+/// (thousands per session). `verbose` (the `verbose-log` switch) restores Ruffle's usual logging.
+fn default_log_filter(verbose: bool) -> &'static str {
+    if verbose {
+        "warn,ruffle=info,avm_trace=info"
+    } else {
+        "warn,ruffle_desktop=info,ruffle_aqw_perf=info,ruffle_core=warn,ruffle_core::avm2=off,ruffle_core::stub=off,avm_trace=off"
+    }
+}
+
+/// BeastQuest: whether the game is drawn by the CPU renderer (`vello_cpu`, on a CPU adapter
+/// such as llvmpipe or WARP) and not by wgpu. The perf summary shows the speed-ups of the
+/// renderer actually in use only (see `App`'s perf line).
+static CPU_RENDERER_IN_USE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn cpu_renderer_in_use() -> bool {
+    CPU_RENDERER_IN_USE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// What the log calls the CPU renderer, with its partial redraw on or off.
+pub(crate) fn cpu_renderer_note(partial_redraw: bool) -> String {
+    format!(
+        "vello_cpu (partial redraw {})",
+        if partial_redraw { "on" } else { "off" }
+    )
+}
+
+/// What the log calls wgpu on an adapter: its graphics API, adapter type and name.
+pub(crate) fn gpu_renderer_note(backend: wgpu::Backend, device_type: wgpu::DeviceType, name: &str) -> String {
+    format!("wgpu {} ({device_type:?}, {name})", backend.to_str())
+}
+
+/// BeastQuest: says in the log which renderer draws the game (`note`, see `cpu_renderer_note`
+/// and `gpu_renderer_note`), once per player made, and remembers it for the perf summary. A log
+/// without it can't tell a CPU-drawn session (whose GPU speed-ups never run) from a GPU one.
+pub(crate) fn log_renderer_in_use(cpu: bool, note: &str) {
+    CPU_RENDERER_IN_USE.store(cpu, std::sync::atomic::Ordering::Relaxed);
+    tracing::info!(target: "ruffle_aqw_perf", "renderer in use: {note}");
 }
 
 fn main() -> Result<(), Error> {
@@ -487,6 +533,11 @@ fn main() -> Result<(), Error> {
     // BeastQuest: the one-time copy from the player's old folders into BeastQuest's own,
     // before anything reads them (the settings are read before the options are parsed).
     let folders_copy = folders::copy_at_launch();
+    // AQW build: a last start that died before its first picture with hand-set hardware
+    // choices puts them back on Auto, and a start with hand-set choices leaves its marker
+    // until its first picture (see `mugetsu::settle_hardware_start`). Once the lock is held:
+    // a second copy must not move the first one's files.
+    mugetsu::settle_hardware_start();
     // AQW build: the start of the startup timeline (`app::startup_mark`), once the previous
     // BeastQuest is gone.
     let _ = app::PROCESS_START.set(std::time::Instant::now());
@@ -495,6 +546,7 @@ fn main() -> Result<(), Error> {
     // and background vector tessellation (`deferred_shapes`) spread evenly across every core.
     let worker_threads = worker_thread_count(
         std::env::var("BEASTQUEST_WORKER_THREADS").ok().as_deref(),
+        mugetsu::hardware_at_start().worker_threads,
         std::thread::available_parallelism()
             .map(std::num::NonZero::get)
             .unwrap_or(4),
@@ -533,7 +585,12 @@ fn main() -> Result<(), Error> {
 
     // [NA] `_guard` cannot be `_` or it'll immediately drop
     // https://docs.rs/tracing-appender/latest/tracing_appender/non_blocking/index.html
-    let (non_blocking_file, _file_guard) = tracing_appender::non_blocking(log_file);
+    // The session log has a writer thread of its own, like stdout's, but one Save All Logs can
+    // ask to write out every line so far before it copies the file.
+    let (pipe_file, pipe_flush, _file_guard) = session_log::pipe(log_file);
+    // (Save All Logs runs on the window's thread: the wait is short, and a copy made before the
+    // writer caught up says so.)
+    grimlite_egui::tools::report::save_logs::note_session_flush(move || pipe_flush.flush(session_log::SAVE_FLUSH_WAIT));
     let (non_blocking_stdout, _stdout_guard) = tracing_appender::non_blocking(std::io::stdout());
 
     // AQW build (Mugetsu): by default the log keeps warnings, crash details and Mugetsu's
@@ -542,18 +599,16 @@ fn main() -> Result<(), Error> {
     // session). The `verbose-log` switch (see `mugetsu::exe_flag`) restores Ruffle's usual
     // logging; RUST_LOG still overrides both.
     let verbose_log = mugetsu::exe_flag("verbose-log");
-    let default_filter = if verbose_log {
-        "warn,ruffle=info,avm_trace=info"
-    } else {
-        "warn,ruffle_desktop=info,ruffle_aqw_perf=info,ruffle_core=warn,ruffle_core::avm2=off,ruffle_core::stub=off,avm_trace=off"
-    };
-    let env_filter = tracing_subscriber::EnvFilter::builder()
-        .parse_lossy(env::var("RUST_LOG").as_deref().unwrap_or(default_filter));
+    let env_filter = tracing_subscriber::EnvFilter::builder().parse_lossy(
+        env::var("RUST_LOG")
+            .as_deref()
+            .unwrap_or(default_log_filter(verbose_log)),
+    );
 
     let subscriber = tracing_subscriber::registry()
         .with(env_filter)
         .with(Layer::new().with_writer(non_blocking_stdout))
-        .with(Layer::new().with_writer(non_blocking_file).with_ansi(false));
+        .with(Layer::new().with_writer(move || pipe_file.clone()).with_ansi(false));
 
     #[cfg(feature = "tracy")]
     let subscriber = {
@@ -634,6 +689,8 @@ fn main() -> Result<(), Error> {
     // KERNELBASE (0x87A) after everything of ours had shut down and "closing: done" was logged.
     // Everything is dropped by now: flush the log and end the process here.
     if result.is_ok() {
+        // A normal quit, even before the first picture: not a start that crashed.
+        mugetsu::hardware_start_ended();
         drop(_file_guard);
         drop(_stdout_guard);
         mugetsu::set_exit_phase(6);
@@ -727,9 +784,21 @@ mod worker_pool_tests {
     #[test]
     fn a_bad_thread_count_means_one_per_core() {
         for bad in [None, Some(""), Some("0"), Some("-1"), Some("17"), Some("many")] {
-            assert_eq!(worker_thread_count(bad, 16), 16);
+            assert_eq!(worker_thread_count(bad, 0, 16), 16);
         }
-        assert_eq!(worker_thread_count(Some("12"), 16), 12);
+        assert_eq!(worker_thread_count(Some("12"), 0, 16), 12);
+    }
+
+    #[test]
+    fn the_saved_count_is_used_unless_the_variable_says_otherwise() {
+        // Nothing saved: one per core, as before the setting.
+        assert_eq!(worker_thread_count(None, 0, 8), 8);
+        assert_eq!(worker_thread_count(None, 4, 8), 4);
+        // More than there are cores (a profile from a bigger computer): one per core.
+        assert_eq!(worker_thread_count(None, 32, 8), 8);
+        // The variable wins; a bad one leaves the saved count.
+        assert_eq!(worker_thread_count(Some("2"), 4, 8), 2);
+        assert_eq!(worker_thread_count(Some("lots"), 4, 8), 4);
     }
 }
 
@@ -754,6 +823,77 @@ mod start_order_tests {
             let at = main_src.find(later).unwrap_or_else(|| panic!("{later} is in main"));
             assert!(note < at, "the settings folder must be read before {later}");
         }
+    }
+}
+
+/// The safe start after a hand-set hardware choice crashed (see
+/// `mugetsu::settle_hardware_start`) runs once the single-instance lock is held, after the
+/// settings folder was looked at, and a normal quit clears its marker.
+#[cfg(test)]
+mod safe_start_tests {
+    #[test]
+    fn the_hardware_start_is_settled_under_the_lock_and_a_normal_quit_clears_it() {
+        let src = include_str!("main.rs");
+        let main_src = &src[src.find("\nfn main()").expect("main")..];
+        let at = |needle: &str| main_src.find(needle).unwrap_or_else(|| panic!("{needle} is in main"));
+        let settle = at("mugetsu::settle_hardware_start();");
+        assert!(at("instance::Instance::acquire()") < settle, "settled before the lock");
+        assert!(at("note_settings_folder_at_start()") < settle, "settled before the folder was looked at");
+        assert!(settle < at("rayon::ThreadPoolBuilder"), "settled after threads started");
+        let quit = at("if result.is_ok() {");
+        let ended = at("mugetsu::hardware_start_ended();");
+        assert!(quit < ended && ended < at("std::process::exit(0);"), "a normal quit does not clear the marker");
+    }
+}
+
+#[cfg(test)]
+mod renderer_log_tests {
+    use std::io::Write;
+    use std::sync::{Arc, Mutex};
+    use tracing_subscriber::layer::SubscriberExt;
+
+    #[derive(Clone, Default)]
+    struct Captured(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Captured {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// What the release log keeps of `log`, under the default filter (no `verbose-log`).
+    fn release_log(log: impl FnOnce()) -> String {
+        let captured = Captured::default();
+        let writer = captured.clone();
+        let subscriber = tracing_subscriber::registry()
+            .with(tracing_subscriber::EnvFilter::builder().parse_lossy(super::default_log_filter(false)))
+            .with(
+                tracing_subscriber::fmt::Layer::new()
+                    .with_writer(move || writer.clone())
+                    .with_ansi(false),
+            );
+        tracing::subscriber::with_default(subscriber, log);
+        String::from_utf8(captured.0.lock().unwrap().clone()).unwrap()
+    }
+
+    #[test]
+    fn the_release_log_names_the_cpu_renderer() {
+        let log = release_log(|| {
+            super::log_renderer_in_use(true, &super::cpu_renderer_note(true));
+        });
+        assert!(log.contains("renderer in use: vello_cpu (partial redraw on)"), "{log:?}");
+    }
+
+    #[test]
+    fn the_release_log_names_wgpu_and_its_adapter() {
+        let log = release_log(|| {
+            super::log_renderer_in_use(false, &super::gpu_renderer_note(wgpu::Backend::Vulkan, wgpu::DeviceType::Cpu, "llvmpipe"));
+        });
+        assert!(log.contains("renderer in use: wgpu vulkan (Cpu, llvmpipe)"), "{log:?}");
     }
 }
 

@@ -138,6 +138,10 @@ pub struct BitmapCache {
     /// Turu: last SWF frame (`interp::frame()`) that evaluated `auto_redraw_streak`, so
     /// interpolated in-between pictures don't count multiple times per SWF frame.
     auto_last_frame: u64,
+
+    /// BeastQuest: keeps the shapes drawn into this cache from being freed while it is drawn
+    /// from its texture (see `tessellation_cache::Holder`).
+    aqw_holder: std::rc::Rc<crate::tessellation_cache::Holder>,
 }
 
 /// Turu: per-object settling and cooldown state for automatic complex-blend bitmap caching.
@@ -1447,6 +1451,8 @@ struct DrawCacheInfo {
     bounds: Rectangle<Twips>,
     draw_offset: Point<i32>,
     filters: Vec<Filter>,
+    /// BeastQuest: see `BitmapCache::aqw_holder`.
+    holder: std::rc::Rc<crate::tessellation_cache::Holder>,
 }
 
 pub fn render_base<'gc>(
@@ -1668,6 +1674,7 @@ pub fn render_base<'gc>(
                                     bounds,
                                     draw_offset,
                                     filters,
+                                    holder: cache.aqw_holder.clone(),
                                 });
                             }
                         } else {
@@ -1679,6 +1686,7 @@ pub fn render_base<'gc>(
                                 bounds,
                                 draw_offset,
                                 filters,
+                                holder: cache.aqw_holder.clone(),
                             });
                         }
                     } else if cache.auto_blend {
@@ -1731,6 +1739,9 @@ pub fn render_base<'gc>(
         let offset_y = cache_info.bounds.y_min - cache_info.base_transform.matrix.ty
             + Twips::from_pixels_i32(cache_info.draw_offset.y);
         aqw_trace_cache_placement(this, &cache_info, offset_x, offset_y);
+        // BeastQuest: one stamp for every shape drawn into the cache, whether it is redrawn or
+        // drawn from its texture (then its children are not walked, so not stamped themselves).
+        cache_info.holder.shown();
 
         if cache_info.dirty {
             let mut transform_stack = TransformStack::new();
@@ -1761,7 +1772,9 @@ pub fn render_base<'gc>(
             // AQW build: the cached objects walked inside this one list it as an ancestor
             // (see `deferred_shapes`).
             graphic::deferred_shapes::enter_cache(&cache_info.bitmap.handle);
+            cache_info.holder.begin_redraw();
             this.render_self(&mut offscreen_context);
+            crate::tessellation_cache::Holder::end_redraw();
             let ancestors = graphic::deferred_shapes::leave_cache();
             offscreen_context.cache_draws.push(BitmapCacheEntry {
                 handle: cache_info.bitmap.handle.clone(),

@@ -10,6 +10,7 @@ pub mod gear_picker;
 pub mod hotkeys;
 pub mod loaders;
 pub mod logs;
+pub mod low_memory;
 pub mod packets;
 pub mod plugins;
 pub mod performance;
@@ -91,7 +92,7 @@ impl ToolsWindows {
             plugins: PluginsWindow::new(bot.clone()),
             packets: PacketsWindows::new(bot.clone()),
             privacy: PrivacyWindow::new(),
-            performance: PerformanceWindow::default(),
+            performance: PerformanceWindow::with_options(bot.options.clone()),
             ai_control: AiControlWindow::default(),
             report: ReportWindow::new(bot.clone()),
             discord: DiscordWindow::new(bot.clone()),

@@ -23,6 +23,7 @@ use ruffle_frontend_utils::content::{ContentDescriptor, PlayingContent};
 use ruffle_frontend_utils::player_options::PlayerOptions;
 use ruffle_frontend_utils::recents::Recent;
 use ruffle_render::backend::RenderBackend;
+use ruffle_render::quality::StageQuality;
 use ruffle_render_wgpu::backend::WgpuRenderBackend;
 use ruffle_render_wgpu::clap::PowerPreference;
 use ruffle_render_wgpu::descriptors::Descriptors;
@@ -34,7 +35,7 @@ use std::fmt::Debug;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use grimlite_frontend::gpu::TabPlayerGuard;
 use url::Url;
 use winit::event_loop::EventLoopProxy;
@@ -334,12 +335,21 @@ impl ActivePlayer {
             };
             let target = MovieViewSoftwareTarget::new(movie_view, descriptors);
             let renderer = ruffle_render_software::SoftwareRenderBackend::new(target, dims);
+            crate::log_renderer_in_use(
+                true,
+                &crate::cpu_renderer_note(renderer.partial_redraw_enabled()),
+            );
             RENDER_INFO.with(|i| *i.borrow_mut() = Some(renderer.debug_info().to_string()));
             Box::new(renderer)
         } else {
+            let adapter = descriptors.adapter.get_info();
             let renderer = WgpuRenderBackend::new(descriptors, movie_view)
                 .map_err(|e| anyhow!(e.to_string()))
                 .expect("Couldn't create wgpu rendering backend");
+            crate::log_renderer_in_use(
+                false,
+                &crate::gpu_renderer_note(adapter.backend, adapter.device_type, &adapter.name),
+            );
             RENDER_INFO.with(|i| *i.borrow_mut() = Some(renderer.debug_info().to_string()));
             // AQW build: with the render thread on, pictures are recorded there (see
             // `ruffle_render_wgpu::render_thread`).
@@ -534,6 +544,13 @@ struct TabSession {
     /// `sync_tab_activity_states`).
     audio_suspended: Cell<bool>,
     bg_accum_ms: Cell<f64>,
+    /// BeastQuest: this tab is in low-memory mode (`grimlite_egui::tools::low_memory`).
+    low_memory: Cell<bool>,
+    /// When this tab's last capped picture was due, while it is shown in low-memory mode.
+    last_picture: Cell<Option<Instant>>,
+    /// The quality low-memory mode lowered this tab from (MSAA only), given back when it is
+    /// turned off.
+    low_memory_saved: Cell<Option<StageQuality>>,
 }
 
 /// Owner of one or more Ruffle Players (one per account tab),
@@ -643,8 +660,11 @@ impl PlayerController {
             saved_volume: Cell::new(None),
             audio_suspended: Cell::new(false),
             bg_accum_ms: Cell::new(0.0),
+            low_memory: Cell::new(false),
+            last_picture: Cell::new(None),
+            low_memory_saved: Cell::new(None),
         });
-        self.active_index = self.tabs.len() - 1;
+        self.cover_with(self.tabs.len() - 1);
         self.sync_tab_activity_states();
         (tab_id, bot)
     }
@@ -694,12 +714,25 @@ impl PlayerController {
 
     pub fn switch_tab(&mut self, tab_id: u64) -> bool {
         if let Some(idx) = self.tabs.iter().position(|t| t.tab_id == tab_id) {
-            self.active_index = idx;
-            self.sync_tab_activity_states();
+            self.cover_with(idx);
             true
         } else {
             false
         }
+    }
+
+    /// Shows tab `next`: the tab it covers, if in low-memory mode, lets go of what it drew
+    /// (switching to another tab, adding one, or launching accounts).
+    fn cover_with(&mut self, next: usize) {
+        if let Some(index) = covered_low_memory_tab(self.active_index, next, |i| {
+            self.tabs.get(i).is_some_and(|tab| tab.low_memory.get())
+        }) && let Some(prev) = self.tabs.get(index)
+            && let Some(mut p) = TabPlayerGuard::try_lock(&prev.active.player, &prev.segments)
+        {
+            trim_tab_memory(&mut p);
+        }
+        self.active_index = next;
+        self.sync_tab_activity_states();
     }
 
     /// Closes `tab_id` (refusing to close the last remaining tab) and returns the new active tab ID.
@@ -769,6 +802,11 @@ impl PlayerController {
         self.active_index = 0;
     }
 
+    /// The id of the shown tab (for `get_by_tab_id`).
+    pub fn active_tab_id(&self) -> Option<u64> {
+        self.tabs.get(self.active_index).map(|tab| tab.tab_id)
+    }
+
     pub fn get(&self) -> Option<TabPlayerGuard<'_>> {
         self.tabs.get(self.active_index).map(|tab| {
             TabPlayerGuard::try_lock(&tab.active.player, &tab.segments)
@@ -788,6 +826,67 @@ impl PlayerController {
 
     /// BeastQuest: the bot of tab `tab_id`, shown or not (for a picture of that tab's game, see
     /// `GuiController::capture_tab`).
+    /// BeastQuest: turns low-memory mode on or off for one tab, on its running player (no
+    /// reload). Returns false when there is no such tab or its player is busy; try again then.
+    pub fn set_tab_low_memory(&self, tab_id: u64, on: bool) -> bool {
+        let Some(tab) = self.tabs.iter().find(|t| t.tab_id == tab_id) else {
+            return false;
+        };
+        let Some(mut player) = TabPlayerGuard::try_lock(&tab.active.player, &tab.segments) else {
+            return false;
+        };
+        let mut saved = tab.low_memory_saved.get();
+        apply_low_memory(&mut player, on, &mut saved, crate::mugetsu::renderer_smooths_edges());
+        tab.low_memory_saved.set(saved);
+        tab.low_memory.set(on);
+        tab.last_picture.set(None);
+        true
+    }
+
+    /// BeastQuest: background lowering ends for `tab_id` and would give it `quality`: a tab in
+    /// low-memory mode (MSAA on wgpu) stays at Low and takes `quality` for when the mode is turned off.
+    /// Returns whether it took it (then nothing is to be set).
+    pub fn hand_background_quality_to_low_memory(&self, tab_id: u64, quality: StageQuality) -> bool {
+        let Some(tab) = self.tabs.iter().find(|t| t.tab_id == tab_id) else {
+            return false;
+        };
+        let mut saved = tab.low_memory_saved.get();
+        let taken = hand_over_background_quality(
+            tab.low_memory.get(),
+            crate::mugetsu::renderer_smooths_edges(),
+            &mut saved,
+            quality,
+        );
+        tab.low_memory_saved.set(saved);
+        taken
+    }
+
+    /// BeastQuest: when the shown tab may draw its next picture, if it is in low-memory mode and
+    /// has drawn one (see `TabDrawing::slot_opens`).
+    pub fn active_slot_opens(&self) -> Option<Instant> {
+        let tab = self.tabs.get(self.active_index)?;
+        grimlite_egui::tools::low_memory::TabDrawing::for_tab(tab.low_memory.get())
+            .slot_opens(tab.last_picture.get())
+    }
+
+    /// BeastQuest: the shown tab is drawn at a capped rate (low-memory mode).
+    pub fn active_tab_capped(&self) -> bool {
+        self.tabs.get(self.active_index).is_some_and(|tab| tab.low_memory.get())
+    }
+
+    /// BeastQuest: whether the shown tab may draw a picture now. Always true for a normal tab;
+    /// a low-memory tab gets 12 a second.
+    pub fn take_active_draw_slot(&self, now: Instant) -> bool {
+        let Some(tab) = self.tabs.get(self.active_index) else {
+            return true;
+        };
+        let drawing = grimlite_egui::tools::low_memory::TabDrawing::for_tab(tab.low_memory.get());
+        let mut last = tab.last_picture.get();
+        let may = drawing.take_draw_slot(&mut last, now);
+        tab.last_picture.set(last);
+        may
+    }
+
     pub fn tab_bot(&self, tab_id: u64) -> Option<Arc<grimlite_bot::Bot>> {
         self.tabs
             .iter()
@@ -886,6 +985,112 @@ impl PlayerController {
 
 /// AQW build: `BEASTQUEST_BACKGROUND_AUDIO_LIVE=1` keeps the audio output of tabs behind the
 /// shown one running (muted), as before (see `PlayerController::sync_tab_activity_states`).
+/// BeastQuest: what low-memory mode changes on a running player: the stage quality (with MSAA
+/// on wgpu only, see `low_memory_quality`), when that saves memory without touching what every
+/// tab shares, and, when it is turned on, the spare memory the tab's renderer holds (see
+/// `trim_tab_memory`). The tab keeps the renderer it has.
+fn apply_low_memory(
+    player: &mut Player,
+    on: bool,
+    saved: &mut Option<StageQuality>,
+    own_edges: bool,
+) {
+    if let Some(quality) = low_memory_quality(on, player.quality(), saved, own_edges)
+        && player.quality() != quality
+    {
+        player.set_quality(quality);
+    }
+    if on {
+        trim_tab_memory(player);
+    }
+}
+
+/// The stage quality a tab draws at. When the renderer draws its own smooth edges (`own_edges`,
+/// see `mugetsu::smooth_edges_for`: Flash-style edges, or the CPU renderer) it is never touched.
+/// The GPU renderer's `set_quality` also sets the
+/// tessellator's edge mode, which every tab shares (`ruffle_render_wgpu::surface`
+/// `set_stage_edge_mode`). With Flash-style edges (the default) a lower quality would change
+/// every tab's edges and save nothing, since nothing is multisampled at any quality; with MSAA
+/// the edge mode is Off at every quality and Low drops the multisampled render targets. So the
+/// quality is lowered only with MSAA. Turned on at `current`, it saves that quality in `saved`;
+/// turned off, it gives it back, unless the game or the player changed it meanwhile (the tab is
+/// no longer at Low). `None`: left as it is. With Flash-style edges the quality is never
+/// touched: it is what the player or AQW chose. (The launch default is never set: on a software
+/// adapter it is Low, and it overwrote the game's High at every toggle.)
+fn low_memory_quality(
+    on: bool,
+    current: StageQuality,
+    saved: &mut Option<StageQuality>,
+    own_edges: bool,
+) -> Option<StageQuality> {
+    let low = StageQuality::Low;
+    if on {
+        if own_edges || current == low {
+            return None;
+        }
+        *saved = Some(current);
+        Some(low)
+    } else {
+        let back = saved.take()?;
+        (current == low && back != low).then_some(back)
+    }
+}
+
+/// BeastQuest: the tab a low-memory tab hands the screen to (`next`, from `active`): `active`
+/// if it is in low-memory mode and goes behind, so it lets go of what it drew.
+fn covered_low_memory_tab(active: usize, next: usize, low_memory: impl Fn(usize) -> bool) -> Option<usize> {
+    (active != next && low_memory(active)).then_some(active)
+}
+
+/// BeastQuest: the window was shown again and background lowering gives `quality` back to a tab
+/// in low-memory mode under MSAA on wgpu: the mode keeps it at Low, and gives `quality` back when it
+/// is turned off (`saved`), unless it saved one of its own. Returns whether it took it.
+fn hand_over_background_quality(
+    low_memory: bool,
+    own_edges: bool,
+    saved: &mut Option<StageQuality>,
+    quality: StageQuality,
+) -> bool {
+    if !low_memory || own_edges {
+        return false;
+    }
+    saved.get_or_insert(quality);
+    true
+}
+
+/// Frees the spare memory of one tab's renderer (see `trim_renderer`).
+fn trim_tab_memory(player: &mut Player) {
+    if trim_renderer::<MovieViewSoftwareTarget>(player.renderer_mut()).is_none() {
+        tracing::debug!("low-memory mode: no renderer to trim");
+    }
+}
+
+/// Which renderer `trim_renderer` trimmed.
+#[derive(Debug, PartialEq, Eq)]
+enum Trimmed {
+    Gpu,
+    Cpu,
+}
+
+/// Frees what `renderer` holds spare: wgpu's spare textures and pending arena memory, or the CPU
+/// renderer's scratch buffers and strip cache (`S` is its target; its next picture is then drawn
+/// in full). `None` for another kind of backend.
+fn trim_renderer<S: ruffle_render_software::SoftwareTarget>(
+    renderer: &mut dyn RenderBackend,
+) -> Option<Trimmed> {
+    if ruffle_render_wgpu::render_thread::with_wgpu_backend(
+        &mut *renderer,
+        |r: &mut ruffle_render_wgpu::backend::WgpuRenderBackend<MovieView>| r.aqw_trim_memory(),
+    )
+    .is_some()
+    {
+        return Some(Trimmed::Gpu);
+    }
+    let any: &mut dyn std::any::Any = renderer;
+    any.downcast_mut::<ruffle_render_software::SoftwareRenderBackend<S>>()?.trim_memory();
+    Some(Trimmed::Cpu)
+}
+
 fn background_audio_live() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("BEASTQUEST_BACKGROUND_AUDIO_LIVE").is_some())
@@ -1329,6 +1534,154 @@ fn with_reach_of_the_movie<F: FutureSpawner<ruffle_core::loader::Error>, I: Navi
         navigator.with_public_addresses_only()
     } else {
         navigator
+    }
+}
+
+#[cfg(test)]
+mod low_memory_tests {
+    use super::*;
+    use ruffle_render::tessellator::{edge_mode, flash_aa_switch};
+
+    #[test]
+    fn quality_drops_only_where_it_cannot_change_shared_edges() {
+        let low = StageQuality::Low;
+        for had in [StageQuality::High, StageQuality::Best, StageQuality::Medium] {
+            // Flash-style edges: the quality, and so every tab's edge mode, stays.
+            let mut saved = None;
+            assert_eq!(low_memory_quality(true, had, &mut saved, true), None);
+            assert_eq!(low_memory_quality(false, had, &mut saved, true), None);
+            assert_eq!(saved, None);
+            // MSAA: edges are Off at every quality, and Low drops the multisampling.
+            assert_eq!(low_memory_quality(true, had, &mut saved, false), Some(low));
+            assert_eq!(low_memory_quality(false, low, &mut saved, false), Some(had));
+            assert_eq!(saved, None);
+            // Changed by the game while the mode was on: that change stays.
+            low_memory_quality(true, had, &mut saved, false);
+            assert_eq!(low_memory_quality(false, StageQuality::Medium, &mut saved, false), None);
+        }
+        // At Low already (the game's choice): nothing lowered, nothing given back.
+        let mut saved = None;
+        assert_eq!(low_memory_quality(true, low, &mut saved, false), None);
+        assert_eq!(low_memory_quality(false, low, &mut saved, false), None);
+    }
+
+    #[test]
+    fn turning_low_memory_on_and_off_never_touches_the_tessellator_flags() {
+        let player = ruffle_core::PlayerBuilder::new().with_quality(StageQuality::High).build();
+        let mut player = player.lock().unwrap();
+        let mut saved = None;
+        let (aa, edges) = (flash_aa_switch(), edge_mode());
+        apply_low_memory(&mut player, true, &mut saved, aa);
+        let expected = if aa { StageQuality::High } else { StageQuality::Low };
+        assert_eq!(player.quality(), expected);
+        assert_eq!((flash_aa_switch(), edge_mode()), (aa, edges), "edges are shared by every tab");
+        apply_low_memory(&mut player, false, &mut saved, aa);
+        assert_eq!(player.quality(), StageQuality::High);
+        assert_eq!((flash_aa_switch(), edge_mode()), (aa, edges));
+    }
+
+    /// With Flash-style edges the stage quality is the player's or AQW's own choice: turning
+    /// low-memory mode on or off leaves it as it is.
+    #[test]
+    fn flash_style_edges_keep_the_quality_the_game_chose() {
+        for chosen in [StageQuality::High, StageQuality::Medium, StageQuality::Best] {
+            let player = ruffle_core::PlayerBuilder::new().with_quality(chosen).build();
+            let mut player = player.lock().unwrap();
+            let mut saved = None;
+            apply_low_memory(&mut player, true, &mut saved, true);
+            assert_eq!(player.quality(), chosen, "on");
+            apply_low_memory(&mut player, false, &mut saved, true);
+            assert_eq!(player.quality(), chosen, "off");
+        }
+    }
+
+    /// With MSAA, low-memory mode drops to Low, and turning it off gives back the quality the
+    /// tab had when it was turned on (the game's or the player's choice), never the launch
+    /// default (High, or Low on a software adapter).
+    #[test]
+    fn msaa_turning_off_gives_back_the_quality_the_tab_had() {
+        for had in [StageQuality::Medium, StageQuality::High, StageQuality::Best] {
+            let player = ruffle_core::PlayerBuilder::new().with_quality(had).build();
+            let mut player = player.lock().unwrap();
+            let mut saved = None;
+            apply_low_memory(&mut player, true, &mut saved, false);
+            assert_eq!(player.quality(), StageQuality::Low);
+            apply_low_memory(&mut player, false, &mut saved, false);
+            assert_eq!(player.quality(), had);
+        }
+    }
+
+    #[test]
+    fn showing_another_tab_trims_a_low_memory_tab_it_covers() {
+        let low = |i: usize| i == 0;
+        assert_eq!(covered_low_memory_tab(0, 1, low), Some(0), "a switch, a new tab or a launch");
+        assert_eq!(covered_low_memory_tab(0, 0, low), None, "still shown");
+        assert_eq!(covered_low_memory_tab(1, 2, low), None, "a normal tab keeps what it drew");
+    }
+
+    /// Background lowering ending while low-memory mode is on (MSAA) leaves the tab at Low and
+    /// hands its quality to the mode, which gives it back when turned off.
+    #[test]
+    fn a_background_restore_does_not_undo_low_memory_mode() {
+        let mut saved = None;
+        assert!(hand_over_background_quality(true, false, &mut saved, StageQuality::High));
+        assert_eq!(saved, Some(StageQuality::High));
+        // Turned off later, still at Low: the tab gets that quality back.
+        assert_eq!(low_memory_quality(false, StageQuality::Low, &mut saved, false), Some(StageQuality::High));
+        // The mode saved its own already: that one stays.
+        let mut own = Some(StageQuality::Medium);
+        assert!(hand_over_background_quality(true, false, &mut own, StageQuality::High));
+        assert_eq!(own, Some(StageQuality::Medium));
+        // Not in the mode, or Flash-style edges (the mode never lowers then): the restore runs.
+        let mut none = None;
+        assert!(!hand_over_background_quality(false, false, &mut none, StageQuality::High));
+        assert!(!hand_over_background_quality(true, true, &mut none, StageQuality::High));
+        assert_eq!(none, None);
+    }
+
+    /// The CPU renderer turns the Flash-style switch off, but its edges are exact at any
+    /// quality: low-memory mode keeps the game's quality there, as with Flash-style edges.
+    #[test]
+    fn under_the_cpu_renderer_low_memory_keeps_the_quality() {
+        let own = crate::mugetsu::smooth_edges_for(false, true);
+        for had in [StageQuality::High, StageQuality::Best, StageQuality::Medium] {
+            let mut saved = None;
+            assert_eq!(low_memory_quality(true, had, &mut saved, own), None, "{had:?}");
+            assert_eq!(low_memory_quality(false, had, &mut saved, own), None);
+            assert_eq!(saved, None);
+        }
+        let mut none = None;
+        assert!(!hand_over_background_quality(true, own, &mut none, StageQuality::High));
+        assert_eq!(none, None);
+    }
+
+    /// The tab, the background lowering and the window all ask the renderer in use, never the
+    /// Flash-style switch alone (which the CPU renderer turns off).
+    #[test]
+    fn the_renderer_in_use_is_asked_never_a_switch_or_default() {
+        let code = include_str!("player.rs").split("#[cfg(test)]").next().unwrap_or_default();
+        assert!(!code.contains("cpu_renderer_note(ruffle_render_software::default_partial_redraw_enabled())"));
+        for (file, src) in [("player.rs", include_str!("player.rs")), ("app.rs", include_str!("app.rs"))] {
+            let code = src.split("#[cfg(test)]").next().unwrap_or(src);
+            assert!(!code.contains("tessellator::flash_aa_switch()"), "{file} reads flash_aa alone");
+        }
+    }
+
+    struct Pixels;
+
+    impl ruffle_render_software::SoftwareTarget for Pixels {
+        fn resize(&mut self, _width: u32, _height: u32) {}
+        fn present_rgba(&mut self, _w: u32, _h: u32, _y: u32, _rows: u32, _rgba: &[u8]) {}
+    }
+
+    /// Low-memory mode trims the CPU renderer too, where memory matters most.
+    #[test]
+    fn low_memory_trims_the_cpu_renderer() {
+        let dims = ruffle_render::backend::ViewportDimensions { width: 64, height: 48, scale_factor: 1.0 };
+        let mut soft = ruffle_render_software::SoftwareRenderBackend::new(Pixels, dims);
+        assert_eq!(trim_renderer::<Pixels>(&mut soft), Some(Trimmed::Cpu));
+        let mut other = ruffle_render::backend::null::NullRenderer::new(dims);
+        assert_eq!(trim_renderer::<Pixels>(&mut other), None);
     }
 }
 

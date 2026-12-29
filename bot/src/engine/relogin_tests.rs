@@ -100,6 +100,97 @@ impl<F: Fn(&Bot, &AtomicBool, &str) + Send + Sync> FlashHost for Hooked<F> {
     }
 }
 
+/// A game whose host answers `logout` with `answer` (a host code), taking the player out when
+/// `leaves`. Every call is kept, and the first `relogin` ends the recovery (its run stops).
+struct LogoutGame {
+    bot: std::sync::Weak<Bot>,
+    running: Arc<AtomicBool>,
+    answer: &'static str,
+    leaves: bool,
+    calls: Mutex<Vec<String>>,
+}
+
+impl FlashHost for LogoutGame {
+    fn call(&self, name: &str, _: &[FlashArg]) -> Result<String, BotError> {
+        self.calls.lock().push(name.to_string());
+        let bot = self.bot.upgrade();
+        match name {
+            "logout" => {
+                if self.leaves && let Some(bot) = &bot {
+                    bot.state.update_player(crate::state::PlayerSnapshot::default());
+                }
+                return Ok(self.answer.to_string());
+            }
+            "relogin" => self.running.store(false, Ordering::Release),
+            _ => {}
+        }
+        Ok(match name {
+            "isTemporarilyKicked" => "false",
+            "connectServer" => "connecting",
+            _ => "true",
+        }
+        .to_string())
+    }
+}
+
+/// One recovery relog on "Hero" (`logged_in` or not) against a host answering `logout` with
+/// `answer`: what it ended with, the calls made and the script log.
+fn recover_after_logout(logged_in: bool, answer: &'static str, leaves: bool) -> (Relog, Vec<String>, Vec<String>) {
+    let bot = Bot::new();
+    let running = Arc::new(AtomicBool::new(true));
+    let game = Arc::new(LogoutGame { bot: Arc::downgrade(&bot), running: running.clone(), answer, leaves, calls: Mutex::new(Vec::new()) });
+    bot.set_host(game.clone());
+    if logged_in {
+        bot.state.update_player(crate::state::PlayerSnapshot { logged_in: true, username: "Hero".into(), ..Default::default() });
+    }
+    with_relogin(&bot);
+    // Virtual time: waiting the 10 s for a game that stays in takes no real time.
+    let domain = Arc::new(crate::clock::virtual_time::Domain::default());
+    let ended = domain.run(|| recover_by_relog(&bot, &running, &owner_run(Rights::of(&[Right::Login]))));
+    let calls = game.calls.lock().clone();
+    (ended, calls, bot.logs.script_lines())
+}
+
+/// Nothing to log out from while nobody is in (the movie reloads): recovery logs back in.
+#[test]
+fn a_refused_logout_while_out_goes_on_to_log_back_in() {
+    let (ended, calls, log) = recover_after_logout(false, "no-game", false);
+    assert!(matches!(ended, Relog::Ended), "recovery gave up: {}", match ended { Relog::Failed(_, why) => why, _ => String::new() });
+    assert!(calls.iter().any(|c| c == "relogin"), "{calls:?}");
+    assert_eq!(log.len(), 1, "{log:?}");
+    assert!(log[0].contains("logged out already") && log[0].contains("the game is not loaded"), "{log:?}");
+}
+
+/// A refusal while the character is in ends recovery at once, said once: by the Stopped line
+/// the run writes from the reason, not by recovery as well.
+#[test]
+fn a_refused_logout_while_in_ends_recovery_and_is_said_once() {
+    let (ended, calls, log) = recover_after_logout(true, "no-game", false);
+    let Relog::Failed(RunOutcome::StallGaveUp, why) = ended else { panic!("recovery did not give up") };
+    assert!(why.contains("the game is not loaded"), "{why}");
+    assert!(!calls.iter().any(|c| c == "relogin"), "{calls:?}");
+    assert!(log.is_empty(), "the reason is said by the Stopped line only: {log:?}");
+}
+
+/// The game threw but left: one line, written once it is known the game left.
+#[test]
+fn a_logout_that_threw_but_left_is_said_once_as_logged_out() {
+    let (ended, calls, log) = recover_after_logout(true, "error:1234", true);
+    assert!(matches!(ended, Relog::Ended));
+    assert!(calls.iter().any(|c| c == "relogin"), "{calls:?}");
+    assert_eq!(log.len(), 1, "{log:?}");
+    assert!(log[0].ends_with("Recovery logged out, though the game raised error #1234."), "{log:?}");
+}
+
+/// The game threw and stayed in: the reason is in the Stopped line only.
+#[test]
+fn a_logout_that_threw_and_stayed_in_is_said_once() {
+    let (ended, _, log) = recover_after_logout(true, "error:1234", false);
+    let Relog::Failed(RunOutcome::StallGaveUp, why) = ended else { panic!("recovery did not give up") };
+    assert!(why.contains("error #1234"), "{why}");
+    assert!(log.is_empty(), "{log:?}");
+}
+
 /// Runs one relogin with the three visual options on; `during` sees every game call.
 fn relogin_with_visuals(during: impl Fn(&Bot, &AtomicBool, &str) + Send + Sync + 'static) -> Arc<Bot> {
     let bot = Bot::new();

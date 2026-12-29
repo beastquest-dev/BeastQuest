@@ -415,11 +415,21 @@ impl HelperLauncher {
         *run.phase.lock() = Some(SkuaRunState::LoggingInAgain);
         run.log("Logging in again.");
         if why == Why::Stuck {
-            if let Some(flash) = bot.flash() {
-                let _ = flash.call_bool("logout", &[]);
+            use crate::control::relogin_cmd::{LogoutAnswer, ask_logout};
+            // A logout that cannot happen is said at once, and no login goes out. One the game
+            // threw on is waited on: it may have logged out all the same.
+            let answer = bot.flash().map_or(LogoutAnswer::Taken, |flash| ask_logout(&flash));
+            if let LogoutAnswer::Refused(why) = &answer {
+                return end(format!(" Logout failed: {why}."));
             }
             if !pause(run, || !bot.is_logged_in(), Duration::from_secs(if cfg!(test) { 1 } else { 10 })) {
-                return if external_stop(run) { Next::Over(None) } else { end(" The game did not log out.".into()) };
+                return if external_stop(run) {
+                    Next::Over(None)
+                } else if let LogoutAnswer::Threw(why) = answer {
+                    end(format!(" Logout failed: {why}."))
+                } else {
+                    end(" The game did not log out.".into())
+                };
             }
         }
         match crate::engine::relogin::bring_back_unless_refused(&bot, "", Duration::ZERO, &go_on, &run.permit) {

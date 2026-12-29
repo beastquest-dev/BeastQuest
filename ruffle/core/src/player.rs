@@ -1342,6 +1342,13 @@ impl Player {
         let freed = self.mutate_with_update_context(|context| context.library.freed_movie_count());
         let freed_gear =
             self.mutate_with_update_context(|context| context.library.freed_gear_count());
+        let (lookups, by_address, last) =
+            self.mutate_with_update_context(|context| context.library.freed_lookups());
+        let lookups = if last.is_empty() {
+            format!("freed library lookups: {lookups} (by address {by_address})")
+        } else {
+            format!("freed library lookups: {lookups} (by address {by_address}), last {last}")
+        };
         let (_, urls, total, distinct) =
             self.mutate_with_update_context(|context| context.library.movie_data_stats());
         let (parsed, shared) = crate::display_object::graphic::shared_shapes::counts();
@@ -1359,7 +1366,7 @@ impl Player {
             crate::frame_lifecycle::early_scripts::marks();
         const MB: f64 = 1024.0 * 1024.0;
         format!(
-            "{movies} loaded SWFs ({freed} freed so far, {tested} tested, {in_use} found in use, {freed_gear} gear out of a domain in use; {urls} distinct URLs; SWF data {:.0} MB, {:.0} MB distinct; shape tags parsed {parsed}, shared {shared}), {gc_objects} GC objects ({cycles} GC cycles, longest step at a cycle's end {:.1} ms); frame scripts run early {early_scripts} in {early_runs} goes ({early_walks} looks, {:.0} ms in all; asked for in the script phase {marks_scripts}, the exit phase {marks_exit}, between frames {marks_idle}), clips drawn before theirs {drawn_waiting}",
+            "{movies} loaded SWFs ({freed} freed so far, {tested} tested, {in_use} found in use, {freed_gear} gear out of a domain in use; {lookups}; {urls} distinct URLs; SWF data {:.0} MB, {:.0} MB distinct; shape tags parsed {parsed}, shared {shared}), {gc_objects} GC objects ({cycles} GC cycles, longest step at a cycle's end {:.1} ms); frame scripts run early {early_scripts} in {early_runs} goes ({early_walks} looks, {:.0} ms in all; asked for in the script phase {marks_scripts}, the exit phase {marks_exit}, between frames {marks_idle}), clips drawn before theirs {drawn_waiting}",
             total as f64 / MB,
             distinct as f64 / MB,
             longest as f64 / 1000.0,

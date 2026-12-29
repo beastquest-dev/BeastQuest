@@ -109,7 +109,8 @@ enum AfterRead {
     },
     /// The owner approved with the trust box ticked.
     Trust { pending: PendingRun, answer: Answer },
-    Start { path: PathBuf, record: CsRecord, permit_trade: bool },
+    /// `defaults`: started with Run with defaults, so not with its options profile.
+    Start { path: PathBuf, record: CsRecord, permit_trade: bool, defaults: bool },
     Trade { path: PathBuf, record: CsRecord, allow: bool },
 }
 
@@ -174,8 +175,17 @@ enum AfterApproval {
     RunCs(PathBuf, CsRecord),
 }
 
-/// The options form open in Details: file, its hash, the form, the last save result, shown.
-type LocalDetail = (PathBuf, String, skua::OptionsForm, Option<Result<String, String>>, bool);
+/// The options form open in Details.
+struct LocalDetail {
+    path: PathBuf,
+    format: ScriptFormat,
+    target: options::ProfileTarget,
+    /// The profile the form holds; Save writes to it.
+    profile: String,
+    form: skua::OptionsForm,
+    /// The last save result.
+    msg: Option<Result<String, String>>,
+}
 
 pub struct ScriptsWindow {
     bot: Arc<Bot>,
@@ -212,6 +222,9 @@ pub struct ScriptsWindow {
     last_script_account: Option<String>,
     tab_last_script: Option<last_script::TabLastScript>,
     pending_restart: Option<PendingCsRestart>,
+    /// The file whose newest run started with its defaults (Run with defaults), not its profile.
+    /// Any other run start clears it.
+    defaults_run: Option<PathBuf>,
     local_has_options_cache: std::cell::RefCell<std::collections::BTreeMap<PathBuf, bool>>,
     cs_options_cache: std::collections::BTreeMap<(PathBuf, String), (bool, bool)>,
     local_detail: Option<LocalDetail>,
@@ -297,6 +310,7 @@ impl ScriptsWindow {
             last_script_account,
             tab_last_script,
             pending_restart: None,
+            defaults_run: None,
             local_has_options_cache: Default::default(),
             cs_options_cache: std::collections::BTreeMap::new(),
             local_detail: None,
@@ -1429,6 +1443,12 @@ impl ScriptsWindow {
         }
     }
 
+    /// Whether the script running now is `path` started with its defaults, so no profile names
+    /// what it runs with.
+    pub(super) fn running_with_defaults(&self, path: &std::path::Path) -> bool {
+        defaults_running(self.defaults_run.as_deref(), path, self.bot.runner.is_running() || skua::cs_running(&self.bot))
+    }
+
     pub(crate) fn has_last_script(&self) -> bool {
         match &self.tab_last_script {
             Some(last_script::TabLastScript::File(f)) => f.path.is_file(),
@@ -1540,6 +1560,7 @@ impl ScriptsWindow {
             return;
         }
         let saved = self.local_options.get_for(&self.root, &path, &sha256).cloned();
+        self.defaults_run = None;
         self.requests.push(ScriptsRequest::Run {
             path,
             raw,
@@ -1589,6 +1610,7 @@ impl ScriptsWindow {
                     path: waiting.path,
                     record: waiting.record,
                     permit_trade: waiting.permit_trade,
+                    defaults: false,
                 },
             );
             return;
@@ -1661,6 +1683,7 @@ impl ScriptsWindow {
         } else if maker_reviewed && is_chain {
             // Maker already showed the effective settings. A saved override would
             // change the steps after review (including the one-round limit).
+            self.defaults_run = None;
             self.requests.push(ScriptsRequest::Run { path, raw, options: None });
         } else {
             let format = if is_chain { ScriptFormat::Chain } else { ScriptFormat::Gbot };
@@ -1693,6 +1716,7 @@ impl ScriptsWindow {
                 self.local_has_options_cache
                     .get_mut()
                     .insert(path.clone(), !form.options.is_empty());
+                self.defaults_run = None;
                 self.requests.push(ScriptsRequest::Run {
                     path,
                     raw,
@@ -1874,7 +1898,9 @@ impl ScriptsWindow {
                 self.show_review(title, path, report, approval, run, open_options, skip_options, read);
             }
             AfterRead::Trust { pending, answer } => self.approved(pending, answer, read),
-            AfterRead::Start { path, record, permit_trade } => self.start_cs(path, &record, permit_trade, read),
+            AfterRead::Start { path, record, permit_trade, defaults } => {
+                self.start_cs(path, &record, permit_trade, read, defaults);
+            }
             AfterRead::Trade { path, record, allow } => {
                 self.refresh_permissions();
                 if gate::asks()
@@ -1926,7 +1952,7 @@ impl ScriptsWindow {
                 }
                 if run {
                     if skip_options {
-                        self.start_cs(path, &record, true, read);
+                        self.start_cs(path, &record, true, read, false);
                     } else {
                         self.start_cs_or_prompt_options(title, path, record, true, read);
                     }
@@ -1969,13 +1995,13 @@ impl ScriptsWindow {
         read: Option<&LibraryRead>,
     ) {
         if cs_missing().is_some() {
-            self.start_cs(path, &record, permit_trade, read);
+            self.start_cs(path, &record, permit_trade, read, false);
             return;
         }
         if let Some(&(has_options, saved)) = self.cs_options_cache.get(&(path.clone(), record.key.clone()))
             && (!has_options || saved)
         {
-            self.start_cs(path, &record, permit_trade, read);
+            self.start_cs(path, &record, permit_trade, read, false);
             return;
         }
         let ctx = self.last_ctx.clone().unwrap_or_default();
@@ -2040,6 +2066,10 @@ impl ScriptsWindow {
             &mut self.local_options,
             &self.local_options_path,
         );
+        self.on_modal_outcome(outcome, mode);
+    }
+
+    fn on_modal_outcome(&mut self, outcome: options::ModalOutcome, mode: options::ModalMode) {
         match outcome {
             options::ModalOutcome::Open => {}
             options::ModalOutcome::Close => {
@@ -2066,7 +2096,9 @@ impl ScriptsWindow {
                 // The folder may have changed while the options were open.
                 self.refresh_permissions();
                 let library = self.library_to_read(&record);
-                self.with_folder(library, AfterRead::Start { path, record, permit_trade });
+                // Not saved now, with options to save: Run with defaults.
+                let defaults = !saved_now && has_options;
+                self.with_folder(library, AfterRead::Start { path, record, permit_trade, defaults });
             }
             options::ModalOutcome::RestartCs {
                 path,
@@ -2090,7 +2122,7 @@ impl ScriptsWindow {
                 } else {
                     self.refresh_permissions();
                     let library = self.library_to_read(&record);
-                    self.with_folder(library, AfterRead::Start { path, record, permit_trade });
+                    self.with_folder(library, AfterRead::Start { path, record, permit_trade, defaults: false });
                 }
             }
             options::ModalOutcome::SavedCs {
@@ -2104,6 +2136,8 @@ impl ScriptsWindow {
             options::ModalOutcome::RunLocal { path, raw, options } => {
                 self.options_modal = None;
                 self.local_detail = None;
+                // No options from the window: Run with defaults.
+                self.defaults_run = options.is_none().then(|| path.clone());
                 self.requests.push(ScriptsRequest::Run { path, raw, options });
             }
             options::ModalOutcome::SavedLocal => {
@@ -2131,12 +2165,13 @@ impl ScriptsWindow {
         self.save_state()
     }
 
-    fn start_cs(&mut self, path: PathBuf, record: &CsRecord, permit_trade: bool, read: Option<&LibraryRead>) {
+    fn start_cs(&mut self, path: PathBuf, record: &CsRecord, permit_trade: bool, read: Option<&LibraryRead>, defaults: bool) {
         self.refresh_permissions();
         let Some(start) = self.cs_start(path.clone(), record, permit_trade, read) else {
             self.status = Some((false, "Approval changed. Review this script again.".into()));
             return;
         };
+        self.defaults_run = defaults.then(|| path.clone());
         let title = self
             .tab_last_script
             .as_ref()
@@ -2375,7 +2410,12 @@ const RELOGIN_LABEL: &str = "Log in again and start over after a disconnect or w
 /// Why C# scripts can't run here, or `None` when they can. A system they are off on says so,
 /// not which parts to install.
 fn cs_missing() -> Option<String> {
-    grimlite_bot::control::launcher::CS_OFF.map(Into::into).or_else(skua::skua_runner_missing)
+    // The launcher (and its CS_OFF) is built only where C# helpers can be started.
+    #[cfg(all(unix, not(target_os = "android")))]
+    let off = grimlite_bot::control::launcher::CS_OFF;
+    #[cfg(not(all(unix, not(target_os = "android"))))]
+    let off = Some("C# scripts require macOS or x86-64 Linux.");
+    off.map(Into::into).or_else(skua::skua_runner_missing)
 }
 
 /// What the owner clicked on the C# run card.
@@ -2684,62 +2724,70 @@ fn show_local_detail_options(
     root: &std::path::Path,
     local_options_path: &std::path::Path,
 ) {
-    if let Some((saved_path, _, _, _, _)) = local_detail.as_ref()
-        && saved_path != path
-    {
+    if local_detail.as_ref().is_some_and(|d| &d.path != path) {
         *local_detail = None;
     }
     if local_detail.is_none() {
         if options::local_has_options(path, format) && ui.button("Options").clicked() {
-            let Ok(raw) = grimlite_bot::script_library::read_script_text(path) else {
-                return;
-            };
-            let sha256 = sha256_hex(raw.as_bytes());
-            let saved = local_options.get_for(root, path, &sha256).cloned();
-            match options::local_form_for(path, format, &raw, saved.as_ref()) {
-                Ok(form) => {
-                    *local_detail = Some((path.clone(), sha256, form, None, true));
-                }
+            match open_local_detail(path, format, local_options, root) {
+                Ok(detail) => *local_detail = Some(detail),
                 Err(e) => *status = Some((false, e)),
             }
         }
         return;
     }
-    let mut save_vals: Option<(PathBuf, String, skua::OptionValues)> = None;
-    if let Some((dpath, sha256, form, msg, open)) = local_detail
-        && *open
+    // The options window (or another tab) may have picked another profile. A form with no edits
+    // follows it; one with edits keeps them for the profile they were made in.
+    let in_use = local_detail
+        .as_ref()
+        .map(|d| local_options.active_profile(&d.target))
+        .unwrap_or_default();
+    if let Some(d) = local_detail.as_ref()
+        && d.profile != in_use
+        && options::changes(&d.form) == local_options.profile_values(&d.target, &d.profile).unwrap_or_default()
     {
-        if form.options.is_empty() {
-            ui.label("This script has no saved settings to edit.");
-            return;
-        }
-        ui.strong("Options");
-        let mut saved_clicked = false;
-        ui.push_id(("local_detail", dpath.as_path()), |ui| {
-            saved_clicked = options::draw_form(ui, form, false, msg.as_ref());
-        });
-        if saved_clicked {
-            save_vals = Some((dpath.clone(), sha256.clone(), options::changes(form)));
-        }
+        *local_detail = open_local_detail(path, d.format, local_options, root).ok();
     }
-    if let Some((dpath, sha256, vals)) = save_vals {
-        let res = local_options.set_for(
-            root,
-            &dpath,
-            &sha256,
-            vals,
-            local_options_path,
-        );
-        if let Some((_, _, form, msg, _)) = local_detail {
-            match res {
-                Ok(()) => {
-                    form.saved = true;
-                    *msg = Some(Ok("Options saved.".into()));
-                }
-                Err(e) => *msg = Some(Err(e)),
+    let Some(d) = local_detail.as_mut() else { return };
+    if d.form.options.is_empty() {
+        ui.label("This script has no saved settings to edit.");
+        return;
+    }
+    ui.strong("Options");
+    if d.profile != in_use {
+        ui.label(format!("Editing the {} profile; {in_use} is in use.", d.profile));
+    } else if !options::is_default(&d.profile) {
+        ui.label(format!("Profile: {}", d.profile));
+    }
+    let mut saved_clicked = false;
+    ui.push_id(("local_detail", d.path.as_path()), |ui| {
+        saved_clicked = options::draw_form(ui, &mut d.form, false, d.msg.as_ref());
+    });
+    if saved_clicked {
+        let vals = options::changes(&d.form);
+        match local_options.set_profile_values(&d.target, &d.profile, vals, local_options_path) {
+            Ok(()) => {
+                d.form.saved = true;
+                d.msg = Some(Ok("Options saved.".into()));
             }
+            Err(e) => d.msg = Some(Err(e)),
         }
     }
+}
+
+/// The Details options form for the script at `path`, holding the profile in use.
+fn open_local_detail(
+    path: &PathBuf,
+    format: ScriptFormat,
+    local_options: &options::SavedOptionsStore,
+    root: &std::path::Path,
+) -> Result<LocalDetail, String> {
+    let raw = grimlite_bot::script_library::read_script_text(path).map_err(|e| e.to_string())?;
+    let target = options::ProfileTarget::local(root, path, &sha256_hex(raw.as_bytes()));
+    let profile = local_options.active_profile(&target);
+    let saved = local_options.profile_values(&target, &profile);
+    let form = options::local_form_for(path, format, &raw, saved.as_ref())?;
+    Ok(LocalDetail { path: path.clone(), format, target, profile, form, msg: None })
 }
 
 /// The check for a loaded script. A quest chain is read as a chain, not as `.gbot` text.
@@ -2753,10 +2801,43 @@ fn review_report(raw: &str, path: Option<&std::path::Path>) -> risk::ScriptRepor
     }
 }
 
+/// Whether a run of `path` that started with its defaults is the one going now.
+fn defaults_running(defaults_run: Option<&std::path::Path>, path: &std::path::Path, running: bool) -> bool {
+    running && defaults_run == Some(path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    /// A defaults run hides the profile label while it runs; the next run of any kind, or the
+    /// run ending, brings it back.
+    #[test]
+    fn a_defaults_run_is_remembered_until_the_next_run_starts() {
+        let dir = temp_dir("defaults-run");
+        let mut w = ScriptsWindow::with_paths(Bot::new(), dir.clone(), dir.join("state.json"));
+        let path = dir.join("Bot.gbot");
+        let raw = r#"{"Author":"t","Commands":{"$values":[]},"BotDelay":1000}"#.to_owned();
+        let run = |options| options::ModalOutcome::RunLocal { path: path.clone(), raw: raw.clone(), options };
+        w.on_modal_outcome(run(None), options::ModalMode::BeforeRun);
+        assert_eq!(w.defaults_run.as_deref(), Some(path.as_path()));
+        assert!(defaults_running(w.defaults_run.as_deref(), &path, true), "hidden while it runs");
+        assert!(!defaults_running(w.defaults_run.as_deref(), &path, false), "back once it ends");
+        assert!(!defaults_running(w.defaults_run.as_deref(), &dir.join("Other.gbot"), true), "only that file");
+        assert!(!w.running_with_defaults(&path), "nothing runs in this test");
+        // Save and run (or any run with options) is a normal run.
+        w.on_modal_outcome(run(Some(skua::OptionValues::new())), options::ModalMode::BeforeRun);
+        assert_eq!(w.defaults_run, None);
+        // A direct Run (here of a file with nothing to set) is one too.
+        w.on_modal_outcome(run(None), options::ModalMode::BeforeRun);
+        let plain = r#"{"Author":"t","Commands":{"$values":[]}}"#.to_owned();
+        w.start_local_or_prompt_options("Bot".into(), path.clone(), plain, "0".repeat(64), ScriptFormat::Gbot);
+        assert!(w.options_modal.is_none(), "it ran without asking");
+        assert_eq!(w.defaults_run, None);
+        assert_eq!(w.take_requests().len(), 4, "every one of them ran");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn a_chain_waiting_for_approval_is_checked_as_a_chain() {
@@ -3806,7 +3887,7 @@ mod tests {
         w.state.approve(&p.key);
         assert!(w.save_state());
         let AfterApproval::RunCs(_, record) = p.action else { panic!() };
-        w.start_cs(cs.clone(), &record, true, None);
+        w.start_cs(cs.clone(), &record, true, None, false);
         assert!(w.take_requests().is_empty(), "a C# run never goes to the step editor");
         let (ok, msg) = w.status.clone().unwrap();
         assert!(!ok && msg.contains("desktop app"), "{msg}");
@@ -3996,6 +4077,76 @@ mod tests {
             w.filtered.len()
         );
         assert!(per_frame < Duration::from_millis(16), "list frame too slow: {per_frame:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod local_detail_tests {
+    use super::*;
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable;
+
+    type State = (Option<LocalDetail>, options::SavedOptionsStore, Option<(bool, String)>);
+
+    fn harness<'a>(root: &'a std::path::Path, path: &'a PathBuf, store_path: &'a std::path::Path) -> egui_kittest::Harness<'a, State> {
+        egui_kittest::Harness::builder()
+            .with_size(egui::vec2(640.0, 480.0))
+            .build_ui_state(
+                move |ui, (detail, store, status): &mut State| {
+                    show_local_detail_options(ui, path, ScriptFormat::Gbot, detail, store, status, root, store_path);
+                },
+                (None, options::SavedOptionsStore::load(store_path), None),
+            )
+    }
+
+    fn shown(h: &egui_kittest::Harness<'_, State>) -> String {
+        h.get_by_role(Role::SpinButton).value().unwrap_or_default()
+    }
+
+    /// The Details form follows a profile picked in the options window, and a Save there goes
+    /// to the profile it shows.
+    #[test]
+    fn details_options_follow_the_profile_in_use() {
+        let dir = std::env::temp_dir().join(format!("bq-detail-profile-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store_path = dir.join("script-options.json");
+        let path = dir.join("Bot.gbot");
+        let raw = r#"{"Author":"t","Commands":{"$values":[{"$type":"Grimoire.Botting.Commands.Misc.CmdDelay, x","Delay":5}]},"BotDelay":1000}"#;
+        std::fs::write(&path, raw).unwrap();
+        let target = options::ProfileTarget::local(&dir, &path, &sha256_hex(raw.as_bytes()));
+        let delay = |v: &str| [("Bot Behavior:bot_delay".to_owned(), v.to_owned())].into_iter().collect::<skua::OptionValues>();
+        let mut store = options::SavedOptionsStore::default();
+        store.add_profile(&target, "Boss", delay("200"), &store_path).unwrap();
+        store.pick_profile(&target, "Default", &store_path).unwrap();
+        store.set_profile_values(&target, "Default", delay("450"), &store_path).unwrap();
+
+        let mut h = harness(&dir, &path, &store_path);
+        h.run_steps(2);
+        h.get_by_label("Options").click();
+        h.run_steps(2);
+        assert_eq!(shown(&h), "450");
+
+        // The options window picks Boss (it shares the window's store).
+        h.state_mut().1.pick_profile(&target, "Boss", &store_path).unwrap();
+        h.run_steps(2);
+        assert_eq!(shown(&h), "200", "Details shows the profile now in use");
+
+        // An edit here, then the options window goes back to Default: the edit stays Boss's.
+        h.get_by_role(Role::SpinButton).click();
+        h.run_steps(2);
+        h.get_by_role(Role::SpinButton).type_text("7");
+        h.key_press(egui::Key::Enter);
+        h.run_steps(2);
+        h.state_mut().1.pick_profile(&target, "Default", &store_path).unwrap();
+        h.run_steps(2);
+        h.get_by_label("Save").click();
+        h.run_steps(2);
+        let disk = options::SavedOptionsStore::load(&store_path);
+        assert_eq!(disk.profile_values(&target, "Boss"), Some(delay("7")));
+        assert_eq!(disk.profile_values(&target, "Default"), Some(delay("450")), "Default untouched");
+        assert_eq!(disk.active_profile(&target), "Default", "saving Boss's options does not pick it");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

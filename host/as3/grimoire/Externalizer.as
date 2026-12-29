@@ -138,9 +138,9 @@ package grimoire {
 			return Player.IsAfk() == Root.TrueString;
 		}
 
-		private static function logout():Boolean {
-			Player.Logout();
-			return true;
+		// "true", or why the game could not log out (see Player.Logout).
+		private static function logout():String {
+			return Player.Logout();
 		}
 
 		private static function relogin():Boolean {

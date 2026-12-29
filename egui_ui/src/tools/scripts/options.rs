@@ -435,6 +435,9 @@ enum PendingSave {
     SaveOnly,
     SaveAndRun,
     SaveAndRestart,
+    /// "Run with defaults" for a C# script: the helper gets the defaults (so the script does not
+    /// ask again), and no profile takes them.
+    RunDefaults,
 }
 
 pub(super) struct Modal {
@@ -445,6 +448,48 @@ pub(super) struct Modal {
     job: Option<Receiver<Result<OptionsForm, String>>>,
     saving: PendingSave,
     message: Option<Result<String, String>>,
+    profile_ui: ProfileUi,
+    /// Shown when the save under way finishes, in place of "Options saved."
+    saved_note: Option<String>,
+    /// A C# profile change waiting on the helper: put back if the helper refuses its options.
+    profile_undo: Option<ProfileUndo>,
+    /// The profile the form holds, named when the window first shows. Saves go to it, whatever
+    /// another tab has picked since (every tab shares the options file).
+    profile: Option<String>,
+}
+
+/// What a C# profile change replaced: the script's entry on disk (`None`: it had none) and the
+/// form, which is what the helper still holds.
+struct ProfileUndo {
+    entry: Option<SavedLocalEntry>,
+    form: OptionsForm,
+    profile: Option<String>,
+}
+
+/// What the profile bar is doing besides showing the profiles.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+enum ProfileUi {
+    #[default]
+    Idle,
+    Naming { what: Naming, text: String },
+    ConfirmDelete(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Naming {
+    Add,
+    Duplicate,
+    Rename,
+}
+
+/// A change the owner asked for in the profile bar.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ProfileAction {
+    Pick(String),
+    Add(String),
+    Duplicate(String),
+    Rename(String),
+    Delete(String),
 }
 
 pub(super) enum ModalOutcome {
@@ -510,6 +555,10 @@ impl Modal {
             job: Some(rx),
             saving: PendingSave::None,
             message: None,
+            profile_ui: ProfileUi::Idle,
+            saved_note: None,
+            profile_undo: None,
+            profile: None,
         }
     }
 
@@ -533,6 +582,132 @@ impl Modal {
             job: None,
             saving: PendingSave::None,
             message: None,
+            profile_ui: ProfileUi::Idle,
+            saved_note: None,
+            profile_undo: None,
+            profile: None,
+        }
+    }
+
+    fn profile_target(&self, root: &Path) -> ProfileTarget {
+        match &self.target {
+            ModalTarget::Cs { path, .. } => ProfileTarget::cs(root, path),
+            ModalTarget::Local { path, sha256, .. } => ProfileTarget::local(root, path, sha256),
+        }
+    }
+
+    /// Carries out a profile change. What the form holds now is kept in the profile in use before
+    /// another one takes over, then the form shows the profile in use. For a C# script that
+    /// profile's options must also reach the helper's own file: they are returned to be saved.
+    fn apply_profile(
+        &mut self,
+        action: ProfileAction,
+        store: &mut SavedOptionsStore,
+        store_path: &Path,
+        target: &ProfileTarget,
+    ) -> Option<OptionValues> {
+        let cs = matches!(self.target, ModalTarget::Cs { .. });
+        let form = self.form.as_mut()?;
+        let active = self.profile.clone().unwrap_or_else(|| store.active_profile(target));
+        let current = if cs { values(form) } else { changes(form) };
+        let switches = !matches!(action, ProfileAction::Rename(_));
+        // The helper may refuse the new profile's options; until it takes them, keep what to undo.
+        let undo = (cs && switches)
+            .then(|| SavedOptionsStore::entry_on_disk(target, store_path).ok())
+            .flatten()
+            .map(|entry| ProfileUndo { entry, form: form.clone(), profile: self.profile.clone() });
+        // A rename's new name: the window stays on that profile, whatever another tab picked.
+        let mut renamed = None;
+        let done = (|| -> Result<String, String> {
+            if switches {
+                store.set_profile_values(target, &active, current, store_path)?;
+            }
+            Ok(match action {
+                ProfileAction::Pick(name) => {
+                    store.pick_profile(target, &name, store_path)?;
+                    format!("Using the {name} profile.")
+                }
+                ProfileAction::Add(name) => {
+                    let name = store.add_profile(target, &name, OptionValues::new(), store_path)?;
+                    format!("Added {name}, starting from the script's own settings.")
+                }
+                ProfileAction::Duplicate(name) => {
+                    let name = store.duplicate_profile(target, &active, &name, store_path)?;
+                    format!("Added {name}, a copy of {active}.")
+                }
+                ProfileAction::Rename(name) => {
+                    let name = store.rename_profile(target, &active, &name, store_path)?;
+                    let note = format!("Renamed {active} to {name}.");
+                    renamed = Some(name);
+                    note
+                }
+                ProfileAction::Delete(name) => {
+                    store.delete_profile(target, &name, store_path)?;
+                    format!("Deleted {name}. Using the {} profile.", store.active_profile(target))
+                }
+            })
+        })();
+        match done {
+            Ok(note) => {
+                self.profile_ui = ProfileUi::Idle;
+                self.profile = Some(renamed.unwrap_or_else(|| store.active_profile(target)));
+                // A rename only renames: the form, edits not yet saved included, stays as it is.
+                if switches {
+                    let now = store.active_profile(target);
+                    load_values(form, &store.profile_values(target, &now).unwrap_or_default(), cs);
+                    if cs {
+                        self.saved_note = Some(note);
+                        self.profile_undo = undo;
+                        return Some(values(form));
+                    }
+                    form.saved = true;
+                }
+                self.message = Some(Ok(note));
+            }
+            Err(e) => self.message = Some(Err(e)),
+        }
+        None
+    }
+
+    /// A C# form as the helper read it, showing the profile in use instead when the helper's file
+    /// holds something else (a defaults run, or another tab's save, wrote it last). Such a form is
+    /// not saved: running it pushes the profile's options first. Default counts only once it has
+    /// options stored here; before that the helper's file is all there is.
+    fn with_stored_profile(&self, form: OptionsForm, root: &Path, store: &SavedOptionsStore) -> OptionsForm {
+        if !matches!(self.target, ModalTarget::Cs { .. }) {
+            return form;
+        }
+        let target = self.profile_target(root);
+        let name = self.profile.clone().unwrap_or_else(|| store.active_profile(&target));
+        let Some(stored) = store.profile_values(&target, &name) else { return form };
+        if is_default(&name) && stored.is_empty() {
+            return form;
+        }
+        let mut shown = form.clone();
+        load_values(&mut shown, &stored, true);
+        if values(&shown) == values(&form) {
+            return form;
+        }
+        shown.saved = false;
+        shown
+    }
+
+    /// The helper refused a profile change's options (`why`): the store and the form go back to
+    /// the profile the helper still holds. Returns the line to show.
+    fn undo_profile_change(
+        &mut self,
+        root: &Path,
+        store: &mut SavedOptionsStore,
+        store_path: &Path,
+        why: String,
+    ) -> String {
+        self.saved_note = None;
+        let Some(undo) = self.profile_undo.take() else { return why };
+        self.form = Some(undo.form);
+        self.profile = undo.profile;
+        match store.restore_entry(&self.profile_target(root), undo.entry, store_path) {
+            Ok(()) => format!("{why} The profile was not changed."),
+            Err(e) => format!("{why} The profile change could not be undone: {e}"),
         }
     }
 
@@ -545,6 +720,9 @@ impl Modal {
         local_store_path: &Path,
     ) -> ModalOutcome {
         let mut outcome = ModalOutcome::Open;
+        if self.profile.is_none() {
+            self.profile = Some(local_store.active_profile(&self.profile_target(root)));
+        }
         // Poll any in-flight C# options job first so BeforeRun with 0 or already-saved options
         // starts at once without flashing an empty window.
         if let Some(rx) = &self.job {
@@ -556,7 +734,8 @@ impl Modal {
                         return ModalOutcome::Error("The options reader stopped.".into());
                     }
                     self.saving = PendingSave::None;
-                    self.message = Some(Err("The options reader stopped.".into()));
+                    let e = self.undo_profile_change(root, local_store, local_store_path, "The options reader stopped.".into());
+                    self.message = Some(Err(e));
                 }
                 Ok(Err(e)) => {
                     self.job = None;
@@ -564,10 +743,12 @@ impl Modal {
                         return ModalOutcome::Error(e);
                     }
                     self.saving = PendingSave::None;
+                    let e = self.undo_profile_change(root, local_store, local_store_path, e);
                     self.message = Some(Err(e));
                 }
                 Ok(Ok(form)) => {
                     self.job = None;
+                    self.profile_undo = None;
                     let saving = std::mem::replace(&mut self.saving, PendingSave::None);
                     let has_options = !form.options.is_empty();
                     if saving != PendingSave::None {
@@ -577,12 +758,23 @@ impl Modal {
                             permit_trade,
                         } = &self.target
                         {
-                            if saving == PendingSave::SaveAndRun {
+                            // What the helper now holds is the profile in use, unless it is only
+                            // the defaults for this one run.
+                            let kept = if saving == PendingSave::RunDefaults {
+                                Ok(())
+                            } else {
+                                let profile = ProfileTarget::cs(root, path);
+                                let name = self.profile.clone().unwrap_or_else(|| local_store.active_profile(&profile));
+                                local_store.save_profile(&profile, &name, values(&form), local_store_path)
+                            };
+                            if matches!(saving, PendingSave::SaveAndRun | PendingSave::RunDefaults) {
                                 return ModalOutcome::RunCs {
                                     path: path.clone(),
                                     record: record.clone(),
                                     permit_trade: *permit_trade,
-                                    saved_now: true,
+                                    // A defaults run leaves the helper's file and the profile
+                                    // apart, so the next Run asks again.
+                                    saved_now: saving != PendingSave::RunDefaults,
                                     has_options,
                                 };
                             }
@@ -595,30 +787,34 @@ impl Modal {
                                 };
                             }
                             self.form = Some(form);
-                            self.message = Some(Ok("Options saved.".into()));
+                            let note = self.saved_note.take().unwrap_or_else(|| "Options saved.".into());
+                            self.message = Some(kept.map(|()| note));
                             outcome = ModalOutcome::SavedCs {
                                 path: path.clone(),
                                 key: record.key.clone(),
                                 has_options,
                             };
                         }
-                    } else if self.mode == ModalMode::BeforeRun && (form.options.is_empty() || form.saved) {
-                        if let ModalTarget::Cs {
-                            path,
-                            record,
-                            permit_trade,
-                        } = &self.target
-                        {
-                            return ModalOutcome::RunCs {
-                                path: path.clone(),
-                                record: record.clone(),
-                                permit_trade: *permit_trade,
-                                saved_now: form.saved,
-                                has_options,
-                            };
-                        }
                     } else {
-                        self.form = Some(form);
+                        let form = self.with_stored_profile(form, root, local_store);
+                        if self.mode == ModalMode::BeforeRun && (form.options.is_empty() || form.saved) {
+                            if let ModalTarget::Cs {
+                                path,
+                                record,
+                                permit_trade,
+                            } = &self.target
+                            {
+                                return ModalOutcome::RunCs {
+                                    path: path.clone(),
+                                    record: record.clone(),
+                                    permit_trade: *permit_trade,
+                                    saved_now: form.saved,
+                                    has_options,
+                                };
+                            }
+                        } else {
+                            self.form = Some(form);
+                        }
                     }
                 }
             }
@@ -628,6 +824,10 @@ impl Modal {
         let mut save_action: Option<(PendingSave, OptionValues)> = None;
         let mut run_defaults = false;
         let busy = self.job.is_some();
+        let profiles = self.profile_target(root);
+        let profile_names = local_store.profile_names(&profiles);
+        let active_profile = self.profile.clone().unwrap_or_else(|| local_store.active_profile(&profiles));
+        let mut profile_action: Option<ProfileAction> = None;
         let width = (ctx.content_rect().width() - 32.0).clamp(320.0, 480.0);
         let max_body = (ctx.content_rect().height() - 180.0).clamp(140.0, 420.0);
         let header = format!("Options · {}", self.title);
@@ -668,6 +868,9 @@ impl Modal {
                             }
                             return;
                         }
+                        profile_action =
+                            draw_profile_bar(ui, &mut self.profile_ui, &profile_names, &active_profile, busy);
+                        ui.add_space(theme::Space::XS);
                         ScrollArea::vertical()
                             .id_salt(("scripts_options_modal_body", &self.title))
                             .max_height(max_body)
@@ -767,13 +970,18 @@ impl Modal {
         if close {
             return ModalOutcome::Close;
         }
+        if let Some(action) = profile_action
+            && let Some(push) = self.apply_profile(action, local_store, local_store_path, &profiles)
+        {
+            save_action = Some((PendingSave::SaveOnly, push));
+        }
         if run_defaults {
             match &self.target {
                 ModalTarget::Cs { .. } => {
                     let defaults = self.form.as_ref().map(default_values).unwrap_or_default();
                     // For C# scripts, saving defaults prevents Configure() from immediately asking
                     // "This script has options you have not set. Run it with the defaults?".
-                    save_action = Some((PendingSave::SaveAndRun, defaults));
+                    save_action = Some((PendingSave::RunDefaults, defaults));
                 }
                 ModalTarget::Local { path, raw, .. } => {
                     return ModalOutcome::RunLocal {
@@ -814,7 +1022,9 @@ impl Modal {
                     ..
                 } => {
                     let vals = self.form.as_ref().map(changes).unwrap_or_default();
-                    match local_store.set_for(root, path, sha256, vals.clone(), local_store_path) {
+                    let target = ProfileTarget::local(root, path, sha256);
+                    let name = self.profile.clone().unwrap_or_else(|| local_store.active_profile(&target));
+                    match local_store.save_profile(&target, &name, vals.clone(), local_store_path) {
                         Ok(()) => {
                             if let Some(form) = &mut self.form {
                                 form.saved = true;
@@ -838,19 +1048,259 @@ impl Modal {
     }
 }
 
+/// The profile picker with Add, Duplicate, Rename and Delete, and the line that names a profile
+/// or confirms a delete. Returns the change asked for.
+fn draw_profile_bar(
+    ui: &mut Ui,
+    state: &mut ProfileUi,
+    names: &[String],
+    active: &str,
+    busy: bool,
+) -> Option<ProfileAction> {
+    let mut action = None;
+    ui.horizontal_wrapped(|ui| {
+        if busy {
+            ui.disable();
+        }
+        ui.label("Profile");
+        let mut picked = active.to_owned();
+        theme::dropdown(ui, "scripts_options_profile", active.to_owned(), 160.0, |ui| {
+            for name in names {
+                ui.selectable_value(&mut picked, name.clone(), name);
+            }
+        })
+        .response
+        .on_hover_text("Each profile is a saved set of options. Runs use the one picked here.");
+        if picked != active {
+            action = Some(ProfileAction::Pick(picked));
+        }
+        if ui.button("Add").on_hover_text("A new profile, starting from the script's own settings").clicked() {
+            *state = ProfileUi::Naming { what: Naming::Add, text: String::new() };
+        }
+        if ui.button("Duplicate").on_hover_text("A new profile with these options").clicked() {
+            *state = ProfileUi::Naming { what: Naming::Duplicate, text: format!("{active} copy") };
+        }
+        let named = !is_default(active);
+        if ui
+            .add_enabled(named, egui::Button::new("Rename"))
+            .on_disabled_hover_text("The Default profile keeps its name")
+            .clicked()
+        {
+            *state = ProfileUi::Naming { what: Naming::Rename, text: active.to_owned() };
+        }
+        if ui
+            .add_enabled(named, egui::Button::new("Delete"))
+            .on_disabled_hover_text("The Default profile cannot be deleted")
+            .clicked()
+        {
+            *state = ProfileUi::ConfirmDelete(active.to_owned());
+        }
+    });
+    match state {
+        ProfileUi::Idle => {}
+        ProfileUi::Naming { what, text } => {
+            let what = *what;
+            let mut cancel = false;
+            ui.horizontal(|ui| {
+                let field = ui.add(egui::TextEdit::singleline(text).hint_text("Profile name").desired_width(180.0));
+                let entered = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                let label = match what {
+                    Naming::Add => "Add profile",
+                    Naming::Duplicate => "Duplicate",
+                    Naming::Rename => "Rename",
+                };
+                if ui.button(label).clicked() || entered {
+                    let name = text.clone();
+                    action = Some(match what {
+                        Naming::Add => ProfileAction::Add(name),
+                        Naming::Duplicate => ProfileAction::Duplicate(name),
+                        Naming::Rename => ProfileAction::Rename(name),
+                    });
+                }
+                cancel = ui.button("Cancel").clicked();
+            });
+            if cancel {
+                *state = ProfileUi::Idle;
+            }
+        }
+        ProfileUi::ConfirmDelete(name) => {
+            let name = name.clone();
+            let mut cancel = false;
+            ui.horizontal_wrapped(|ui| {
+                ui.label(format!("Delete the {name} profile and its options?"));
+                if theme::danger_button(ui, "Delete profile", true, [112.0, theme::Space::CONTROL_H_COMPACT]).clicked() {
+                    action = Some(ProfileAction::Delete(name.clone()));
+                }
+                cancel = ui.button("Cancel").clicked();
+            });
+            if cancel {
+                *state = ProfileUi::Idle;
+            }
+        }
+    }
+    action
+}
+
+/// Puts a profile's options into the form: each one it names, and the script's own value for the
+/// rest (in the form a C# script's helper takes, as [`default_values`] gives it).
+fn load_values(form: &mut OptionsForm, saved: &OptionValues, cs: bool) {
+    for field in &mut form.options {
+        field.value = match saved.get(&format!("{}:{}", field.group, field.name)) {
+            Some(v) => v.clone(),
+            None if cs && field.kind == OptionKind::Enum => field.default.replace(' ', "_"),
+            None => field.default.clone(),
+        };
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Saved settings store and extractors for `.gbot` bots and `.bqchain` chains
 // ---------------------------------------------------------------------------
 
+/// The profile every script has: the one set of options earlier versions saved.
+pub(super) const DEFAULT_PROFILE: &str = "Default";
+/// Longest profile name, in characters.
+const MAX_PROFILE_NAME: usize = 40;
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct SavedLocalEntry {
     pub sha256: String,
+    /// The Default profile: the single set every earlier version saved here.
     pub values: OptionValues,
+    /// Named profiles beside Default.
+    pub profiles: BTreeMap<String, OptionValues>,
+    /// The profile in use; `None` is Default.
+    pub active: Option<String>,
+}
+
+impl SavedLocalEntry {
+    fn fresh(sha256: &str) -> Self {
+        Self {
+            sha256: sha256.to_ascii_lowercase(),
+            ..Self::default()
+        }
+    }
+
+    fn active_name(&self) -> &str {
+        self.active.as_deref().unwrap_or(DEFAULT_PROFILE)
+    }
+
+    fn values_of(&self, name: &str) -> Option<&OptionValues> {
+        if is_default(name) {
+            Some(&self.values)
+        } else {
+            self.profiles.get(name)
+        }
+    }
+
+    fn values_of_mut(&mut self, name: &str) -> Option<&mut OptionValues> {
+        if is_default(name) {
+            Some(&mut self.values)
+        } else {
+            self.profiles.get_mut(name)
+        }
+    }
+}
+
+pub(super) fn is_default(name: &str) -> bool {
+    name.trim().eq_ignore_ascii_case(DEFAULT_PROFILE)
+}
+
+/// Whose options a profile belongs to: a `.gbot` or quest chain file (tied to its exact text, as
+/// its saved options always were) or a C# script (its options live in the helper's own file, so
+/// only the profiles are kept here).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ProfileTarget {
+    key: String,
+    sha256: String,
+}
+
+impl ProfileTarget {
+    pub(super) fn local(root: &Path, path: &Path, sha256: &str) -> Self {
+        Self {
+            key: SavedOptionsStore::key_for(root, path),
+            sha256: sha256.to_ascii_lowercase(),
+        }
+    }
+
+    pub(super) fn cs(root: &Path, path: &Path) -> Self {
+        Self {
+            key: format!("cs:{}", SavedOptionsStore::key_for(root, path)),
+            sha256: String::new(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct SavedOptionsStore {
     entries: BTreeMap<String, SavedLocalEntry>,
+    /// Keys of the scripts the list draws, so a drawn row does not touch the file system.
+    keys: KeyMemo,
+}
+
+/// The real resolver: what a path is on disk, links followed.
+fn canonical(path: &Path) -> std::io::Result<PathBuf> {
+    std::fs::canonicalize(path)
+}
+
+/// The key of each script path the list draws, worked out once per list load (and again when
+/// the scripts root changes). Not part of what a store holds: copies start empty and every
+/// store equals every other here.
+pub(super) struct KeyMemo {
+    state: std::sync::Mutex<MemoState>,
+    resolve: fn(&Path) -> std::io::Result<PathBuf>,
+}
+
+#[derive(Default)]
+struct MemoState {
+    list: u64,
+    root: PathBuf,
+    /// The root as it is on disk; `None` until worked out for `list` and `root`.
+    root_on_disk: Option<PathBuf>,
+    keys: std::collections::HashMap<PathBuf, String>,
+}
+
+impl Default for KeyMemo {
+    fn default() -> Self {
+        Self { state: Default::default(), resolve: canonical }
+    }
+}
+
+impl Clone for KeyMemo {
+    fn clone(&self) -> Self {
+        Self { state: Default::default(), resolve: self.resolve }
+    }
+}
+
+impl PartialEq for KeyMemo {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for KeyMemo {}
+
+impl std::fmt::Debug for KeyMemo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("KeyMemo")
+    }
+}
+
+impl KeyMemo {
+    /// The key of `path` under `root` while list load `list` is shown.
+    fn key(&self, list: u64, root: &Path, path: &Path) -> String {
+        let on_disk = |p: &Path| (self.resolve)(p).unwrap_or_else(|_| p.to_path_buf());
+        let mut m = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if m.list != list || m.root != root || m.root_on_disk.is_none() {
+            *m = MemoState { list, root: root.to_path_buf(), root_on_disk: Some(on_disk(root)), keys: Default::default() };
+        }
+        if let Some(key) = m.keys.get(path) {
+            return key.clone();
+        }
+        let key = SavedOptionsStore::key_of(m.root_on_disk.as_deref().unwrap_or(root), &on_disk(path));
+        m.keys.insert(path.to_path_buf(), key.clone());
+        key
+    }
 }
 
 impl SavedOptionsStore {
@@ -866,42 +1316,79 @@ impl SavedOptionsStore {
     }
 
     fn parse(raw: &str) -> Option<Self> {
+        fn strings(v: &serde_json::Value) -> Option<OptionValues> {
+            Some(
+                v.as_object()?
+                    .iter()
+                    .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned())))
+                    .collect(),
+            )
+        }
         let json: serde_json::Value = serde_json::from_str(raw).ok()?;
         let entries = json.get("entries")?.as_object()?;
         let entries = entries
             .iter()
             .filter_map(|(key, entry)| {
                 let sha256 = entry.get("sha256")?.as_str()?.to_owned();
-                let values = entry
-                    .get("values")?
-                    .as_object()?
-                    .iter()
-                    .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned())))
-                    .collect();
-                Some((key.clone(), SavedLocalEntry { sha256, values }))
+                let values = strings(entry.get("values")?)?;
+                // Files from before profiles have neither field: their one set is Default.
+                let profiles: BTreeMap<String, OptionValues> = entry
+                    .get("profiles")
+                    .and_then(|p| p.as_object())
+                    .map(|p| {
+                        p.iter()
+                            .filter(|(name, _)| !is_default(name) && !name.trim().is_empty())
+                            .filter_map(|(name, v)| Some((name.clone(), strings(v)?)))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let active = entry
+                    .get("active")
+                    .and_then(|a| a.as_str())
+                    .filter(|a| profiles.contains_key(*a))
+                    .map(str::to_owned);
+                Some((
+                    key.clone(),
+                    SavedLocalEntry {
+                        sha256,
+                        values,
+                        profiles,
+                        active,
+                    },
+                ))
             })
             .collect();
-        Some(Self { entries })
+        Some(Self { entries, ..Self::default() })
     }
 
     pub(super) fn key_for(root: &Path, path: &Path) -> String {
-        let root_c = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-        let path_c = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        if let Ok(rel) = path_c.strip_prefix(&root_c) {
+        let root_c = canonical(root).unwrap_or_else(|_| root.to_path_buf());
+        let path_c = canonical(path).unwrap_or_else(|_| path.to_path_buf());
+        Self::key_of(&root_c, &path_c)
+    }
+
+    /// The key of a script at `path_c` under the scripts root `root_c`, both as they are on disk.
+    fn key_of(root_c: &Path, path_c: &Path) -> String {
+        if let Ok(rel) = path_c.strip_prefix(root_c) {
             format!("lib:{}", rel.to_string_lossy().to_lowercase())
         } else {
             format!("abs:{}", path_c.to_string_lossy())
         }
     }
 
-    pub(super) fn get_for(&self, root: &Path, path: &Path, sha256: &str) -> Option<&OptionValues> {
-        let entry = self.entries.get(&Self::key_for(root, path))?;
-        entry
-            .sha256
-            .eq_ignore_ascii_case(sha256)
-            .then_some(&entry.values)
+    fn entry(&self, target: &ProfileTarget) -> Option<&SavedLocalEntry> {
+        self.entries
+            .get(&target.key)
+            .filter(|e| e.sha256.eq_ignore_ascii_case(&target.sha256))
     }
 
+    /// The saved options of the profile in use, which is what every run of this file starts with.
+    pub(super) fn get_for(&self, root: &Path, path: &Path, sha256: &str) -> Option<&OptionValues> {
+        let entry = self.entry(&ProfileTarget::local(root, path, sha256))?;
+        entry.values_of(entry.active_name())
+    }
+
+    /// Saves `values` as the options of the profile in use.
     pub(super) fn set_for(
         &mut self,
         root: &Path,
@@ -910,21 +1397,226 @@ impl SavedOptionsStore {
         values: OptionValues,
         store_path: &Path,
     ) -> Result<(), String> {
-        // Every tab shares this file: merge into what is on disk now, and keep the change in
-        // memory only once it is written.
-        let mut next = match std::fs::read_to_string(store_path) {
-            Ok(raw) => Self::parse(&raw).ok_or("The saved options file is damaged; not overwriting it.")?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::default(),
-            Err(e) => return Err(format!("Could not read saved options: {e}")),
+        let target = ProfileTarget::local(root, path, sha256);
+        let active = self.active_profile(&target);
+        self.set_profile_values(&target, &active, values, store_path)
+    }
+
+    /// Every profile's name, Default first.
+    pub(super) fn profile_names(&self, target: &ProfileTarget) -> Vec<String> {
+        let mut names = vec![DEFAULT_PROFILE.to_owned()];
+        if let Some(entry) = self.entry(target) {
+            names.extend(entry.profiles.keys().cloned());
+        }
+        names
+    }
+
+    pub(super) fn active_profile(&self, target: &ProfileTarget) -> String {
+        self.entry(target)
+            .map_or(DEFAULT_PROFILE, SavedLocalEntry::active_name)
+            .to_owned()
+    }
+
+    /// The profile a run of the script at `path` (text hashing to `sha256`) would use, when it is
+    /// not Default (for showing it beside the script). A C# script's profiles hold whatever its
+    /// text. Called for every row drawn: `list` names the library load being shown, and a path's
+    /// key is looked up on disk once per load.
+    pub(super) fn named_profile_for(&self, list: u64, root: &Path, path: &Path, sha256: &str) -> Option<String> {
+        if self.entries.values().all(|e| e.active.is_none()) {
+            return None;
+        }
+        let key = self.keys.key(list, root, path);
+        let cs = ProfileTarget { key: format!("cs:{key}"), sha256: String::new() };
+        let local = ProfileTarget { key, sha256: sha256.to_ascii_lowercase() };
+        [local, cs].iter().filter_map(|t| self.entry(t)).find_map(|e| e.active.clone())
+    }
+
+    pub(super) fn profile_values(&self, target: &ProfileTarget, name: &str) -> Option<OptionValues> {
+        self.entry(target)?.values_of(name).cloned()
+    }
+
+    pub(super) fn set_profile_values(
+        &mut self,
+        target: &ProfileTarget,
+        name: &str,
+        values: OptionValues,
+        store_path: &Path,
+    ) -> Result<(), String> {
+        self.change(target, store_path, |entry| {
+            let slot = entry
+                .values_of_mut(name)
+                .ok_or_else(|| format!("There is no profile named {name}."))?;
+            *slot = values;
+            Ok(())
+        })
+    }
+
+    /// Saves `values` as profile `name`'s options: what a window showing that profile saves,
+    /// whatever another tab picked meanwhile. The profile in use stays as it is: only a pick in
+    /// the profile bar changes it.
+    pub(super) fn save_profile(
+        &mut self,
+        target: &ProfileTarget,
+        name: &str,
+        values: OptionValues,
+        store_path: &Path,
+    ) -> Result<(), String> {
+        self.change(target, store_path, |entry| {
+            let slot = entry
+                .values_of_mut(name)
+                .ok_or_else(|| format!("There is no profile named {name}."))?;
+            *slot = values;
+            Ok(())
+        })
+    }
+
+    pub(super) fn pick_profile(&mut self, target: &ProfileTarget, name: &str, store_path: &Path) -> Result<(), String> {
+        self.change(target, store_path, |entry| {
+            if is_default(name) {
+                entry.active = None;
+            } else if entry.profiles.contains_key(name) {
+                entry.active = Some(name.to_owned());
+            } else {
+                return Err(format!("There is no profile named {name}."));
+            }
+            Ok(())
+        })
+    }
+
+    /// A new profile holding `values`, now the one in use.
+    pub(super) fn add_profile(
+        &mut self,
+        target: &ProfileTarget,
+        name: &str,
+        values: OptionValues,
+        store_path: &Path,
+    ) -> Result<String, String> {
+        let mut added = String::new();
+        self.change(target, store_path, |entry| {
+            added = new_profile_name(entry, name, None)?;
+            entry.profiles.insert(added.clone(), values);
+            entry.active = Some(added.clone());
+            Ok(())
+        })?;
+        Ok(added)
+    }
+
+    /// A copy of profile `from` named `name`, now the one in use.
+    pub(super) fn duplicate_profile(
+        &mut self,
+        target: &ProfileTarget,
+        from: &str,
+        name: &str,
+        store_path: &Path,
+    ) -> Result<String, String> {
+        let mut added = String::new();
+        self.change(target, store_path, |entry| {
+            let values = entry
+                .values_of(from)
+                .cloned()
+                .ok_or_else(|| format!("There is no profile named {from}."))?;
+            added = new_profile_name(entry, name, None)?;
+            entry.profiles.insert(added.clone(), values);
+            entry.active = Some(added.clone());
+            Ok(())
+        })?;
+        Ok(added)
+    }
+
+    pub(super) fn rename_profile(
+        &mut self,
+        target: &ProfileTarget,
+        old: &str,
+        new: &str,
+        store_path: &Path,
+    ) -> Result<String, String> {
+        if is_default(old) {
+            return Err("The Default profile keeps its name.".into());
+        }
+        let mut renamed = String::new();
+        self.change(target, store_path, |entry| {
+            let values = entry
+                .profiles
+                .get(old)
+                .cloned()
+                .ok_or_else(|| format!("There is no profile named {old}."))?;
+            renamed = new_profile_name(entry, new, Some(old))?;
+            entry.profiles.remove(old);
+            entry.profiles.insert(renamed.clone(), values);
+            if entry.active.as_deref() == Some(old) {
+                entry.active = Some(renamed.clone());
+            }
+            Ok(())
+        })?;
+        Ok(renamed)
+    }
+
+    /// Removes a named profile. When it was in use, Default is in use again.
+    pub(super) fn delete_profile(&mut self, target: &ProfileTarget, name: &str, store_path: &Path) -> Result<(), String> {
+        if is_default(name) {
+            return Err("The Default profile cannot be deleted.".into());
+        }
+        self.change(target, store_path, |entry| {
+            entry
+                .profiles
+                .remove(name)
+                .ok_or_else(|| format!("There is no profile named {name}."))?;
+            if entry.active.as_deref() == Some(name) {
+                entry.active = None;
+            }
+            Ok(())
+        })
+    }
+
+    /// What is on disk now; a missing file is an empty store, a damaged one an error.
+    fn on_disk(store_path: &Path) -> Result<Self, String> {
+        match std::fs::read_to_string(store_path) {
+            Ok(raw) => Self::parse(&raw).ok_or_else(|| "The saved options file is damaged; not overwriting it.".into()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(format!("Could not read saved options: {e}")),
+        }
+    }
+
+    /// This target's entry as it is on disk now, whatever its version (to undo a change).
+    fn entry_on_disk(target: &ProfileTarget, store_path: &Path) -> Result<Option<SavedLocalEntry>, String> {
+        Ok(Self::on_disk(store_path)?.entries.remove(&target.key))
+    }
+
+    /// Puts back an entry `entry_on_disk` gave (`None`: removes it), leaving the others as they
+    /// are on disk now.
+    fn restore_entry(&mut self, target: &ProfileTarget, entry: Option<SavedLocalEntry>, store_path: &Path) -> Result<(), String> {
+        let mut next = Self::on_disk(store_path)?;
+        match entry {
+            Some(entry) => next.entries.insert(target.key.clone(), entry),
+            None => next.entries.remove(&target.key),
         };
-        next.entries.insert(
-            Self::key_for(root, path),
-            SavedLocalEntry {
-                sha256: sha256.to_ascii_lowercase(),
-                values,
-            },
-        );
         next.save(store_path)?;
+        next.keys = std::mem::take(&mut self.keys);
+        *self = next;
+        Ok(())
+    }
+
+    /// Applies `edit` to this target's entry in what is on disk now (every tab shares the file),
+    /// writes it whole, and keeps the result in memory only once it is written. A file that
+    /// cannot be read is never written over.
+    fn change(
+        &mut self,
+        target: &ProfileTarget,
+        store_path: &Path,
+        edit: impl FnOnce(&mut SavedLocalEntry) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let mut next = Self::on_disk(store_path)?;
+        let entry = next
+            .entries
+            .entry(target.key.clone())
+            .or_insert_with(|| SavedLocalEntry::fresh(&target.sha256));
+        // Options saved for another version of the file do not carry over, profiles included.
+        if !entry.sha256.eq_ignore_ascii_case(&target.sha256) {
+            *entry = SavedLocalEntry::fresh(&target.sha256);
+        }
+        edit(entry)?;
+        next.save(store_path)?;
+        next.keys = std::mem::take(&mut self.keys);
         *self = next;
         Ok(())
     }
@@ -938,15 +1630,51 @@ impl SavedOptionsStore {
             .entries
             .iter()
             .map(|(key, entry)| {
-                (key.clone(), serde_json::json!({ "sha256": entry.sha256, "values": entry.values }))
+                let mut json = serde_json::json!({ "sha256": entry.sha256, "values": entry.values });
+                // Only a script with profiles writes the new fields, so a file without any stays
+                // in the format earlier versions read.
+                if !entry.profiles.is_empty() {
+                    json["profiles"] = serde_json::json!(entry.profiles);
+                }
+                if let Some(active) = &entry.active {
+                    json["active"] = serde_json::json!(active);
+                }
+                (key.clone(), json)
             })
             .collect();
         let json = serde_json::to_string_pretty(&serde_json::json!({ "entries": entries }))
             .map_err(|e| e.to_string())?;
-        let tmp = path.with_extension("json.tmp");
+        // Whole or not at all: a crash leaves the old file or the new one.
+        let tmp = path.with_extension(format!("json.tmp-{}", std::process::id()));
         std::fs::write(&tmp, json).map_err(|e| format!("Could not write saved options: {e}"))?;
-        std::fs::rename(&tmp, path).map_err(|e| format!("Could not save options: {e}"))
+        std::fs::rename(&tmp, path).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            format!("Could not save options: {e}")
+        })
     }
+}
+
+/// `name` tidied and checked against the profiles already there (`except` is the one being
+/// renamed).
+fn new_profile_name(entry: &SavedLocalEntry, name: &str, except: Option<&str>) -> Result<String, String> {
+    let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+    if name.is_empty() {
+        return Err("Give the profile a name.".into());
+    }
+    if name.chars().count() > MAX_PROFILE_NAME {
+        return Err(format!("Keep the name to {MAX_PROFILE_NAME} characters."));
+    }
+    if is_default(&name) {
+        return Err("Default is already a profile.".into());
+    }
+    let taken = entry
+        .profiles
+        .keys()
+        .any(|k| k.eq_ignore_ascii_case(&name) && Some(k.as_str()) != except);
+    if taken {
+        return Err(format!("There is already a profile named {name}."));
+    }
+    Ok(name)
 }
 
 // Each argument is a separate input; a struct would only rename them.
@@ -2346,6 +3074,10 @@ mod tests {
                 job: None,
                 saving: PendingSave::None,
                 message: None,
+                profile_ui: ProfileUi::Idle,
+                saved_note: None,
+                profile_undo: None,
+                profile: None,
             };
             egui_kittest::Harness::builder()
                 .with_size(egui::vec2(640.0, 480.0))
@@ -2381,5 +3113,689 @@ mod tests {
         assert!(h_run.query_by_label("Save and restart").is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("bq-profiles-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn vals(pairs: &[(&str, &str)]) -> OptionValues {
+        pairs.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect()
+    }
+
+    #[test]
+    fn an_old_options_file_loads_as_the_default_profile() {
+        let dir = temp_dir("legacy");
+        let store_path = dir.join("script-options.json");
+        let script = dir.join("Old.gbot");
+        let sha = "c".repeat(64);
+        let key = SavedOptionsStore::key_for(&dir, &script);
+        // Exactly what versions before profiles wrote.
+        let old = serde_json::json!({ "entries": { key: {
+            "sha256": sha, "values": { "Bot Behavior:bot_delay": "750" } } } });
+        std::fs::write(&store_path, serde_json::to_string_pretty(&old).unwrap()).unwrap();
+
+        let store = SavedOptionsStore::load(&store_path);
+        let target = ProfileTarget::local(&dir, &script, &sha);
+        assert_eq!(store.profile_names(&target), vec![DEFAULT_PROFILE.to_owned()]);
+        assert_eq!(store.active_profile(&target), DEFAULT_PROFILE);
+        assert_eq!(store.get_for(&dir, &script, &sha), Some(&vals(&[("Bot Behavior:bot_delay", "750")])));
+        assert_eq!(store.named_profile_for(1, &dir, &script, &sha), None);
+
+        // Saving again without profiles keeps the file in the old shape, readable by old versions.
+        let mut store = store;
+        store.set_for(&dir, &script, &sha, vals(&[("Bot Behavior:bot_delay", "500")]), &store_path).unwrap();
+        let written: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&store_path).unwrap()).unwrap();
+        let entry = &written["entries"][SavedOptionsStore::key_for(&dir, &script)];
+        assert_eq!(entry["values"]["Bot Behavior:bot_delay"], "500");
+        assert!(entry.get("profiles").is_none() && entry.get("active").is_none(), "{entry}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn profiles_round_trip_and_a_run_uses_the_picked_one() {
+        let dir = temp_dir("roundtrip");
+        let store_path = dir.join("script-options.json");
+        let script = dir.join("Farm.gbot");
+        let sha = "d".repeat(64);
+        let target = ProfileTarget::local(&dir, &script, &sha);
+        let mut store = SavedOptionsStore::load(&store_path);
+        store.set_for(&dir, &script, &sha, vals(&[("a:x", "1")]), &store_path).unwrap();
+
+        // Add starts from the script's own settings and is picked at once.
+        assert_eq!(store.add_profile(&target, "  Fast   farm ", vals(&[("a:x", "2")]), &store_path).unwrap(), "Fast farm");
+        assert_eq!(store.get_for(&dir, &script, &sha), Some(&vals(&[("a:x", "2")])));
+        // Duplicate copies the picked profile.
+        assert_eq!(store.duplicate_profile(&target, "Fast farm", "Night", &store_path).unwrap(), "Night");
+        store.set_for(&dir, &script, &sha, vals(&[("a:x", "3")]), &store_path).unwrap();
+        // Rename keeps its options and that it is in use.
+        assert_eq!(store.rename_profile(&target, "Night", "Overnight", &store_path).unwrap(), "Overnight");
+
+        let disk = SavedOptionsStore::load(&store_path);
+        assert_eq!(disk.profile_names(&target), ["Default", "Fast farm", "Overnight"]);
+        assert_eq!(disk.active_profile(&target), "Overnight");
+        assert_eq!(disk.get_for(&dir, &script, &sha), Some(&vals(&[("a:x", "3")])), "a run starts with the picked profile");
+        assert_eq!(disk.profile_values(&target, "Default"), Some(vals(&[("a:x", "1")])));
+        assert_eq!(disk.profile_values(&target, "Fast farm"), Some(vals(&[("a:x", "2")])));
+        assert_eq!(disk.named_profile_for(1, &dir, &script, &sha).as_deref(), Some("Overnight"));
+
+        // Picking Default again runs the old set.
+        let mut store = disk;
+        store.pick_profile(&target, "Default", &store_path).unwrap();
+        assert_eq!(SavedOptionsStore::load(&store_path).get_for(&dir, &script, &sha), Some(&vals(&[("a:x", "1")])));
+
+        // Deleting the profile in use falls back to Default; Default itself stays.
+        store.pick_profile(&target, "Fast farm", &store_path).unwrap();
+        store.delete_profile(&target, "Fast farm", &store_path).unwrap();
+        assert_eq!(store.active_profile(&target), "Default");
+        assert!(store.delete_profile(&target, "Default", &store_path).is_err());
+        assert!(store.rename_profile(&target, "Default", "Main", &store_path).is_err());
+        assert_eq!(SavedOptionsStore::load(&store_path).profile_names(&target), ["Default", "Overnight"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn profile_names_are_checked() {
+        let dir = temp_dir("names");
+        let store_path = dir.join("script-options.json");
+        let target = ProfileTarget::local(&dir, &dir.join("A.gbot"), &"e".repeat(64));
+        let mut store = SavedOptionsStore::default();
+        store.add_profile(&target, "Boss", OptionValues::new(), &store_path).unwrap();
+        for bad in ["", "   ", "default", "boss", &"x".repeat(41)] {
+            assert!(store.add_profile(&target, bad, OptionValues::new(), &store_path).is_err(), "{bad:?}");
+        }
+        // Renaming to its own name with a different case is allowed.
+        assert_eq!(store.rename_profile(&target, "Boss", "BOSS", &store_path).unwrap(), "BOSS");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn profile_writes_are_whole_and_never_replace_a_damaged_file() {
+        let dir = temp_dir("atomic");
+        let store_path = dir.join("script-options.json");
+        let script = dir.join("A.gbot");
+        let sha = "f".repeat(64);
+        let target = ProfileTarget::local(&dir, &script, &sha);
+        let mut store = SavedOptionsStore::default();
+        store.add_profile(&target, "One", vals(&[("a:x", "1")]), &store_path).unwrap();
+        let names: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(names, ["script-options.json"], "no temp file is left behind");
+
+        // Another tab's profile is kept: every change starts from what is on disk.
+        let mut other = SavedOptionsStore::default();
+        other.add_profile(&target, "Two", OptionValues::new(), &store_path).unwrap();
+        assert_eq!(SavedOptionsStore::load(&store_path).profile_names(&target), ["Default", "One", "Two"]);
+
+        std::fs::write(&store_path, "{ not json").unwrap();
+        assert!(store.add_profile(&target, "Three", OptionValues::new(), &store_path).is_err());
+        assert!(store.pick_profile(&target, "One", &store_path).is_err());
+        assert_eq!(std::fs::read_to_string(&store_path).unwrap(), "{ not json");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_changed_script_starts_over_with_only_default() {
+        let dir = temp_dir("changed");
+        let store_path = dir.join("script-options.json");
+        let script = dir.join("A.gbot");
+        let (old, new) = ("1".repeat(64), "2".repeat(64));
+        let mut store = SavedOptionsStore::default();
+        store.add_profile(&ProfileTarget::local(&dir, &script, &old), "Boss", vals(&[("a:x", "9")]), &store_path).unwrap();
+        let target = ProfileTarget::local(&dir, &script, &new);
+        assert_eq!(store.profile_names(&target), ["Default"]);
+        assert_eq!(store.get_for(&dir, &script, &new), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn cs_profiles_live_beside_local_ones() {
+        let dir = temp_dir("cs");
+        let store_path = dir.join("script-options.json");
+        let script = dir.join("Farm.cs");
+        let cs = ProfileTarget::cs(&dir, &script);
+        let mut store = SavedOptionsStore::default();
+        store.add_profile(&cs, "Solo", vals(&[("Options:Mode", "Solo")]), &store_path).unwrap();
+        let disk = SavedOptionsStore::load(&store_path);
+        assert_eq!(disk.active_profile(&cs), "Solo");
+        assert_eq!(disk.named_profile_for(1, &dir, &script, "").as_deref(), Some("Solo"));
+        // A local file at the same path is a different target.
+        assert_eq!(disk.get_for(&dir, &script, ""), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn profile_modal_harness<'a>(
+        bot: &'a Arc<Bot>,
+        dir: &'a Path,
+        store_path: &'a Path,
+        modal: Modal,
+    ) -> egui_kittest::Harness<'a, (Option<Modal>, SavedOptionsStore, Option<ModalOutcome>)> {
+        egui_kittest::Harness::builder()
+            .with_size(egui::vec2(640.0, 520.0))
+            .build_ui_state(
+                move |ui, (modal, store, outcome): &mut (Option<Modal>, SavedOptionsStore, Option<ModalOutcome>)| {
+                    if let Some(m) = modal {
+                        match m.show(ui.ctx(), bot, dir, store, store_path) {
+                            ModalOutcome::Open => {}
+                            other => {
+                                *modal = None;
+                                *outcome = Some(other);
+                            }
+                        }
+                    }
+                },
+                (Some(modal), SavedOptionsStore::load(store_path), None),
+            )
+    }
+
+    /// A C# script's one option (`Options:qty`, default 1) showing `value`.
+    fn cs_form(value: &str) -> OptionsForm {
+        OptionsForm {
+            storage: "Farm".into(),
+            preconfigure: false,
+            saved: false,
+            options: vec![OptionField {
+                group: "Options".into(),
+                name: "qty".into(),
+                display_name: "Count".into(),
+                description: "Target count".into(),
+                kind: OptionKind::Int,
+                enum_values: Vec::new(),
+                default: "1".into(),
+                value: value.into(),
+            }],
+        }
+    }
+
+    fn cs_modal(script: &Path, mode: ModalMode, form: OptionsForm) -> Modal {
+        Modal {
+            title: "Farm".into(),
+            target: ModalTarget::Cs {
+                path: script.to_path_buf(),
+                record: CsRecord {
+                    key: "a".repeat(64),
+                    main_sha256: "a".repeat(64),
+                    includes: Vec::new(),
+                    risks: BTreeMap::new(),
+                    library: None,
+                },
+                permit_trade: false,
+            },
+            mode,
+            form: Some(form),
+            job: None,
+            saving: PendingSave::None,
+            message: None,
+            profile_ui: ProfileUi::Idle,
+            saved_note: None,
+            profile_undo: None,
+            profile: None,
+        }
+    }
+
+    /// Stands in for the helper: the push the window just sent comes back as `reply`.
+    fn helper_replies(
+        h: &mut egui_kittest::Harness<'_, (Option<Modal>, SavedOptionsStore, Option<ModalOutcome>)>,
+        reply: Result<OptionsForm, String>,
+    ) {
+        let (tx, rx) = mpsc::channel();
+        let modal = h.state_mut().0.as_mut().expect("the window is open");
+        assert!(modal.job.is_some(), "a push to the helper was sent");
+        modal.job = Some(rx);
+        tx.send(reply).unwrap();
+        h.run_steps(3);
+    }
+
+    #[test]
+    fn run_with_defaults_leaves_the_cs_profile_in_use_alone() {
+        let dir = temp_dir("cs-defaults");
+        let store_path = dir.join("script-options.json");
+        let script = dir.join("Farm.cs");
+        std::fs::write(&script, "// cs").unwrap();
+        let target = ProfileTarget::cs(&dir, &script);
+        let mut store = SavedOptionsStore::default();
+        store.add_profile(&target, "Boss", vals(&[("Options:qty", "50")]), &store_path).unwrap();
+        let bot = Bot::new();
+
+        // The helper has no saved file, so the pre-run window opens on Boss's values.
+        let mut h = profile_modal_harness(&bot, &dir, &store_path, cs_modal(&script, ModalMode::BeforeRun, cs_form("50")));
+        h.run_steps(2);
+        h.get_by_label("Run with defaults").click();
+        h.run_steps(1);
+        // The helper saves the defaults (so the script does not ask again) and the run starts.
+        helper_replies(&mut h, Ok(OptionsForm { saved: true, ..cs_form("1") }));
+        assert!(matches!(&h.state().2, Some(ModalOutcome::RunCs { .. })), "the run starts");
+        let disk = SavedOptionsStore::load(&store_path);
+        assert_eq!(disk.active_profile(&target), "Boss");
+        assert_eq!(disk.profile_values(&target, "Boss"), Some(vals(&[("Options:qty", "50")])), "Boss keeps its options");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn pick_in_bar(h: &mut egui_kittest::Harness<'_, (Option<Modal>, SavedOptionsStore, Option<ModalOutcome>)>, name: &str) {
+        h.get_by_role(egui::accesskit::Role::ComboBox).click();
+        h.run_steps(3);
+        h.get_by_label(name).click();
+        // One pass: the push is sent, and `helper_replies` stands in before it is read.
+        h.run_steps(1);
+    }
+
+    fn form_value(h: &egui_kittest::Harness<'_, (Option<Modal>, SavedOptionsStore, Option<ModalOutcome>)>) -> String {
+        h.state().0.as_ref().unwrap().form.as_ref().unwrap().options[0].value.clone()
+    }
+
+    #[test]
+    fn a_cs_profile_switch_the_helper_refuses_changes_nothing() {
+        let dir = temp_dir("cs-refused");
+        let store_path = dir.join("script-options.json");
+        let script = dir.join("Farm.cs");
+        std::fs::write(&script, "// cs").unwrap();
+        let target = ProfileTarget::cs(&dir, &script);
+        let mut store = SavedOptionsStore::default();
+        store.add_profile(&target, "Boss", vals(&[("Options:qty", "50")]), &store_path).unwrap();
+        store.pick_profile(&target, DEFAULT_PROFILE, &store_path).unwrap();
+        store.set_profile_values(&target, DEFAULT_PROFILE, vals(&[("Options:qty", "10")]), &store_path).unwrap();
+        let before = SavedOptionsStore::load(&store_path);
+        let bot = Bot::new();
+
+        let mut h = profile_modal_harness(&bot, &dir, &store_path, cs_modal(&script, ModalMode::Edit(EditAction::None), cs_form("10")));
+        h.run_steps(2);
+        pick_in_bar(&mut h, "Boss");
+        helper_replies(&mut h, Err("The helper could not start.".into()));
+
+        // The helper still holds Default's options, so the window and the file say Default.
+        assert_eq!(SavedOptionsStore::load(&store_path), before, "nothing on disk changed");
+        assert_eq!(h.state().1.active_profile(&target), DEFAULT_PROFILE);
+        assert_eq!(form_value(&h), "10");
+        h.get_by_label("The helper could not start. The profile was not changed.");
+        assert!(h.state().0.as_ref().unwrap().saved_note.is_none(), "no stale 'Using the Boss profile.' later");
+
+        // The same switch that the helper takes goes through.
+        pick_in_bar(&mut h, "Boss");
+        helper_replies(&mut h, Ok(OptionsForm { saved: true, ..cs_form("50") }));
+        assert!(matches!(&h.state().2, Some(ModalOutcome::SavedCs { .. })), "saved");
+        let disk = SavedOptionsStore::load(&store_path);
+        assert_eq!(disk.active_profile(&target), "Boss");
+        assert_eq!(disk.profile_values(&target, DEFAULT_PROFILE), Some(vals(&[("Options:qty", "10")])));
+        assert_eq!(disk.profile_values(&target, "Boss"), Some(vals(&[("Options:qty", "50")])));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Like `profile_modal_harness`, but the window stays open after a plain Save, as it does in
+    /// the Scripts window (`SavedLocal` and `SavedCs` leave it open).
+    fn open_after_save_harness<'a>(
+        bot: &'a Arc<Bot>,
+        dir: &'a Path,
+        store_path: &'a Path,
+        modal: Modal,
+    ) -> egui_kittest::Harness<'a, (Option<Modal>, SavedOptionsStore, Option<ModalOutcome>)> {
+        egui_kittest::Harness::builder()
+            .with_size(egui::vec2(640.0, 520.0))
+            .build_ui_state(
+                move |ui, (modal, store, outcome): &mut (Option<Modal>, SavedOptionsStore, Option<ModalOutcome>)| {
+                    if let Some(m) = modal {
+                        match m.show(ui.ctx(), bot, dir, store, store_path) {
+                            ModalOutcome::Open => {}
+                            saved @ (ModalOutcome::SavedLocal | ModalOutcome::SavedCs { .. }) => *outcome = Some(saved),
+                            other => {
+                                *modal = None;
+                                *outcome = Some(other);
+                            }
+                        }
+                    }
+                },
+                (Some(modal), SavedOptionsStore::load(store_path), None),
+            )
+    }
+
+    #[test]
+    fn another_tabs_pick_never_redirects_this_windows_save() {
+        use egui::accesskit::Role;
+        let dir = temp_dir("two-tabs");
+        let store_path = dir.join("script-options.json");
+        let script = dir.join("Bot.gbot");
+        let raw = r#"{"Author":"t","Commands":{"$values":[{"$type":"Grimoire.Botting.Commands.Misc.CmdDelay, x","Delay":5}]},"BotDelay":1000}"#;
+        let sha = sha256_hex(raw.as_bytes());
+        let target = ProfileTarget::local(&dir, &script, &sha);
+        let mut first = SavedOptionsStore::default();
+        first.add_profile(&target, "Boss", vals(&[("Bot Behavior:bot_delay", "200")]), &store_path).unwrap();
+        first.pick_profile(&target, DEFAULT_PROFILE, &store_path).unwrap();
+        first.set_profile_values(&target, DEFAULT_PROFILE, vals(&[("Bot Behavior:bot_delay", "450")]), &store_path).unwrap();
+        let bot = Bot::new();
+
+        // Tab B opens the window on Default.
+        let form = gbot_options_form(raw, first.get_for(&dir, &script, &sha)).unwrap();
+        let modal = Modal::open_local("Bot".into(), script.clone(), raw.into(), sha.clone(), form, ModalMode::Edit(EditAction::None));
+        let mut b = open_after_save_harness(&bot, &dir, &store_path, modal);
+        b.run_steps(2);
+        // Tab A picks Boss.
+        SavedOptionsStore::load(&store_path).pick_profile(&target, "Boss", &store_path).unwrap();
+        // B edits and saves, twice.
+        b.get_by_role(Role::SpinButton).click();
+        b.run_steps(2);
+        b.get_by_role(Role::SpinButton).type_text("6");
+        b.key_press(egui::Key::Enter);
+        b.run_steps(2);
+        for _ in 0..2 {
+            b.get_by_label("Save").click();
+            b.run_steps(3);
+        }
+        let disk = SavedOptionsStore::load(&store_path);
+        assert_eq!(disk.profile_values(&target, "Boss"), Some(vals(&[("Bot Behavior:bot_delay", "200")])), "Boss is untouched");
+        assert_eq!(disk.profile_values(&target, DEFAULT_PROFILE), Some(vals(&[("Bot Behavior:bot_delay", "6")])), "B's Default took the edit");
+        assert_eq!(b.state().0.as_ref().unwrap().profile.as_deref(), Some(DEFAULT_PROFILE), "B still shows Default");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_profile_label_names_only_what_a_run_would_use() {
+        let dir = temp_dir("label-sha");
+        let store_path = dir.join("script-options.json");
+        let script = dir.join("Bot.gbot");
+        let (old, new) = ("a".repeat(64), "b".repeat(64));
+        let mut store = SavedOptionsStore::default();
+        store.add_profile(&ProfileTarget::local(&dir, &script, &old), "Boss", vals(&[("Bot Behavior:bot_delay", "200")]), &store_path).unwrap();
+        assert_eq!(store.named_profile_for(1, &dir, &script, &old).as_deref(), Some("Boss"));
+        // The file changed: its runs start from Default, so no label.
+        assert_eq!(store.get_for(&dir, &script, &new), None);
+        assert_eq!(store.named_profile_for(1, &dir, &script, &new), None);
+        // A C# script's profiles do not depend on its text.
+        let cs = dir.join("Farm.cs");
+        store.add_profile(&ProfileTarget::cs(&dir, &cs), "Solo", OptionValues::new(), &store_path).unwrap();
+        assert_eq!(store.named_profile_for(1, &dir, &cs, &new).as_deref(), Some("Solo"));
+        // With no named profile in use anywhere, nothing is looked up on disk.
+        let none = SavedOptionsStore::default();
+        assert_eq!(none.named_profile_for(1, Path::new("/no/such/root"), Path::new("/no/such/x.gbot"), &old), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    thread_local! {
+        static LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// The real resolver, counted.
+    fn counted(path: &Path) -> std::io::Result<PathBuf> {
+        LOOKUPS.with(|n| n.set(n.get() + 1));
+        canonical(path)
+    }
+
+    fn lookups() -> usize {
+        LOOKUPS.with(std::cell::Cell::get)
+    }
+
+    #[test]
+    fn drawing_the_list_looks_each_script_up_once_per_load() {
+        let dir = temp_dir("key-memo");
+        let store_path = dir.join("script-options.json");
+        let lib = dir.join("lib");
+        std::fs::create_dir_all(&lib).unwrap();
+        let (bot, farm, plain) = (lib.join("Bot.gbot"), lib.join("Farm.cs"), lib.join("Plain.gbot"));
+        for f in [&bot, &farm, &plain] {
+            std::fs::write(f, "x").unwrap();
+        }
+        let sha = "a".repeat(64);
+        let mut store = SavedOptionsStore::default();
+        store.add_profile(&ProfileTarget::local(&lib, &bot, &sha), "Boss", OptionValues::new(), &store_path).unwrap();
+        store.add_profile(&ProfileTarget::cs(&lib, &farm), "Solo", OptionValues::new(), &store_path).unwrap();
+        store.keys.resolve = counted;
+        let rows = |store: &SavedOptionsStore, list: u64, root: &Path, sha: &str| {
+            [root.join("Bot.gbot"), root.join("Farm.cs"), root.join("Plain.gbot")]
+                .map(|p| store.named_profile_for(list, root, &p, sha))
+        };
+        let expected = [Some("Boss".to_owned()), Some("Solo".to_owned()), None];
+
+        // 300 frames of three rows: the root and each script once.
+        let start = lookups();
+        for _ in 0..300 {
+            assert_eq!(rows(&store, 1, &lib, &sha), expected);
+        }
+        assert_eq!(lookups() - start, 4, "one lookup for the root and one per script, for the whole load");
+
+        // The .gbot was edited: no label (a run starts from Default), and still no lookups.
+        let other = "b".repeat(64);
+        assert_eq!(rows(&store, 1, &lib, &other), [None, Some("Solo".to_owned()), None]);
+        assert_eq!(lookups() - start, 4);
+
+        // Saving options changes the store, not the keys.
+        store.pick_profile(&ProfileTarget::cs(&lib, &farm), DEFAULT_PROFILE, &store_path).unwrap();
+        assert_eq!(rows(&store, 1, &lib, &sha), [Some("Boss".to_owned()), None, None]);
+        assert_eq!(lookups() - start, 4);
+
+        // The scripts root moves and the library loads from there: worked out once more, same labels.
+        let moved = dir.join("moved-lib");
+        std::fs::rename(&lib, &moved).unwrap();
+        for _ in 0..300 {
+            assert_eq!(rows(&store, 2, &moved, &sha), [Some("Boss".to_owned()), None, None]);
+        }
+        assert_eq!(lookups() - start, 8);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn rename_keeps_edits_not_yet_saved() {
+        let dir = temp_dir("rename-edits");
+        let store_path = dir.join("script-options.json");
+        let script = dir.join("Bot.gbot");
+        let raw = r#"{"Author":"t","Commands":{"$values":[{"$type":"Grimoire.Botting.Commands.Misc.CmdDelay, x","Delay":5}]},"BotDelay":1000}"#;
+        let sha = sha256_hex(raw.as_bytes());
+        let target = ProfileTarget::local(&dir, &script, &sha);
+        let mut store = SavedOptionsStore::default();
+        store.add_profile(&target, "Boss", vals(&[("Bot Behavior:bot_delay", "200")]), &store_path).unwrap();
+        let form = gbot_options_form(raw, store.get_for(&dir, &script, &sha)).unwrap();
+        let mut modal = Modal::open_local("Bot".into(), script.clone(), raw.into(), sha.clone(), form, ModalMode::Edit(EditAction::None));
+        // An edit not saved yet.
+        let edited = modal.form.as_mut().unwrap();
+        edited.options[0].value = "300".into();
+        edited.saved = false;
+
+        assert!(modal.apply_profile(ProfileAction::Rename("Boss2".into()), &mut store, &store_path, &target).is_none());
+        assert_eq!(modal.message, Some(Ok("Renamed Boss to Boss2.".into())));
+        let form = modal.form.as_ref().unwrap();
+        assert_eq!(form.options[0].value, "300", "the edit is still there");
+        assert!(!form.saved, "and still waiting for Save");
+        let disk = SavedOptionsStore::load(&store_path);
+        assert_eq!(disk.active_profile(&target), "Boss2");
+        assert_eq!(disk.profile_values(&target, "Boss2"), Some(vals(&[("Bot Behavior:bot_delay", "200")])));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Another tab picked a different profile, then this window renamed its own: the window
+    /// goes on naming the renamed profile, so its next Save never writes over the other one.
+    #[test]
+    fn a_rename_keeps_the_window_on_its_profile_when_another_tab_picked_another() {
+        let dir = temp_dir("rename-two-tabs");
+        let store_path = dir.join("script-options.json");
+        let script = dir.join("Bot.gbot");
+        let raw = r#"{"Author":"t","Commands":{"$values":[{"$type":"Grimoire.Botting.Commands.Misc.CmdDelay, x","Delay":5}]},"BotDelay":1000}"#;
+        let sha = sha256_hex(raw.as_bytes());
+        let target = ProfileTarget::local(&dir, &script, &sha);
+        let mut store = SavedOptionsStore::default();
+        store.set_profile_values(&target, DEFAULT_PROFILE, vals(&[("Bot Behavior:bot_delay", "450")]), &store_path).unwrap();
+        store.add_profile(&target, "Boss", vals(&[("Bot Behavior:bot_delay", "200")]), &store_path).unwrap();
+        let form = gbot_options_form(raw, store.get_for(&dir, &script, &sha)).unwrap();
+        let mut modal = Modal::open_local("Bot".into(), script.clone(), raw.into(), sha.clone(), form, ModalMode::Edit(EditAction::None));
+        modal.profile = Some("Boss".into());
+        // Another tab picks Default.
+        SavedOptionsStore::load(&store_path).pick_profile(&target, DEFAULT_PROFILE, &store_path).unwrap();
+        let mut store = SavedOptionsStore::load(&store_path);
+        assert!(modal.apply_profile(ProfileAction::Rename("Boss2".into()), &mut store, &store_path, &target).is_none());
+        assert_eq!(modal.profile.as_deref(), Some("Boss2"), "the window names the renamed profile");
+        // Its next Save writes to Boss2, and Default keeps the other tab's values.
+        let name = modal.profile.clone().unwrap_or_else(|| store.active_profile(&target));
+        store.save_profile(&target, &name, changes(modal.form.as_ref().unwrap()), &store_path).unwrap();
+        let disk = SavedOptionsStore::load(&store_path);
+        assert_eq!(disk.profile_values(&target, DEFAULT_PROFILE), Some(vals(&[("Bot Behavior:bot_delay", "450")])), "Default untouched");
+        assert_eq!(disk.active_profile(&target), DEFAULT_PROFILE, "the other tab's pick stands");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_options_window_adds_picks_and_deletes_profiles() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::NodeT;
+        let dir = temp_dir("modal");
+        let store_path = dir.join("script-options.json");
+        let script = dir.join("Bot.gbot");
+        let raw = r#"{"Author":"t","Commands":{"$values":[{"$type":"Grimoire.Botting.Commands.Misc.CmdDelay, x","Delay":5}]},"BotDelay":1000}"#;
+        let sha = sha256_hex(raw.as_bytes());
+        let target = ProfileTarget::local(&dir, &script, &sha);
+        let bot = Bot::new();
+        let open = |saved: Option<&OptionValues>| {
+            let form = gbot_options_form(raw, saved).unwrap();
+            Modal::open_local("Bot".into(), script.clone(), raw.into(), sha.clone(), form, ModalMode::Edit(EditAction::None))
+        };
+
+        let mut h = profile_modal_harness(&bot, &dir, &store_path, open(None));
+        h.run_steps(2);
+        h.get_by_label("Profile");
+        // Default cannot be renamed or deleted.
+        assert!(h.get_by_label("Delete").accesskit_node().is_disabled());
+
+        // Change the delay, then add a profile: the change stays with Default, the new one starts clean.
+        h.get_by_role(Role::SpinButton).click();
+        h.run_steps(2);
+        h.get_by_role(Role::SpinButton).type_text("450");
+        h.key_press(egui::Key::Enter);
+        h.run_steps(2);
+        h.get_by_label("Add").click();
+        h.run_steps(2);
+        h.get_by_role(Role::TextInput).click();
+        h.run_steps(2);
+        h.get_by_role(Role::TextInput).type_text("Boss");
+        h.run_steps(1);
+        h.get_by_label("Add profile").click();
+        h.run_steps(3);
+        h.get_by_label("Added Boss, starting from the script's own settings.");
+        let disk = SavedOptionsStore::load(&store_path);
+        assert_eq!(disk.active_profile(&target), "Boss");
+        assert_eq!(disk.profile_values(&target, "Default"), Some(vals(&[("Bot Behavior:bot_delay", "450")])));
+        assert_eq!(disk.get_for(&dir, &script, &sha), Some(&OptionValues::new()));
+        fn shown(h: &egui_kittest::Harness<'_, (Option<Modal>, SavedOptionsStore, Option<ModalOutcome>)>) -> String {
+            h.state().0.as_ref().unwrap().form.as_ref().unwrap().options[0].value.clone()
+        }
+        assert_eq!(shown(&h), "1000", "the new profile shows the script's own value");
+
+        // Delete asks first, then Default is back in use with its value.
+        h.get_by_label("Delete").click();
+        h.run_steps(2);
+        h.get_by_label("Delete the Boss profile and its options?");
+        h.get_by_label("Delete profile").click();
+        h.run_steps(3);
+        assert_eq!(SavedOptionsStore::load(&store_path).profile_names(&target), ["Default"]);
+        assert_eq!(shown(&h), "450");
+        drop(h);
+
+        // Reopening shows the picked profile; picking from the list switches the values shown.
+        let mut store = SavedOptionsStore::load(&store_path);
+        store.add_profile(&target, "Fast", vals(&[("Bot Behavior:bot_delay", "200")]), &store_path).unwrap();
+        let mut h = profile_modal_harness(&bot, &dir, &store_path, open(store.get_for(&dir, &script, &sha)));
+        h.run_steps(2);
+        assert_eq!(shown(&h), "200");
+        h.get_by_role(Role::ComboBox).click();
+        h.run_steps(3);
+        h.get_by_label("Default").click();
+        h.run_steps(3);
+        assert_eq!(shown(&h), "450");
+        assert_eq!(SavedOptionsStore::load(&store_path).active_profile(&target), "Default");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn saving_one_profile_never_changes_the_profile_another_tab_picked() {
+        use egui::accesskit::Role;
+        let dir = temp_dir("save-keeps-pick");
+        let store_path = dir.join("script-options.json");
+        let script = dir.join("Bot.gbot");
+        let raw = r#"{"Author":"t","Commands":{"$values":[{"$type":"Grimoire.Botting.Commands.Misc.CmdDelay, x","Delay":5}]},"BotDelay":1000}"#;
+        let sha = sha256_hex(raw.as_bytes());
+        let target = ProfileTarget::local(&dir, &script, &sha);
+        let mut store = SavedOptionsStore::default();
+        store.add_profile(&target, "Boss", vals(&[("Bot Behavior:bot_delay", "200")]), &store_path).unwrap();
+        store.add_profile(&target, "Farm", vals(&[("Bot Behavior:bot_delay", "300")]), &store_path).unwrap();
+        let bot = Bot::new();
+
+        // Window B opens on Farm.
+        let form = gbot_options_form(raw, store.get_for(&dir, &script, &sha)).unwrap();
+        let modal = Modal::open_local("Bot".into(), script.clone(), raw.into(), sha.clone(), form, ModalMode::Edit(EditAction::None));
+        let mut b = open_after_save_harness(&bot, &dir, &store_path, modal);
+        b.run_steps(2);
+        assert_eq!(b.state().0.as_ref().unwrap().profile.as_deref(), Some("Farm"));
+        // Window A picks Boss.
+        SavedOptionsStore::load(&store_path).pick_profile(&target, "Boss", &store_path).unwrap();
+        // B edits Farm and saves it.
+        b.get_by_role(Role::SpinButton).click();
+        b.run_steps(2);
+        b.get_by_role(Role::SpinButton).type_text("9");
+        b.key_press(egui::Key::Enter);
+        b.run_steps(2);
+        b.get_by_label("Save").click();
+        b.run_steps(3);
+
+        let disk = SavedOptionsStore::load(&store_path);
+        assert_eq!(disk.profile_values(&target, "Farm"), Some(vals(&[("Bot Behavior:bot_delay", "9")])), "B saved Farm");
+        assert_eq!(disk.active_profile(&target), "Boss", "A's pick stands");
+        assert_eq!(disk.profile_values(&target, "Boss"), Some(vals(&[("Bot Behavior:bot_delay", "200")])), "Boss untouched");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A C# window that is still reading the helper's options, which come back as `reply`.
+    fn cs_modal_reading(script: &Path, mode: ModalMode, reply: OptionsForm) -> Modal {
+        let mut modal = cs_modal(script, mode, reply.clone());
+        let (tx, rx) = mpsc::channel();
+        tx.send(Ok(reply)).unwrap();
+        modal.form = None;
+        modal.job = Some(rx);
+        modal
+    }
+
+    #[test]
+    fn a_defaults_run_never_leaves_defaults_standing_in_for_the_named_profile() {
+        let dir = temp_dir("cs-defaults-drift");
+        let store_path = dir.join("script-options.json");
+        let script = dir.join("Farm.cs");
+        std::fs::write(&script, "// cs").unwrap();
+        let target = ProfileTarget::cs(&dir, &script);
+        let mut store = SavedOptionsStore::default();
+        store.add_profile(&target, "Boss", vals(&[("Options:qty", "50")]), &store_path).unwrap();
+        let bot = Bot::new();
+
+        // The helper has no saved file: the pre-run window shows Boss. Run with defaults once.
+        let mut h = profile_modal_harness(&bot, &dir, &store_path, cs_modal(&script, ModalMode::BeforeRun, cs_form("50")));
+        h.run_steps(2);
+        h.get_by_label("Run with defaults").click();
+        h.run_steps(1);
+        helper_replies(&mut h, Ok(OptionsForm { saved: true, ..cs_form("1") }));
+        let Some(ModalOutcome::RunCs { saved_now, .. }) = &h.state().2 else { panic!("the run starts") };
+        assert!(!*saved_now, "a defaults run is not Boss saved: the next Run asks again");
+        drop(h);
+
+        // The next Run: the helper's file now holds the defaults. The window must not start
+        // them under Boss; it shows Boss's own options to run.
+        let mut h = profile_modal_harness(
+            &bot,
+            &dir,
+            &store_path,
+            cs_modal_reading(&script, ModalMode::BeforeRun, OptionsForm { saved: true, ..cs_form("1") }),
+        );
+        h.run_steps(2);
+        assert!(h.state().2.is_none(), "no run of the defaults under Boss");
+        assert_eq!(form_value(&h), "50", "the window shows Boss");
+        drop(h);
+
+        // Reopen Options and switch to Default: Boss keeps 50.
+        let mut h = profile_modal_harness(
+            &bot,
+            &dir,
+            &store_path,
+            cs_modal_reading(&script, ModalMode::Edit(EditAction::None), OptionsForm { saved: true, ..cs_form("1") }),
+        );
+        h.run_steps(2);
+        assert_eq!(form_value(&h), "50", "Options opens on Boss's values, not the helper's defaults");
+        pick_in_bar(&mut h, DEFAULT_PROFILE);
+        helper_replies(&mut h, Ok(OptionsForm { saved: true, ..cs_form("1") }));
+        let disk = SavedOptionsStore::load(&store_path);
+        assert_eq!(disk.profile_values(&target, "Boss"), Some(vals(&[("Options:qty", "50")])), "Boss still 50");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

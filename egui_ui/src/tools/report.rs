@@ -13,6 +13,9 @@ use grimlite_bot::report::{self, Facts, on_off};
 use grimlite_bot::script_library::skua;
 use std::sync::Arc;
 
+#[path = "save_logs.rs"]
+pub mod save_logs;
+
 /// The new-issue page, with nothing about the player or the report in the address.
 pub const NEW_ISSUE_URL: &str = "https://github.com/beastquest-dev/BeastQuest/issues/new";
 
@@ -44,6 +47,8 @@ pub struct ReportWindow {
     copied: bool,
     /// Our Discord's invite; without one only GitHub is offered.
     invite: Option<&'static str>,
+    /// The last Save All Logs in this opening: where it went, or why it failed.
+    saved: Option<Result<save_logs::Saved, String>>,
     /// Facts to show instead of this Mac's (pictures and tests).
     #[cfg(test)]
     pub(crate) fixture: Option<Facts>,
@@ -81,6 +86,7 @@ impl ReportWindow {
             report: None,
             copied: false,
             invite: alerts::invite(),
+            saved: None,
             #[cfg(test)]
             fixture: None,
             #[cfg(test)]
@@ -106,6 +112,7 @@ impl ReportWindow {
             self.open = true;
             self.report = None;
             self.copied = false;
+            self.saved = None;
         }
         if !self.open {
             return;
@@ -113,6 +120,8 @@ impl ReportWindow {
         let mut open = true;
         let mut collect = false;
         let mut cancel = false;
+        let mut save = false;
+        let mut open_folder = false;
         let size = [400.0, 400.0];
         #[cfg(test)]
         let size = if self.smallest { [1.0, 1.0] } else { size };
@@ -124,13 +133,27 @@ impl ReportWindow {
             Some([340.0, 300.0]),
             &mut open,
             |ui| match &self.report {
-                None => ask(ui, &mut collect, &mut cancel),
+                // One scrolling page the size of the window, so Save all logs and its result
+                // stay in reach however small the window or the screen is.
+                None => {
+                    ScrollArea::vertical().id_salt("beastquest_report_ask").auto_shrink([false, false]).show(ui, |ui| {
+                        ask(ui, &mut collect, &mut cancel);
+                        ui.add_space(Space::MD);
+                        save_logs_entry(ui, self.saved.as_ref(), &mut save, &mut open_folder);
+                    });
+                }
                 Some(text) => ready(ui, text, self.invite, &mut self.copied, &mut collect),
             },
         );
         #[cfg(test)]
         {
             collect |= std::mem::take(&mut self.collect_now);
+        }
+        if save {
+            self.saved = Some(save_logs::save_now(&self.bot).map_err(|e| e.to_string()));
+        }
+        if open_folder && let Some(Ok(saved)) = &self.saved {
+            grimlite_bot::privacy::reveal_dir(&saved.folder);
         }
         if collect {
             self.report = Some(report::build(&self.facts(ctx, perf(), ai_control()), &self.bot.logs.debug_lines()));
@@ -173,8 +196,9 @@ fn performance_rows(view: &PerfView) -> Vec<(&'static str, String)> {
     ]
 }
 
+/// The first page; the caller scrolls it.
 fn ask(ui: &mut Ui, collect: &mut bool, cancel: &mut bool) {
-    ScrollArea::vertical().id_salt("beastquest_report_ask").auto_shrink([false, true]).show(ui, |ui| {
+    {
         ui.label("BeastQuest can write a short report for you to post. Nothing is collected until you say yes.");
         ui.add_space(Space::SM);
         theme::card(ui, "What it collects", |ui| {
@@ -196,7 +220,46 @@ fn ask(ui: &mut Ui, collect: &mut bool, cancel: &mut bool) {
                 .clicked();
             *cancel |= ui.button("Cancel").on_hover_text("Close without collecting anything").clicked();
         });
+    }
+}
+
+/// Save All Logs: every tab's logs into one new folder, then an offer to open it.
+fn save_logs_entry(ui: &mut Ui, saved: Option<&Result<save_logs::Saved, String>>, save: &mut bool, open_folder: &mut bool) {
+    theme::card(ui, "Save all logs", |ui| {
+        ui.label(
+            "Saves the Script and Debug logs of every tab, and this session's log, into one new folder. \
+             Passwords, tokens and email addresses are cut. Character and account names stay in: \
+             read the files before you share them.",
+        );
+        ui.add_space(Space::XS);
+        ui.horizontal_wrapped(|ui| {
+            *save |= ui
+                .button("Save all logs")
+                .on_hover_text("One file per tab, in a new folder named for the date and time")
+                .clicked();
+            match saved {
+                Some(Ok(saved)) => {
+                    ui.label(
+                        RichText::new(format!(
+                            "Saved {} to {}",
+                            plural(saved.files.len(), "file"),
+                            grimlite_bot::home_path::display_path(&saved.folder)
+                        ))
+                        .color(Palette::TEXT_MUTED),
+                    );
+                    *open_folder |= ui.button("Open folder").on_hover_text("Shows the folder in your file manager").clicked();
+                }
+                Some(Err(why)) => {
+                    ui.label(RichText::new(format!("Couldn't save the logs: {why}")).color(Palette::DANGER));
+                }
+                None => {}
+            }
+        });
     });
+}
+
+fn plural(n: usize, word: &str) -> String {
+    if n == 1 { format!("1 {word}") } else { format!("{n} {word}s") }
 }
 
 /// Copies the report as shown, then opens `url` for the player to paste it.
@@ -415,6 +478,90 @@ mod tests {
                 })
                 .unwrap_or_else(|| panic!("no {label:?}"));
             assert!(clip.contains_rect(rect), "{label:?} at {rect:?} is cut off by {clip:?}");
+        }
+        reset_layout();
+    }
+
+    /// The screen of the lead's live check on Linux (20261229), where Save all logs was cut off.
+    const LIVE_LINUX: egui::Vec2 = egui::vec2(1166.0, 594.0);
+
+    /// Where the text `label` (or a line starting with it) is drawn, and its clip.
+    fn drawn_at(s: &Shot, label: &str) -> Option<(egui::Rect, egui::Rect)> {
+        s.last_output().shapes.iter().find_map(|c| match &c.shape {
+            egui::Shape::Text(t) if t.galley.text().starts_with(label) => Some((t.visual_bounding_rect(), c.clip_rect)),
+            _ => None,
+        })
+    }
+
+    /// Scrolls the window's page to its top, then down until `label` is wholly inside its clip
+    /// and the screen, as a player would; false when it never gets there.
+    fn reachable(s: &mut Shot, label: &str, screen: egui::Vec2) -> bool {
+        let shown = |s: &Shot| {
+            drawn_at(s, label).is_some_and(|(rect, clip)| {
+                clip.contains_rect(rect) && egui::Rect::from_min_size(egui::Pos2::ZERO, screen).contains_rect(rect)
+            })
+        };
+        // Any line of the page will do to put the pointer over it (lines scrolled away are not drawn).
+        const PAGE: [&str; 4] = ["BeastQuest can write", "Never in it", "You see the whole report", "Passwords, tokens"];
+        let wheel = |s: &mut Shot, dy: f32| {
+            let Some((_, clip)) = std::iter::once(label).chain(PAGE).chain(COLLECTED.iter().copied()).find_map(|l| drawn_at(s, l)) else {
+                return false;
+            };
+            s.pass(vec![egui::Event::PointerMoved(clip.center())]);
+            s.pass(vec![egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, dy),
+                phase: egui::TouchPhase::Move,
+                modifiers: egui::Modifiers::NONE,
+            }]);
+            s.passes(8);
+            true
+        };
+        if !wheel(s, 5000.0) {
+            return false;
+        }
+        for _ in 0..16 {
+            if shown(s) || !wheel(s, -80.0) {
+                break;
+            }
+        }
+        shown(s)
+    }
+
+    #[test]
+    fn save_all_logs_and_its_result_can_be_reached_at_every_window_size() {
+        let _g = lock();
+        let folder = std::path::PathBuf::from("/home/player/.local/state/BeastQuest/Saved logs/20261229-1105");
+        let results = [
+            Ok(save_logs::Saved { folder, files: vec!["Test Hero.log".into(), save_logs::SESSION_FILE.into()] }),
+            Err("Permission denied (os error 13)".to_owned()),
+        ];
+        for (screen, smallest) in [(NORMAL, false), (LIVE_LINUX, false), (MINIMUM, true)] {
+            for result in &results {
+                reset_layout();
+                let mut s = Shot::new(Fixture::new(true), screen);
+                s.fixture.ui.tools.report.smallest = smallest;
+                request(&s.ctx);
+                s.passes(3);
+                s.fixture.ui.tools.report.saved = Some(result.clone());
+                s.passes(4);
+                let line = match result {
+                    Ok(_) => "Saved 2 files to",
+                    Err(_) => "Couldn't save the logs: Permission denied",
+                };
+                let mut labels = vec!["Yes, make the report", "Cancel", "Save all logs", line];
+                if result.is_ok() {
+                    labels.push("Open folder");
+                }
+                for label in labels {
+                    assert!(
+                        reachable(&mut s, label, screen),
+                        "{label:?} can't be reached at {screen:?} (smallest: {smallest}); drawn at {:?}, among {:?}",
+                        drawn_at(&s, label),
+                        drawn_text(s.last_output())
+                    );
+                }
+            }
         }
         reset_layout();
     }

@@ -28,6 +28,8 @@ struct Game {
     /// Who comes in with the next login.
     character: Mutex<String>,
     is_in: AtomicBool,
+    /// What `logout` answers once the game has left: "true", or an error code it threw with.
+    logout_says: Mutex<&'static str>,
     bot: OnceLock<Weak<Bot>>,
 }
 
@@ -68,7 +70,7 @@ impl FlashHost for Game {
         let answer = match name {
             "logout" => {
                 self.leave(&bot);
-                "true"
+                *self.logout_says.lock()
             }
             "connectServer" => {
                 let Some(FlashArg::String(server)) = args.first() else { panic!("no server") };
@@ -92,6 +94,7 @@ fn fresh(hook: impl Fn(&Arc<Bot>, &str) -> Option<String> + Send + Sync + 'stati
         calls: Mutex::default(),
         character: Mutex::new(HERO.into()),
         is_in: AtomicBool::new(false),
+        logout_says: Mutex::new("true"),
         bot: OnceLock::new(),
     });
     let bot = Bot::new();
@@ -248,6 +251,79 @@ fn a_game_that_does_not_log_out_is_said_so_and_no_login_goes_out() {
     let (bot, game) = playing(|_, name| (name == "logout").then(|| "true".into()));
     assert!(ask(&bot).unwrap_err().message.contains("did not log out"));
     assert_eq!(game.count("relogin"), 0);
+}
+
+#[test]
+fn a_logout_that_cannot_happen_is_said_at_once_with_its_reason_and_no_login_goes_out() {
+    for (answer, reason) in [
+        ("\"no-game\"", "the game is not loaded"),
+        ("no-logout", "the game has no logout to call on this screen"),
+    ] {
+        let (bot, game) = playing(move |_, name| (name == "logout").then(|| answer.into()));
+        let why = ask(&bot).unwrap_err();
+        assert_eq!(why.code, ErrorCode::GameError, "{answer}");
+        assert_eq!(why.message, format!("Logout failed: {reason}."), "{answer}");
+        // Asked once, not tried again, and no login went out.
+        assert_eq!((game.count("logout"), game.count("relogin"), game.count("connectServer")), (1, 0, 0), "{answer}");
+        assert!(game.inside(), "{answer}");
+        assert!(owner_saw(&bot, &format!("Not logged in again: Logout failed: {reason}.")), "{answer}");
+    }
+}
+
+#[test]
+fn a_logout_the_game_threw_on_but_took_still_logs_in_again() {
+    for said in ["error:1009", "error"] {
+        let (bot, game) = playing(plain);
+        *game.logout_says.lock() = said;
+        assert_eq!(ask(&bot).unwrap(), "Twilly", "{said}");
+        assert_eq!((game.count("logout"), game.count("relogin")), (1, 1), "{said}");
+        assert!(game.inside(), "{said}");
+    }
+}
+
+#[test]
+fn a_logout_the_game_threw_on_and_never_took_fails_with_the_error_and_no_login() {
+    for (said, reason) in [("error:1009", "the game raised error #1009"), ("error", "the game raised an error")] {
+        // The game stays in.
+        let (bot, game) = playing(move |_, name| (name == "logout").then(|| said.into()));
+        let why = ask(&bot).unwrap_err();
+        assert_eq!(why.code, ErrorCode::GameError, "{said}");
+        assert_eq!(why.message, format!("Logout failed: {reason}."), "{said}");
+        assert_eq!((game.count("relogin"), game.count("connectServer")), (0, 0), "{said}");
+        assert!(game.inside(), "{said}");
+    }
+}
+
+#[test]
+fn the_game_words_in_a_logout_answer_never_leave() {
+    let (bot, game) = playing(|_, name| (name == "logout").then(|| WORDS.into()));
+    // (`ask` checks the words are nowhere in the answer or the owner's log.)
+    assert_eq!(ask(&bot).unwrap_err().message, "Logout failed: the game said no.");
+    assert_eq!(game.count("relogin"), 0);
+}
+
+#[test]
+fn an_unclear_logout_answer_waits_for_the_game_as_before() {
+    // No answer (an older host movie): the game may still log out, so it is waited on, and only
+    // then said not to have.
+    let (bot, game) = playing(|_, name| (name == "logout").then(String::new));
+    let why = ask(&bot).unwrap_err();
+    assert!(why.message.contains("did not log out") && !why.message.contains("Logout failed"), "{}", why.message);
+    assert_eq!(game.count("relogin"), 0);
+}
+
+#[test]
+fn logout_answers_read_as_the_host_means_them() {
+    for taken in ["true", "True", "\"True\"", " true ", ""] {
+        assert_eq!(read_logout(taken), LogoutAnswer::Taken, "{taken:?}");
+    }
+    assert_eq!(read_logout("no-game"), LogoutAnswer::Refused("the game is not loaded".into()));
+    assert_eq!(read_logout("error:1069"), LogoutAnswer::Threw("the game raised error #1069".into()));
+    // Only a short number is repeated; anything else in an error code is not.
+    for odd in ["error:", "error:12a", "error:1234567", "error: Hero"] {
+        assert_eq!(read_logout(odd), LogoutAnswer::Threw("the game raised an error".into()), "{odd}");
+    }
+    assert_eq!(read_logout("false"), LogoutAnswer::Threw("the game said no".into()));
 }
 
 /// Turns AI Control off, as the switch does, at the game's call named `at`.

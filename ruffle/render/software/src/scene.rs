@@ -1,6 +1,7 @@
 use crate::bitmap::{as_software_texture, transform_pixmap_region};
 use crate::dirty::{
-    DirtyRect, screen_bounds_for_bitmap, screen_bounds_for_shape, screen_bounds_for_unit_rect,
+    DirtyRect, blend_content_bounds, screen_bounds_for_bitmap, screen_bounds_for_shape,
+    screen_bounds_for_unit_rect,
 };
 use crate::shape::{
     SoftwareDraw, SoftwareFillStyle, as_software_shape, build_gradient, color_to_alpha_color,
@@ -40,6 +41,8 @@ pub struct SceneExecutor<'a> {
     aliasing_threshold: Option<u8>,
     mask_stack: Vec<MaskEntry>,
     open_layers: usize,
+    /// Number of active SWF LAYER blends. Masks and other vello layers do not count.
+    layer_blends: usize,
     /// Number of active vector clip layers (`push_clip_layer`). When `> 0`, the strip cache
     /// is bypassed so `vello_cpu` can clip path strips directly against the active clip stack.
     active_clips: usize,
@@ -66,6 +69,7 @@ impl<'a> SceneExecutor<'a> {
             aliasing_threshold,
             mask_stack: Vec::new(),
             open_layers: 0,
+            layer_blends: 0,
             active_clips: 0,
             nested_mask_skips: 0,
             dirty_clip,
@@ -623,6 +627,16 @@ impl CommandHandler for SceneExecutor<'_> {
             return;
         }
 
+        // Flash ALPHA and ERASE operate only inside a preceding LAYER. Without one,
+        // wgpu drops the blend contents instead of applying a destructive compose to
+        // the framebuffer (which would clear everything outside the source bounds).
+        if self.layer_blends == 0
+            && matches!(&blend_mode, RenderBlendMode::Builtin(SwfBlendMode::Alpha | SwfBlendMode::Erase))
+        {
+            return;
+        }
+
+        let is_layer = matches!(&blend_mode, RenderBlendMode::Builtin(SwfBlendMode::Layer));
         let vello_blend = match blend_mode {
             RenderBlendMode::Builtin(mode) => map_swf_blend_mode(mode),
             RenderBlendMode::Shader(_) => None,
@@ -630,11 +644,39 @@ impl CommandHandler for SceneExecutor<'_> {
 
         if let Some(blend) = vello_blend {
             self.ctx.set_transform(Affine::IDENTITY);
+            let alpha_clip = if matches!(
+                &blend_mode,
+                RenderBlendMode::Builtin(SwfBlendMode::Alpha)
+            ) {
+                // vello_cpu applies DestIn across the full layer. Restrict it to the
+                // union of known source bounds; transparent pixels inside that rectangle
+                // still follow DestIn semantics, so this is a bounds fallback rather than
+                // the per-pixel discard behavior used by wgpu. Unknown bounds stay unbounded.
+                blend_content_bounds(&commands, self.ctx.width(), self.ctx.height())
+            } else {
+                None
+            };
+            if let Some(bounds) = alpha_clip {
+                self.ctx.push_clip_layer(&bounds.to_path(0.1));
+                self.open_layers += 1;
+                self.active_clips += 1;
+            }
             self.ctx.push_blend_layer(blend);
             self.open_layers += 1;
+            if is_layer {
+                self.layer_blends += 1;
+            }
             commands.execute(self);
             self.ctx.pop_layer();
             self.open_layers -= 1;
+            if is_layer {
+                self.layer_blends -= 1;
+            }
+            if alpha_clip.is_some() {
+                self.ctx.pop_layer();
+                self.open_layers -= 1;
+                self.active_clips -= 1;
+            }
         } else {
             commands.execute(self);
         }

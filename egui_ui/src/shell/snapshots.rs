@@ -113,8 +113,10 @@ impl Fixture {
                 id: 1,
                 label: if logged_in { "Testhero".into() } else { "Account #1".into() },
                 logged_in,
+                account_known: logged_in,
                 bot_running: false,
                 low_resource: false,
+                low_memory: false,
             }],
             bot,
         }
@@ -381,14 +383,15 @@ pub fn leaks(out: &egui::FullOutput) -> Vec<String> {
 /// Every test that changes the shared layout file locks this first.
 pub static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// Locks [`LOCK`]. The first call also points `HOME` at an empty folder under `target/`, so
-/// no picture reads the owner's real settings, proxy, accounts or script library (the app finds
-/// every one of them from `HOME`).
+/// Locks [`LOCK`]. The first call also points `HOME` at an empty folder of this test process
+/// in the temp folder (never inside the source tree, which may be read-only), so no picture
+/// reads the owner's real settings, proxy, accounts or script library (the app finds every one
+/// of them from `HOME`).
 pub fn lock() -> std::sync::MutexGuard<'static, ()> {
     static HOME: std::sync::Once = std::sync::Once::new();
     HOME.call_once(|| {
         let _ = REAL_HOME.set(std::env::var("HOME").ok());
-        let home = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../target/design-home");
+        let home = std::env::temp_dir().join(format!("bq-design-home-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
         std::fs::create_dir_all(&home).expect("scratch home for pictures");
         // SAFETY: set once, before any picture is built, while every picture test waits on the
@@ -463,6 +466,11 @@ mod tests {
             layout::store().update(|s| s.sidebar_collapsed = true);
             let mut s = Shot::new(Fixture::new(false), size);
             failures.extend(s.snap(&format!("shell/icons-only-{}", size_tag(size))));
+            // The Settings menu open: one icon column, one label edge.
+            reset_layout();
+            let mut s = Shot::new(Fixture::new(false), size);
+            egui::Popup::open_id(&s.ctx, crate::shell::settings_menu_id());
+            failures.extend(s.snap(&format!("shell/settings-menu-{}", size_tag(size))));
         }
         reset_layout();
         report(&failures);
@@ -756,5 +764,79 @@ mod tests {
         }
         reset_layout();
         report(&failures);
+    }
+    /// The Settings menu's rect and where the first letter of every piece of text in it is drawn,
+    /// from the menu's own left edge, in drawing order. Text the window already drew at the same
+    /// spot with the menu closed (the tabs, the game stand-in) is under the menu, not in it.
+    fn settings_menu_rows(s: &mut Shot) -> (Rect, Vec<(String, f32)>) {
+        fn walk(shape: &egui::Shape, out: &mut Vec<(String, egui::Pos2)>) {
+            match shape {
+                egui::Shape::Text(t) => {
+                    // Where the first letter is drawn, so a lead space before it counts.
+                    let first = t.galley.rows.first().and_then(|r| r.glyphs.first().map(|g| r.pos.x + g.pos.x));
+                    let x = t.pos.x + first.unwrap_or(t.galley.rect.min.x);
+                    out.push((t.galley.text().to_owned(), egui::pos2(x, t.pos.y)));
+                }
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+                _ => {}
+            }
+        }
+        let texts = |s: &Shot| {
+            let mut out = Vec::new();
+            for clipped in &s.last_output().shapes {
+                walk(&clipped.shape, &mut out);
+            }
+            out
+        };
+        let closed = texts(s);
+        egui::Popup::open_id(&s.ctx, crate::shell::settings_menu_id());
+        s.passes(4);
+        let menu = s
+            .ctx
+            .memory(|m| m.area_rect(crate::shell::settings_menu_id()))
+            .expect("the Settings menu is open");
+        let rows = texts(s)
+            .into_iter()
+            .filter(|(text, pos)| menu.contains(*pos) && !closed.contains(&(text.clone(), *pos)))
+            .map(|(text, pos)| (text, ((pos.x - menu.left()) * 10.0).round() / 10.0))
+            .collect();
+        (menu, rows)
+    }
+
+    /// Every Settings menu row's text starts at one left edge, past one shared icon column, and
+    /// the menu stays inside the window. Prints the x positions (run with `--nocapture`).
+    #[test]
+    fn the_settings_menu_rows_share_one_left_edge() {
+        let _g = lock();
+        for (size, logged_in) in [
+            (Vec2::new(1170.0, 600.0), false),
+            (Vec2::new(1170.0, 600.0), true),
+            (NORMAL, false),
+            (MINIMUM, false),
+            (MINIMUM, true),
+        ] {
+            reset_layout();
+            let mut s = Shot::new(Fixture::new(logged_in), size);
+            let (menu, rows) = settings_menu_rows(&mut s);
+            println!("{size:?} logged_in={logged_in} menu={menu:?}");
+            for (text, x) in &rows {
+                println!("  x={x:>5}  {text}");
+            }
+            let screen = Rect::from_min_size(egui::Pos2::ZERO, size);
+            assert!(screen.contains_rect(menu), "{size:?}: the menu {menu:?} leaves the window");
+            // Section captions ("Help", "Tools") sit at the icon column's left edge; every row
+            // label, checkbox label, button and the hint line sit at the label edge.
+            let captions = ["Help", "Tools"];
+            let labels: Vec<&(String, f32)> = rows.iter().filter(|(t, _)| !captions.contains(&t.as_str())).collect();
+            assert!(labels.len() >= 9, "too few rows found: {rows:?}");
+            let edge = labels[0].1;
+            for (text, x) in &labels {
+                assert!((x - edge).abs() <= 0.5, "{text:?} starts at {x}, the rows at {edge}: {rows:?}");
+            }
+            for (text, x) in rows.iter().filter(|(t, _)| captions.contains(&t.as_str())) {
+                assert!(*x < edge, "caption {text:?} at {x} is not left of the rows at {edge}");
+            }
+        }
+        reset_layout();
     }
 }

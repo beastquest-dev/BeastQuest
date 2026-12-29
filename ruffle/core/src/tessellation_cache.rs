@@ -22,8 +22,8 @@ fn capacity() -> usize {
 
 #[derive(Clone, Debug)]
 pub(crate) struct TessellationCache {
-    /// (scale (AQW build: and stretch), handle, AQW build: when it was last drawn, see `clock`)
-    entries: [Option<(Measure, ShapeHandle, u32)>; RETESSELLATION_CACHE_SIZE],
+    /// (scale (AQW build: and stretch), handle, AQW build: when it was last drawn, see `Drawn`)
+    entries: [Option<(Measure, ShapeHandle, Drawn)>; RETESSELLATION_CACHE_SIZE],
     len: usize,
     /// AQW build: the edge mode the entries were tessellated for (see `MadeFor`).
     mode: EdgeMode,
@@ -41,7 +41,7 @@ pub(crate) struct TessellationCache {
 #[derive(Clone, Debug)]
 struct Parked {
     mode: EdgeMode,
-    entries: [Option<(Measure, ShapeHandle, u32)>; RETESSELLATION_CACHE_SIZE],
+    entries: [Option<(Measure, ShapeHandle, Drawn)>; RETESSELLATION_CACHE_SIZE],
     len: usize,
 }
 
@@ -347,6 +347,124 @@ pub(crate) fn forget_lost() -> usize {
     })
 }
 
+/// BeastQuest: a cacheAsBitmap cache, as what keeps the shapes drawn into it from being freed.
+///
+/// A valid cache is drawn from its texture without walking its children, so their
+/// tessellations are not touched while it is on screen, and the sweep (`evict_unused`) used to
+/// free them: each redraw of the cache tessellated them again (a hitch). Instead each
+/// tessellation notes the caches it was drawn into (`Drawn::held`), and a cache is stamped once
+/// a picture it is drawn in (`shown`): one stamp per cache, no walk of its children. A shape is
+/// freed once neither its own stamp nor a cache holding it was drawn since the cutoff. Each
+/// redraw of a cache starts a new round: a shape not drawn into it again (its clip removed) is
+/// no longer held by it, and the same goes for a cache inside another one.
+#[derive(Debug, Default)]
+pub(crate) struct Holder {
+    /// When the cache was last drawn (see `clock`).
+    shown: Cell<u32>,
+    /// How many times it was redrawn (see `Held`).
+    round: Cell<u32>,
+    /// The caches this one is drawn into (it is inside their clips).
+    outer: RefCell<Vec<Held>>,
+}
+
+/// A cache something was drawn into, and in which of its rounds (redraws).
+type Held = (Weak<Holder>, u32);
+
+/// Caches nested deeper than this are not looked through (each level is a cached clip inside a
+/// cached clip; AQW nests two or three).
+const MAX_NESTING: u8 = 8;
+
+thread_local! {
+    /// BeastQuest: the caches being redrawn, innermost last (see `Holder::begin_redraw`).
+    static HOLDING: RefCell<Vec<Rc<Holder>>> = const { RefCell::new(Vec::new()) };
+}
+
+impl Holder {
+    /// The cache is drawn in this picture, from its texture or redrawn.
+    pub(crate) fn shown(&self) {
+        self.shown.set(clock());
+        HOLDING.with_borrow(|holding| {
+            if let Some(outer) = holding.last() {
+                note(&mut self.outer.borrow_mut(), outer);
+            }
+        });
+    }
+
+    /// The cache is redrawn: the shapes drawn until `end_redraw` are drawn into it.
+    pub(crate) fn begin_redraw(self: &Rc<Self>) {
+        self.round.set(self.round.get().wrapping_add(1));
+        HOLDING.with_borrow_mut(|holding| holding.push(self.clone()));
+    }
+
+    pub(crate) fn end_redraw() {
+        HOLDING.with_borrow_mut(|holding| holding.pop());
+    }
+
+    /// Whether this cache, or one it is drawn into, was drawn since `cutoff`.
+    fn shown_since(&self, cutoff: u32, depth: u8) -> bool {
+        self.shown.get() >= cutoff
+            || (depth < MAX_NESTING
+                && self
+                    .outer
+                    .borrow()
+                    .iter()
+                    .any(|held| holds(held).is_some_and(|outer| outer.shown_since(cutoff, depth + 1))))
+    }
+}
+
+/// The cache `held` names, if it still draws what noted it (alive, and not redrawn since).
+fn holds(held: &Held) -> Option<Rc<Holder>> {
+    held.0.upgrade().filter(|holder| holder.round.get() == held.1)
+}
+
+/// Notes that something is drawn into `holder` in its current round.
+fn note(held: &mut Vec<Held>, holder: &Rc<Holder>) {
+    let round = holder.round.get();
+    if let Some(same) = held.iter_mut().find(|held| held.0.as_ptr() == Rc::as_ptr(holder)) {
+        same.1 = round;
+        return;
+    }
+    held.retain(|held| holds(held).is_some());
+    held.push((Rc::downgrade(holder), round));
+}
+
+/// AQW build: when a tessellation was last drawn (see `clock`), and BeastQuest: the caches it
+/// was drawn into (see `Holder`).
+#[derive(Clone, Debug)]
+struct Drawn {
+    at: u32,
+    held: Vec<Held>,
+}
+
+impl Drawn {
+    fn now() -> Self {
+        let mut drawn = Self {
+            at: 0,
+            held: Vec::new(),
+        };
+        drawn.touch();
+        drawn
+    }
+
+    fn touch(&mut self) {
+        self.at = clock();
+        HOLDING.with_borrow(|holding| {
+            if let Some(holder) = holding.last() {
+                note(&mut self.held, holder);
+            }
+        });
+    }
+
+    /// Whether it was drawn since `cutoff`, itself or through a cache it is drawn into.
+    fn since(&self, cutoff: u32) -> bool {
+        self.at >= cutoff
+            || self
+                .held
+                .iter()
+                .any(|held| holds(held).is_some_and(|holder| holder.shown_since(cutoff, 0)))
+    }
+}
+
 /// AQW build: frees the tessellations (GPU geometry) of shapes not drawn in the last
 /// `unused_secs` seconds; a shape drawn again later is tessellated again. AQW keeps every
 /// gear SWF it ever loaded, so a long session (AFK in a busy town, players coming and going)
@@ -451,11 +569,11 @@ impl TessellationCache {
 
     /// AQW build: drops the entries last drawn before `cutoff`; returns how many.
     fn evict_older_than(&mut self, cutoff: u32) -> usize {
-        self.evict(|(_, _, drawn)| *drawn < cutoff)
+        self.evict(|(_, _, drawn)| !drawn.since(cutoff))
     }
 
     /// Drops the entries that are `unwanted`; returns how many.
-    fn evict(&mut self, unwanted: impl Fn(&(Measure, ShapeHandle, u32)) -> bool) -> usize {
+    fn evict(&mut self, unwanted: impl Fn(&(Measure, ShapeHandle, Drawn)) -> bool) -> usize {
         let mut kept = 0;
         for i in 0..self.len {
             let entry = self.entries[i].take();
@@ -575,7 +693,7 @@ impl TessellationCache {
         }
         if self.len < capacity() {
             // If the cache is not full, simply add the new entry at the end.
-            self.entries[self.len] = Some((measure, handle, clock()));
+            self.entries[self.len] = Some((measure, handle, Drawn::now()));
             self.len += 1;
             return;
         }
@@ -585,14 +703,14 @@ impl TessellationCache {
             self.entries[i - 1] = self.entries[i].take();
         }
 
-        self.entries[self.len - 1] = Some((measure, handle, clock()));
+        self.entries[self.len - 1] = Some((measure, handle, Drawn::now()));
     }
 
     /// AQW build: swaps the entry holding `old` (compared by identity) for `new`, keeping its
     /// scale and position; with `None` the entry is removed. Used to fill in a deferred
     /// tessellation (see `graphic::deferred_shapes`).
     pub(crate) fn replace(&mut self, old: &ShapeHandle, new: Option<ShapeHandle>) {
-        let holds_old = |entry: &Option<(Measure, ShapeHandle, u32)>| {
+        let holds_old = |entry: &Option<(Measure, ShapeHandle, Drawn)>| {
             entry
                 .as_ref()
                 .is_some_and(|(_, handle, _)| std::sync::Arc::ptr_eq(&handle.0, &old.0))
@@ -652,7 +770,7 @@ impl TessellationCache {
     /// Moves the entry at the given index to the most recently used position and returns its shape handle.
     fn touch_entry(&mut self, index: usize) -> ShapeHandle {
         if let Some(entry) = &mut self.entries[index] {
-            entry.2 = clock();
+            entry.2.touch();
         }
         if index == self.len - 1 {
             // The entry is already the most recently used, so we can return its handle directly.
@@ -684,6 +802,96 @@ mod tests {
     #[derive(Debug)]
     struct Tessellation;
     impl ShapeHandleImpl for Tessellation {}
+
+    const AT: Measure = Measure {
+        scale: 1.0,
+        stretch: NO_STRETCH,
+    };
+
+    fn shape() -> ShapeHandle {
+        ShapeHandle(Arc::new(Tessellation))
+    }
+
+    /// The 3-minute sweep (`evict_unused` at `now`).
+    fn sweep(cache: &mut TessellationCache, now: u32) -> usize {
+        set_clock(now);
+        cache.evict_older_than(now.saturating_sub(180))
+    }
+
+    /// A valid cached clip is drawn from its texture without walking its children: their
+    /// shapes are held by the cache for as long as it is drawn, and let go on schedule once
+    /// it isn't (hidden, off the stage).
+    #[test]
+    fn a_shape_in_a_cached_clip_on_screen_is_kept_until_the_clip_is_not_drawn() {
+        let holder = Rc::new(Holder::default());
+        let mut cache = TessellationCache::new();
+        set_clock(100);
+        holder.shown();
+        holder.begin_redraw();
+        cache.insert(AT, shape());
+        Holder::end_redraw();
+        // Ten minutes drawn from its texture, one stamp a picture.
+        for now in (101..=700).step_by(60) {
+            set_clock(now);
+            holder.shown();
+            assert_eq!(sweep(&mut cache, now), 0, "on screen at {now} s, inside the cached clip");
+        }
+        assert_eq!(cache.len(), 1);
+        // Last drawn at 641 s: freed like any shape not drawn for 3 minutes.
+        assert_eq!(sweep(&mut cache, 821), 0);
+        assert_eq!(sweep(&mut cache, 822), 1);
+    }
+
+    /// A shape the cache no longer draws (its clip removed, then the cache redrawn) and a shape
+    /// of a cache that is gone are freed on schedule.
+    #[test]
+    fn a_shape_removed_from_a_cached_clip_or_with_its_cache_gone_is_let_go() {
+        let holder = Rc::new(Holder::default());
+        let (mut removed, mut kept) = (TessellationCache::new(), TessellationCache::new());
+        set_clock(100);
+        holder.shown();
+        holder.begin_redraw();
+        removed.insert(AT, shape());
+        kept.insert(AT, shape());
+        Holder::end_redraw();
+        // Redrawn without the first one.
+        set_clock(200);
+        holder.shown();
+        holder.begin_redraw();
+        assert!(kept.find_near_and_touch(&mut AT.clone()).is_some());
+        Holder::end_redraw();
+        set_clock(700);
+        holder.shown();
+        assert_eq!(sweep(&mut removed, 700), 1, "removed from the clip");
+        assert_eq!(sweep(&mut kept, 700), 0, "still in it");
+        drop(holder);
+        assert_eq!(sweep(&mut kept, 700), 1, "the cache is gone");
+    }
+
+    /// A cached clip inside another: while the outer one is drawn from its texture neither is
+    /// walked, so the inner one's shapes are held through the outer one, until the outer one
+    /// is redrawn without it.
+    #[test]
+    fn a_cached_clip_inside_another_is_held_by_the_outer_one() {
+        let (outer, inner) = (Rc::new(Holder::default()), Rc::new(Holder::default()));
+        let mut cache = TessellationCache::new();
+        set_clock(100);
+        outer.shown();
+        outer.begin_redraw();
+        inner.shown();
+        inner.begin_redraw();
+        cache.insert(AT, shape());
+        Holder::end_redraw();
+        Holder::end_redraw();
+        set_clock(700);
+        outer.shown();
+        assert_eq!(sweep(&mut cache, 700), 0, "held through the outer cache");
+        set_clock(710);
+        outer.shown();
+        outer.begin_redraw();
+        Holder::end_redraw();
+        assert_eq!(sweep(&mut cache, 710), 1, "the outer cache no longer draws the inner one");
+    }
 
     /// A shape scaled to nothing (or by something that isn't a number) never found its
     /// tessellation: every lookup missed, so every picture made a new one. With lean render it

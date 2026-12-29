@@ -123,6 +123,10 @@ export const REVIEWED_COINCIDENCES: ReadonlyArray<{ readonly path: string; reado
   madeUpHome("bot/src/home_path.rs", "Users", "meg"),
   madeUpHome("bot/src/home_path.rs", "Users", "me.old"),
   madeUpHome("egui_ui/src/shell/snapshots.rs", "Users", "alex"),
+  madeUpHome("app/src/folders.rs", "home", "p"),
+  madeUpHome("egui_ui/src/tools/report.rs", "home", "player"),
+  madeUpHome("ruffle/core/src/shared_object.rs", "home", "p"),
+  madeUpHome("ruffle/core/src/shared_object.rs", "Users", "u"),
 ];
 
 /** The one font in the tree. */

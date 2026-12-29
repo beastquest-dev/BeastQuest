@@ -331,13 +331,35 @@ package grimoire.game
 			catch (e:Error) {}
 		}
 
-		public static function Logout():void
+		/**
+		 * Logs the game out. "true" once the game took the logout, otherwise why it could not:
+		 * "no-game" (the game is not loaded), "no-logout" (the game has no logout to call) or
+		 * "error:<id>" (the game threw; only the error's number, never its message, which could
+		 * carry an account name).
+		 */
+		public static function Logout():String
 		{
+			if (Root.Game == null)
+			{
+				return "no-game";
+			}
 			try
 			{
+				if (!(Root.Game.logout is Function))
+				{
+					return "no-logout";
+				}
 				Root.Game.logout();
 			}
-			catch (e:Error) {}
+			catch (e:Error)
+			{
+				return "error:" + e.errorID;
+			}
+			catch (thrown:*)
+			{
+				return "error";
+			}
+			return "true";
 		}
 
 		// ---- Auras ----

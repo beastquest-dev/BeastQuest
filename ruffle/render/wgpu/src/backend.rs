@@ -2317,12 +2317,14 @@ pub async fn request_adapter_and_device(
         })?;
 
     let (device, queue) = request_device(&adapter).await?;
-    crate::gpu_oom::install_error_handler(&device);
     Ok((adapter, device, queue))
 }
 
 // We try to request the highest limits we can get away with
-async fn request_device(
+//
+// BeastQuest: public, so the app can open an adapter the player picked by name (Options >
+// Performance) with the same limits, features and out-of-memory handler.
+pub async fn request_device(
     adapter: &wgpu::Adapter,
 ) -> Result<(wgpu::Device, wgpu::Queue), wgpu::RequestDeviceError> {
     // We start off with the lowest limits we actually need - basically GL-ES 3.0
@@ -2347,7 +2349,7 @@ async fn request_device(
 
     features |= optional_features & adapter.features();
 
-    adapter
+    let (device, queue) = adapter
         .request_device(&wgpu::DeviceDescriptor {
             label: None,
             required_features: features,
@@ -2366,7 +2368,9 @@ async fn request_device(
             trace: wgpu::Trace::Off,
             experimental_features: wgpu::ExperimentalFeatures::disabled(),
         })
-        .await
+        .await?;
+    crate::gpu_oom::install_error_handler(&device);
+    Ok((device, queue))
 }
 
 /// The filters this backend applies (`RenderBackend::is_filter_supported`; needs nothing of

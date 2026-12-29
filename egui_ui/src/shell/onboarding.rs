@@ -1013,6 +1013,12 @@ fn page_finish(ui: &mut egui::Ui, session: &mut SetupSession, changes: &Result<V
 /// The Help menu's own entries: both flows and the next-start switch. Used by the sidebar's
 /// Help menu and Settings > Game Options.
 pub fn entry_points(ui: &mut egui::Ui) {
+    entry_buttons(ui);
+    tour_next_toggle(ui, |ui, on, label| theme::checkbox(ui, on, label));
+}
+
+/// The tour, course and setup buttons from [`entry_points`].
+pub fn entry_buttons(ui: &mut egui::Ui) {
     let ctx = ui.ctx().clone();
     if ui
         .button("Take the tour")
@@ -1042,8 +1048,16 @@ pub fn entry_points(ui: &mut egui::Ui) {
         request(&ctx, Flow::Setup);
         ui.close();
     }
+}
+
+/// The "show the tour next time" checkbox from [`entry_points`], drawn by `draw` so the Settings
+/// menu can line it up with its other rows.
+pub fn tour_next_toggle(
+    ui: &mut egui::Ui,
+    draw: impl FnOnce(&mut egui::Ui, &mut bool, &str) -> egui::Response,
+) {
     let mut next = layout::store().state().tour_next_start;
-    if theme::checkbox(ui, &mut next, "Show the tour next time BeastQuest starts").changed() {
+    if draw(ui, &mut next, "Show the tour next time BeastQuest starts").changed() {
         layout::store().update(|s| s.tour_next_start = next);
     }
 }
