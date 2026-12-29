@@ -22,7 +22,7 @@ pub struct OfferedSource {
 /// The day the sources below were checked: public, and with these licences.
 pub const CHECKED_ON: &str = "22 December 2026";
 /// Shown for a repository that states no licence.
-pub const NO_LICENCE: &str = "no licence stated";
+pub const NO_LICENCE: &str = "no license stated";
 
 /// Every source the app offers, in the order shown.
 pub const OFFERED: &[OfferedSource] = &[

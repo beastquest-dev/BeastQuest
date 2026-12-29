@@ -331,13 +331,10 @@ impl RuffleGui {
         let descriptors: Vec<grimlite_egui::TabDescriptor> = self
             .tab_bots
             .iter()
-            .map(|(id, bot)| {
+            .enumerate()
+            .map(|(idx, (id, bot))| {
                 let snap = bot.player_snapshot();
-                let label = if snap.logged_in && !snap.username.trim().is_empty() {
-                    snap.username
-                } else {
-                    format!("Account #{id}")
-                };
+                let label = tab_label(idx, &snap);
                 let bot_running = bot.runner.is_running()
                     || bot.auto_attack.is_running()
                     || bot.maid.is_running();
@@ -662,6 +659,35 @@ fn shown_secret(
 fn shows_blocked_notice(status: &grimlite_bot::privacy::GateStatus) -> bool {
     use grimlite_bot::privacy::Phase;
     status.phase == Phase::Blocked || (status.phase == Phase::Checking && status.reason.is_some())
+}
+
+fn tab_label(idx: usize, snap: &grimlite_bot::state::PlayerSnapshot) -> String {
+    if snap.logged_in && !snap.username.trim().is_empty() {
+        snap.username.clone()
+    } else {
+        format!("Account #{}", idx + 1)
+    }
+}
+
+#[cfg(test)]
+mod tab_label_tests {
+    use super::tab_label;
+    use grimlite_bot::state::PlayerSnapshot;
+
+    #[test]
+    fn account_tab_label_uses_position_not_internal_id() {
+        let logged_out = PlayerSnapshot::default();
+        assert_eq!(tab_label(0, &logged_out), "Account #1");
+        // Second open tab keeps displaying "Account #2" even if earlier tabs were closed (e.g. id=4).
+        assert_eq!(tab_label(1, &logged_out), "Account #2");
+
+        let logged_in = PlayerSnapshot {
+            logged_in: true,
+            username: "Hero".into(),
+            ..Default::default()
+        };
+        assert_eq!(tab_label(1, &logged_in), "Hero");
+    }
 }
 
 #[cfg(test)]

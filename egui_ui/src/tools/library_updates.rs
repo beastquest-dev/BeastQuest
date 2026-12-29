@@ -209,7 +209,7 @@ impl UpdatesWindow {
                 }
             }
             muted(ui, &format!(
-                "Repositories and licences checked on {}. \"{}\" means the authors have not said how their scripts may be used. An update never touches files you edited or My scripts.",
+                "Repositories and licenses checked on {}. \"{}\" means the authors have not said how their scripts may be used. An update never touches files you edited or My scripts.",
                 update::CHECKED_ON,
                 capital(update::NO_LICENCE),
             ));
@@ -308,10 +308,10 @@ fn source_card(
             match offer {
                 Some(s) => {
                     ui.label(format!("{}, {}", capital(s.holds), s.size_label()));
-                    ui.label(format!("Licence: {}", s.licence_label()));
+                    ui.label(format!("License: {}", s.licence_label()));
                 }
                 None => {
-                    ui.label("Licence: see the repository's page");
+                    ui.label("License: see the repository's page");
                 }
             }
             ui.add_space(theme::Space::XS);
@@ -503,8 +503,8 @@ mod tests {
         for s in update::OFFERED {
             h.get_by_label(s.repo);
         }
-        h.get_by_label("Licence: GPL-3.0");
-        assert_eq!(h.get_all_by_label("Licence: no licence stated").count(), update::OFFERED.iter().filter(|s| s.licence.is_none()).count());
+        h.get_by_label("License: GPL-3.0");
+        assert_eq!(h.get_all_by_label("License: no license stated").count(), update::OFFERED.iter().filter(|s| s.licence.is_none()).count());
         // With no way out, that is said and nothing can be pressed.
         h.get_by_label("a proxy is needed");
         assert!(h.get_all_by_label("Download").all(|b| b.accesskit_node().is_disabled()));

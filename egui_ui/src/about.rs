@@ -237,7 +237,7 @@ impl AboutWindow {
                         );
                         ui.add_space(crate::theme::Space::XS);
 
-                        CollapsingHeader::new("Licences")
+                        CollapsingHeader::new("Licenses")
                             .id_salt("beastquest_about_credits")
                             .show(ui, |ui| {
                                 ui.label(format!(
@@ -252,7 +252,7 @@ impl AboutWindow {
                                      Lua 5.4 through mlua.",
                                 );
                                 ui.label(
-                                    "Licence: GPL-3.0-or-later. The full licence texts and \
+                                    "License: GPL-3.0-or-later. The full license texts and \
                                      third-party notices are inside the app, under \
                                      Contents/Resources/licenses.",
                                 );

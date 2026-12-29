@@ -393,6 +393,7 @@ impl Run {
     fn status(&self) -> SkuaRunStatus {
         SkuaRunStatus {
             script: self.script.clone(),
+            path: Some(self.start.path.clone()),
             running: self.running.load(Ordering::Acquire),
             lines: self.lines.lock().iter().cloned().collect(),
         }
@@ -991,6 +992,7 @@ pub(crate) fn cs_run_start(bot: &Bot, origin: RunOrigin, start: &SkuaStart, conf
     RunStart {
         origin,
         kind: RunKind::SkuaCs,
+        account: crate::engine::run_record::bot_account_hash(bot),
         name: skua::file_name(&start.path),
         approval_key: Some(start.sha256.clone()),
         steps: None,

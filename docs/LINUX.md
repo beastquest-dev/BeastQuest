@@ -10,7 +10,7 @@ For 64-bit Intel and AMD computers (x86-64) with Ubuntu 22.04 or newer, or anoth
 
 ## Install
 
-There are two packages. Both hold the same program.
+There are three packages. All hold the same program.
 
 The `.deb`, for Ubuntu, Debian, Mint and Pop!_OS. It adds BeastQuest to your applications menu and `beastquest-cli` to the terminal:
 
@@ -20,6 +20,15 @@ sudo apt install ./beastquest_*_amd64.deb
 ```
 
 `sudo apt remove beastquest` takes it off again. Your accounts and settings stay.
+
+The `.rpm`, for Fedora, RHEL/Rocky/Alma and openSUSE. It adds BeastQuest to your applications menu and `beastquest-cli` to the terminal:
+
+```bash
+sha256sum -c beastquest-*.x86_64.rpm.sha256
+sudo dnf install ./beastquest-*.x86_64.rpm
+```
+
+`sudo dnf remove beastquest` takes it off again. Your accounts and settings stay.
 
 The AppImage, for any other Linux. It is one file and needs no installing:
 
@@ -74,7 +83,7 @@ sudo apt install build-essential clang lld cmake pkg-config git curl unzip openj
   libasound2-dev libudev-dev libfontconfig-dev libfreetype6-dev libssl-dev libdbus-1-dev \
   libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxi-dev libxrandr-dev \
   libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libgtk-3-dev \
-  binutils squashfs-tools desktop-file-utils
+  binutils squashfs-tools desktop-file-utils rpm cpio
 ```
 
 Building the helper requires the .NET 10 SDK. You also need Rust 1.99.1 through [rustup](https://rustup.rs) (`rust-toolchain.toml` picks the version) and [bun](https://bun.sh). Then, from the source folder:
@@ -83,10 +92,10 @@ Building the helper requires the .NET 10 SDK. You also need Rust 1.99.1 through 
 ./scripts/build-linux.sh --release
 ```
 
-The AppImage, the `.deb` and their checksums land in `target/release/linux/`. The build downloads one small file, the starter at the front of every AppImage, from the AppImage project, and stops if it isn't the exact file expected. It ends by checking both packages, and gives them their names only if they pass. You can run that check again:
+The AppImage, the `.deb`, the `.rpm` and their checksums land in `target/release/linux/`. The build downloads one small file, the starter at the front of every AppImage, from the AppImage project, and stops if it isn't the exact file expected. It ends by checking all three packages, and gives them their names only if they pass. You can run that check again:
 
 ```bash
-bun scripts/audit-release.ts target/release/linux/*.AppImage target/release/linux/*.deb
+bun scripts/audit-release.ts target/release/linux/*.AppImage target/release/linux/*.deb target/release/linux/*.rpm
 ```
 
 `--debug` builds faster, without the check. `--no-build` packages what is already compiled. A package built on a newer Ubuntu may not start on an older one, so use 22.04 for a copy you want to share. The check refuses a package that needs anything newer.

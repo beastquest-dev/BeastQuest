@@ -317,6 +317,7 @@ fn a_run_that_ends_ends_the_holds_and_says_why_it_ended() {
         RunStart {
             origin: RunOrigin::Agent,
             kind: RunKind::Gbot,
+            account: None,
             name: "farm.gbot".into(),
             approval_key: None,
             steps: None,

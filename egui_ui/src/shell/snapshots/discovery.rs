@@ -399,6 +399,7 @@ impl skua::SkuaLauncher for TestScript {
         (self.bot.ptr_eq(&Arc::downgrade(bot)) && self.running.load(Ordering::SeqCst)).then(|| {
             skua::SkuaRunStatus {
                 script: "03Alpine.cs".into(),
+                path: None,
                 running: true,
                 lines: vec!["Quest 1509 · Glacier Mole".into()],
             }
@@ -450,6 +451,158 @@ fn discovery_active_skua_run_stops_from_either_tool() {
         click(&mut s, "Stop");
         assert!(!script.running.load(Ordering::SeqCst));
     }
+    reset_layout();
+}
+
+#[test]
+fn run_bot_and_hotkey_toggle_last_skua_script_instead_of_old_gbot() {
+    let _guard = lock();
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            skua::install_launcher(None);
+        }
+    }
+    let _reset = Reset;
+
+    struct RecordingLauncher {
+        running: AtomicBool,
+        starts: std::sync::Mutex<Vec<PathBuf>>,
+        stops: std::sync::Mutex<Vec<String>>,
+        bot: std::sync::Weak<Bot>,
+        path: PathBuf,
+    }
+    impl skua::SkuaLauncher for RecordingLauncher {
+        fn start(&self, _: &Arc<Bot>, start: &skua::SkuaStart) -> Result<String, String> {
+            self.starts.lock().unwrap().push(start.path.clone());
+            self.running.store(true, Ordering::SeqCst);
+            Ok("Started".into())
+        }
+        fn status(&self, bot: &Arc<Bot>) -> Option<skua::SkuaRunStatus> {
+            self.bot.ptr_eq(&Arc::downgrade(bot)).then(|| skua::SkuaRunStatus {
+                script: "Farm.cs".into(),
+                path: Some(self.path.clone()),
+                running: self.running.load(Ordering::SeqCst),
+                lines: Vec::new(),
+            })
+        }
+        fn stop(&self, _: &Arc<Bot>, reason: &str) -> bool {
+            self.stops.lock().unwrap().push(reason.into());
+            self.running.swap(false, Ordering::SeqCst)
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!("bq-toggle-skua-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let cs_dir = dir.join("skua-cs/test__Scripts");
+    std::fs::create_dir_all(&cs_dir).unwrap();
+    std::fs::write(cs_dir.join("CoreBots.cs"), "public class CoreBots {}").unwrap();
+    let cs_path = cs_dir.join("Farm.cs");
+    let body = "public class A { public void ScriptMain(IScriptInterface bot) { Bot.Kill.Monster(1); } }";
+    std::fs::write(&cs_path, body).unwrap();
+    let state_path = dir.join("scripts.json");
+
+    reset_layout();
+    let mut fixture = Fixture::new(true);
+    let mut cfg = grimlite_bot::gbot::BotConfig::default();
+    cfg.commands.push(grimlite_bot::gbot::BotCommand::Delay { ms: 5_000 });
+    fixture.bot.runner.load_config("OldBot.gbot".into(), cfg);
+    fixture.ui.tools.scripts = crate::tools::scripts::ScriptsWindow::with_paths(
+        fixture.bot.clone(),
+        dir.clone(),
+        state_path,
+    );
+    let launcher = Arc::new(RecordingLauncher {
+        running: AtomicBool::new(false),
+        starts: std::sync::Mutex::new(Vec::new()),
+        stops: std::sync::Mutex::new(Vec::new()),
+        bot: Arc::downgrade(&fixture.bot),
+        path: cs_path.clone(),
+    });
+    skua::install_launcher(Some(launcher.clone()));
+
+    // Start the Skua script via Farm's ScriptsWindow so it becomes the remembered script.
+    let mut s = Shot::new(fixture, MINIMUM);
+    s.fixture.ui.tools.scripts.remember_test_script("Farm".into(), cs_path.clone(), grimlite_bot::script_library::ScriptFormat::SkuaCs);
+    assert!(s.fixture.ui.tools.scripts.has_last_script());
+
+    // Pressing Run Bot starts Farm.cs (NOT OldBot.gbot).
+    s.fixture.ui.toggle_tab_bot(false);
+    s.passes(4);
+    assert_eq!(
+        launcher.starts.lock().unwrap().len(),
+        1,
+        "expected Farm.cs start; status={:?}",
+        s.fixture.ui.tools.scripts.test_status()
+    );
+    assert_eq!(launcher.starts.lock().unwrap()[0], cs_path);
+    assert!(launcher.running.load(Ordering::SeqCst));
+    assert!(!s.fixture.bot.runner.is_running());
+
+    // Pressing the Start / Stop hotkey stops Farm.cs.
+    s.fixture.ui.toggle_tab_bot(true);
+    s.passes(2);
+    assert!(!launcher.running.load(Ordering::SeqCst));
+    assert!(launcher.stops.lock().unwrap().last().unwrap().contains("hotkey"));
+
+    // Pressing the Start / Stop hotkey again restarts Farm.cs.
+    s.fixture.ui.toggle_tab_bot(true);
+    s.passes(4);
+    assert_eq!(launcher.starts.lock().unwrap().len(), 2);
+    assert!(launcher.running.load(Ordering::SeqCst));
+    assert!(!s.fixture.bot.runner.is_running());
+
+    // Simulate a delayed stop on "Save and restart": must wait until !cs_running before restarting.
+    struct DelayedStopLauncher {
+        running: AtomicBool,
+        starts: std::sync::Mutex<Vec<PathBuf>>,
+        stops: std::sync::Mutex<Vec<String>>,
+        bot: std::sync::Weak<Bot>,
+        path: PathBuf,
+    }
+    impl skua::SkuaLauncher for DelayedStopLauncher {
+        fn start(&self, _: &Arc<Bot>, start: &skua::SkuaStart) -> Result<String, String> {
+            assert!(!self.running.load(Ordering::SeqCst), "must wait for old run to stop");
+            self.starts.lock().unwrap().push(start.path.clone());
+            self.running.store(true, Ordering::SeqCst);
+            Ok("Restarted".into())
+        }
+        fn status(&self, bot: &Arc<Bot>) -> Option<skua::SkuaRunStatus> {
+            self.bot.ptr_eq(&Arc::downgrade(bot)).then(|| skua::SkuaRunStatus {
+                script: "Farm.cs".into(),
+                path: Some(self.path.clone()),
+                running: self.running.load(Ordering::SeqCst),
+                lines: Vec::new(),
+            })
+        }
+        fn stop(&self, _: &Arc<Bot>, reason: &str) -> bool {
+            // Deliberately keep running=true until the helper finishes stopping asynchronously.
+            self.stops.lock().unwrap().push(reason.into());
+            true
+        }
+    }
+    let delayed = Arc::new(DelayedStopLauncher {
+        running: AtomicBool::new(true),
+        starts: std::sync::Mutex::new(Vec::new()),
+        stops: std::sync::Mutex::new(Vec::new()),
+        bot: Arc::downgrade(&s.fixture.bot),
+        path: cs_path.clone(),
+    });
+    skua::install_launcher(Some(delayed.clone()));
+    let approval = skua::cs_approval(&cs_path, &dir).unwrap();
+    s.fixture.ui.tools.scripts.queue_test_restart(cs_path.clone(), approval.record());
+    assert!(s.fixture.ui.tools.scripts.has_pending_restart());
+    s.passes(2);
+    // Still running: must NOT have started a second copy yet.
+    assert_eq!(delayed.starts.lock().unwrap().len(), 0);
+    // Now the old helper finishes exiting: next tick starts it again.
+    delayed.running.store(false, Ordering::SeqCst);
+    s.passes(2);
+    assert!(!s.fixture.ui.tools.scripts.has_pending_restart());
+    assert_eq!(delayed.starts.lock().unwrap().len(), 1);
+    assert_eq!(delayed.starts.lock().unwrap()[0], cs_path);
+
+    let _ = std::fs::remove_dir_all(&dir);
     reset_layout();
 }
 

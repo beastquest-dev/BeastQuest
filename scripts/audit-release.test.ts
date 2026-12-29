@@ -1330,7 +1330,7 @@ describe("Linux packages", () => {
     expect(said(deb({ control: { md5sums: `${"0".repeat(32)}  usr/share/doc/beastquest/README\n` } }))).toMatch(/md5sums/);
   });
   test("file names say which package it is, half-written ones too", () => {
-    expect([linuxPackageKind("a.AppImage"), linuxPackageKind("a.deb.partial"), linuxPackageKind("a.app")]).toEqual(["AppImage", "deb", null]);
+    expect([linuxPackageKind("a.AppImage"), linuxPackageKind("a.deb.partial"), linuxPackageKind("a.rpm.partial"), linuxPackageKind("a.app")]).toEqual(["AppImage", "deb", "rpm", null]);
   });
   test("newer or private C library names are refused", () => {
     expect(glibcNeeded(["GLIBC_2.2.5", "GLIBC_2.35", "GCC_3.0"])).toEqual({ newest: "2.35", refused: [] });
@@ -1348,12 +1348,22 @@ describe("Linux packages", () => {
     expect(mergeManifest(old, {})).toBe(old);
     const next = mergeManifest(old, { mac: "# new\nabc  Contents/x\n" });
     expect(next).toStartWith("# new\nabc  Contents/x\n");
-    const linux = (t: string) => t.split("\n").filter((l) => /  linux-(appimage|deb)\//.test(l));
+    const linux = (t: string) => t.split("\n").filter((l) => /  linux-(appimage|deb|rpm)\//.test(l));
     expect(linux(old).length).toBeGreaterThan(0);
     expect(linux(next)).toEqual(linux(old));
   });
   test("the build script fetches the runtimes the audit knows", () => {
     const script = readFileSync(join(root, "scripts/build-linux.sh"), "utf8");
     for (const sum of Object.values(APPIMAGE_RUNTIMES)) expect(script).toContain(sum);
+  });
+  test("a damaged or non-rpm file is refused cleanly", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "bq-bad-rpm-"));
+    try {
+      const bad = join(tmp, "bad.rpm");
+      writeFileSync(bad, "not an rpm file\n");
+      expect(said(bad)).toContain("not an .rpm file");
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
   });
 });

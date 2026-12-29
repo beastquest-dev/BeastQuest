@@ -164,6 +164,7 @@ fn every_run_event_payload_has_exactly_its_documented_fields() {
         RunStart {
             origin: RunOrigin::Owner,
             kind: RunKind::Gbot,
+            account: None,
             name: "farm.gbot".into(),
             approval_key: Some("ab".repeat(32)),
             steps: Some(3),
@@ -282,6 +283,7 @@ fn record_at(ms: u64, outcome: RunOutcome) -> RunRecord {
         version: RECORD_VERSION,
         run_id: new_run_id(wall),
         origin: RunOrigin::Owner,
+        account: None,
         name: "farm.gbot".into(),
         kind: RunKind::Gbot,
         approval: None,
@@ -435,6 +437,7 @@ fn a_run_tracked_by_hand_ends_once_and_its_first_reason_wins() {
         RunStart {
             origin: RunOrigin::Queue,
             kind: RunKind::Gbot,
+            account: None,
             name: "farm.gbot".into(),
             approval_key: None,
             steps: Some(1),
@@ -622,10 +625,21 @@ fn without_paths(v: &Value) -> Value {
     v
 }
 
-/// The record saved for a run is exactly the `bot.stopped` sent for it.
+/// The saved record without its local-only opaque `account` tag, to compare with `bot.stopped`.
+fn without_account(record: &RunRecord) -> Value {
+    let mut v = serde_json::to_value(record).unwrap();
+    if let Value::Object(m) = &mut v {
+        m.remove("account");
+    }
+    v
+}
+
+/// The record saved for a run matches the `bot.stopped` sent for it (with `account` kept local only).
 fn assert_saved(rig: &Rig, stopped: &Value) {
     let saved = rig.saved(stopped["run_id"].as_str().unwrap());
-    assert_eq!(serde_json::to_value(&saved).unwrap(), without_paths(stopped));
+    assert!(stopped.get("account").is_none(), "wire event must omit account: {stopped}");
+    assert_eq!(saved.account, bot_account_hash(&rig.bot));
+    assert_eq!(without_account(&saved), without_paths(stopped));
 }
 
 /// Every non-empty `bot.stopped` names its run and how it ended.
@@ -665,7 +679,9 @@ fn a_gbot_run_carries_its_id_origin_and_approval_from_start_to_record() {
     assert_eq!(stopped["version"], RECORD_VERSION);
     assert!(stopped["duration_s"].as_u64().unwrap() < 10);
     let saved = rig.saved(&id);
-    assert_eq!(serde_json::to_value(&saved).unwrap(), without_paths(&stopped), "the record is what was sent");
+    assert!(stopped.get("account").is_none(), "wire event must omit account: {stopped}");
+    assert_eq!(saved.account, bot_account_hash(&rig.bot));
+    assert_eq!(without_account(&saved), without_paths(&stopped), "the record matches what was sent");
 }
 
 #[test]
@@ -1093,6 +1109,7 @@ fn a_refusal_that_repeats_is_recorded_once_and_a_burst_is_capped() {
     let start = || RunStart {
         origin: RunOrigin::Agent,
         kind: RunKind::Gbot,
+        account: None,
         name: "farm.gbot".into(),
         approval_key: None,
         steps: Some(1),
@@ -1259,6 +1276,7 @@ fn a_goal_is_noted_once_per_run() {
     let start = || RunStart {
         origin: RunOrigin::Owner,
         kind: RunKind::Gbot,
+        account: None,
         name: "farm.gbot".into(),
         approval_key: None,
         steps: None,
@@ -1326,4 +1344,55 @@ fn a_runs_stop_event_comes_before_the_next_runs_start_event() {
     );
     assert_eq!(a_stop["outcome"], "finished", "{a_stop}");
     assert_eq!(b_stop["outcome"], "stopped_by_owner");
+}
+
+#[test]
+fn account_hash_is_opaque_normalized_and_omitted_from_wire_events() {
+    assert_eq!(account_hash(""), None);
+    assert_eq!(account_hash("   "), None);
+    let h1 = account_hash("Alice").expect("non-empty username");
+    let h2 = account_hash("  aLiCe  ").expect("normalized username");
+    let h3 = account_hash("Bob").expect("distinct username");
+    assert_eq!(h1, h2);
+    assert_ne!(h1, h3);
+    assert_eq!(h1.len(), 16);
+    assert!(h1.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+    assert!(!h1.to_ascii_lowercase().contains("alice"));
+
+    let run = ActiveRun::new(
+        RunStart {
+            origin: RunOrigin::Owner,
+            kind: RunKind::SkuaCs,
+            account: Some(h1.clone()),
+            name: "Farm.cs".into(),
+            approval_key: None,
+            steps: None,
+            kills: 0,
+            drops: 0,
+            scrub: Scrubber::new(),
+        },
+        Instant::now(),
+        SystemTime::now(),
+    );
+    let end = RunEnd {
+        fallback: (RunOutcome::Finished, "done".into()),
+        kills: 1,
+        drops: 0,
+        scrub: Scrubber::new(),
+    };
+    let rec = run.record(&end, Instant::now(), SystemTime::now());
+    assert_eq!(rec.account.as_deref(), Some(h1.as_str()));
+
+    let dir = std::env::temp_dir().join(format!("bq-account-hash-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let store = RunStore::new(dir.clone());
+    store.save(&rec, SystemTime::now()).unwrap();
+    let loaded = store.recent(1);
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(loaded[0].account.as_deref(), Some(h1.as_str()));
+    let raw = serde_json::to_string(&loaded[0]).unwrap();
+    assert!(!raw.to_ascii_lowercase().contains("alice"));
+    let payload = loaded[0].stopped_payload();
+    assert!(payload.get("account").is_none(), "wire event must omit account: {payload}");
+    let _ = std::fs::remove_dir_all(&dir);
 }

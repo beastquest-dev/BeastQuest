@@ -72,21 +72,22 @@
  *  13. discord-secrets  No file holds a Discord webhook address, bot token or server ID. When one
  *                       does, only this check reports, because the others quote what they find.
  *
- * The Linux packages: give the AppImage, the .deb or both instead of the app
- *   bun scripts/audit-release.ts <BeastQuest.AppImage> <beastquest.deb>
+ * The Linux packages: give the AppImage, .deb, .rpm, or any combination of them
+ *   bun scripts/audit-release.ts <BeastQuest.AppImage> <beastquest.deb> <beastquest.rpm>
  * Each is opened in a temporary folder and gets the checks above that apply to Linux (1, 2, 3, 5,
  * 6, 8, 10, 12 and 13), plus:
  *   package-layout     Nothing but the expected parts: the reviewed AppImage runtime and its files,
- *                      or a .deb with no install scripts. Files belong to root, with no special
- *                      rights and no extended attributes.
+ *                      a .deb, or an .rpm with no install scripts. Files belong to root, with no
+ *                      special rights and no extended attributes.
  *   package-details    The metainfo is the reviewed text; the .deb's control file and checksums
- *                      fit the files.
- *   same-files         With both given: both install the same files.
+ *                      or the .rpm's headers and requires fit the files.
+ *   same-files         With more than one given: all install the same files under usr/.
  * The Linux packages carry a fixed set of managed helper files under usr/Resources. A Mac can
- * open the .deb as it is; the AppImage needs unsquashfs (squashfs-tools).
+ * open the .deb as it is; the AppImage needs unsquashfs (squashfs-tools); an .rpm needs rpm,
+ * rpm2cpio and cpio.
  *
  * Maintainers: after a deliberate change to the files, rewrite that system's part of the manifest with
- *   bun scripts/audit-release.ts <App, or AppImage and deb> --write-manifest
+ *   bun scripts/audit-release.ts <App, or AppImage, deb and rpm> --write-manifest
  * and review the diff before committing it.
  */
 
@@ -465,8 +466,8 @@ export interface BundleFile {
 
 class AuditError extends Error {}
 
-function run(cmd: readonly string[]): { code: number; stdout: string; stderr: string } {
-  const proc = Bun.spawnSync([...cmd], { stdout: "pipe", stderr: "pipe" });
+function run(cmd: readonly string[], cwd?: string): { code: number; stdout: string; stderr: string } {
+  const proc = Bun.spawnSync([...cmd], { cwd, stdout: "pipe", stderr: "pipe" });
   return {
     code: proc.exitCode ?? -1,
     stdout: proc.stdout.toString(),
@@ -1567,12 +1568,13 @@ export function auditBundle(bundlePath: string, options: AuditOptions): CheckRes
 // The Linux packages: an AppImage and a .deb, holding the same files under usr/
 // ---------------------------------------------------------------------------------------------
 
-export type LinuxPackageKind = "AppImage" | "deb";
+export type LinuxPackageKind = "AppImage" | "deb" | "rpm";
 
 /** The part of the manifest each package owns. */
 export const LINUX_SECTIONS: Readonly<Record<LinuxPackageKind, string>> = {
   AppImage: "linux-appimage/",
   deb: "linux-deb/",
+  rpm: "linux-rpm/",
 };
 
 /** The same ground as FORBIDDEN_APIS: other windows' keys, input sent to them, the screen. */
@@ -1853,7 +1855,7 @@ interface OpenPackage {
 
 export function linuxPackageKind(path: string): LinuxPackageKind | null {
   const name = path.replace(/\.partial$/, "");
-  return name.endsWith(".AppImage") ? "AppImage" : name.endsWith(".deb") ? "deb" : null;
+  return name.endsWith(".AppImage") ? "AppImage" : name.endsWith(".deb") ? "deb" : name.endsWith(".rpm") ? "rpm" : null;
 }
 
 /** Problems in a listing's lines, which start with the mode and then name the owner. */
@@ -1941,6 +1943,65 @@ function openDeb(path: string, root: string, scratch: string): OpenPackage {
   const control = readdirSync(join(root, "DEBIAN")).sort().join(", ");
   if (control !== "control, md5sums") layout.push(`the package's own folder holds ${control}, not control, md5sums (an install script would run as root)`);
   return { kind: "deb", root, layout, machine: null };
+}
+
+function queryRpm(path: string, fmt: string): string {
+  return must(["rpm", "-qp", "--nosignature", "--qf", fmt, path], "rpm could not read package metadata");
+}
+
+function openRpm(path: string, root: string, scratch: string): OpenPackage {
+  const bytes = readLimited(path);
+  if (bytes.length < 96 || bytes[0] !== 0xed || bytes[1] !== 0xab || bytes[2] !== 0xee || bytes[3] !== 0xdb) {
+    throw new AuditError("not an .rpm file");
+  }
+  for (const tool of ["rpm", "rpm2cpio", "cpio"]) {
+    if (Bun.which(tool) === null) throw new AuditError(`${tool} is needed to open an .rpm (packages rpm and cpio)`);
+  }
+  const layout: string[] = [];
+  for (const tag of ["PREIN", "POSTIN", "PREUN", "POSTUN", "PRETRANS", "POSTTRANS"]) {
+    const body = queryRpm(path, `%{${tag}}`).trim();
+    if (body !== "" && body !== "(none)") layout.push(`contains %${tag.toLowerCase()} install script`);
+  }
+  const dump = outputLines(queryRpm(path, "[%{FILENAMES}\t%{FILEMODES:octal}\t%{FILEUSERNAME}\t%{FILEGROUPNAME}\n]"));
+  if (dump.length === 0) throw new AuditError("the .rpm lists no files");
+  const seen = new Set<string>();
+  for (const line of dump) {
+    const [filePath = "", rawMode = "", user = "", group = ""] = line.split("\t");
+    if (!filePath.startsWith("/usr/") || filePath.split("/").includes("..")) {
+      layout.push(`installs outside /usr: ${filePath}`);
+    }
+    if (seen.has(filePath)) layout.push(`names a file twice: ${filePath}`);
+    seen.add(filePath);
+    if (user !== "root" || group !== "root") layout.push(`belongs to ${user}/${group}, not root: ${filePath}`);
+    const mode = parseInt(rawMode, 8);
+    if (!Number.isNaN(mode)) {
+      const kindBits = mode & 0o170000;
+      if (kindBits !== 0o100000 && kindBits !== 0o040000 && kindBits !== 0o120000) {
+        layout.push(`not a file, folder or link: ${filePath}`);
+      }
+      if ((mode & 0o7000) !== 0) layout.push(`runs or is kept with special rights: ${filePath}`);
+      if (kindBits !== 0o120000 && (mode & 0o002) !== 0) layout.push(`anyone may change it: ${filePath}`);
+    }
+  }
+  const cpioPath = join(scratch, "payload.cpio");
+  const conv = run(["bash", "-c", `set -o pipefail; rpm2cpio "$1" > "$2"`, "_", path, cpioPath]);
+  if (conv.code !== 0) throw new AuditError(`rpm2cpio failed: ${conv.stderr.trim().slice(0, 400)}`);
+  const listed = outputLines(must(["cpio", "-it", "--file", cpioPath], "cpio could not list the .rpm payload"));
+  for (const entry of listed) {
+    const clean = entry.replace(/^\.\//, "");
+    if (entry.startsWith("/") || entry.split("/").includes("..")) {
+      throw new AuditError(`.rpm payload would write outside its folder: ${entry}`);
+    }
+    if (clean !== "." && clean !== "" && clean !== "usr" && !clean.startsWith("usr/")) {
+      layout.push(`payload installs outside /usr: ${entry}`);
+    }
+  }
+  mkdirSync(root, { recursive: true });
+  const ext = run(["cpio", "-idmu", "--no-absolute-filenames", "--quiet", "--file", cpioPath], root);
+  if (ext.code !== 0) throw new AuditError(`cpio could not unpack the .rpm payload: ${ext.stderr.trim().slice(0, 400)}`);
+  const arch = queryRpm(path, "%{ARCH}").trim();
+  const machine = arch === "x86_64" || arch === "aarch64" ? arch : null;
+  return { kind: "rpm", root, layout, machine };
 }
 
 function linuxManifestLine(kind: LinuxPackageKind, file: BundleFile): string {
@@ -2054,8 +2115,8 @@ function checkLinuxPrograms(kind: LinuxPackageKind, files: readonly BundleFile[]
     : fail("programs", `${failures.length} problem(s)`, failures);
 }
 
-/** The metainfo and, in a .deb, the control file and the checksums. */
-function checkLinuxDetails(kind: LinuxPackageKind, files: readonly BundleFile[], elfOf: (f: BundleFile) => ElfFacts, template: string): CheckResult {
+/** The metainfo and, in a .deb, the control file and checksums, or in an .rpm, the RPM header. */
+function checkLinuxDetails(kind: LinuxPackageKind, files: readonly BundleFile[], elfOf: (f: BundleFile) => ElfFacts, template: string, rpmPath?: string): CheckResult {
   const failures: string[] = [];
   const read = (path: string): string => {
     const file = files.find((f) => f.path === path && f.kind === "file");
@@ -2098,6 +2159,25 @@ function checkLinuxDetails(kind: LinuxPackageKind, files: readonly BundleFile[],
       sums.delete(file.path);
     }
     for (const path of sums.keys()) failures.push(`DEBIAN/md5sums: names ${path}, which is not in the package`);
+  } else if (kind === "rpm" && rpmPath !== undefined) {
+    const header = queryRpm(rpmPath, "%{NAME}\n%{VERSION}\n%{RELEASE}\n%{ARCH}\n%{LICENSE}\n%{URL}");
+    const [name, rpmVersion, release, arch, license, url] = header.split("\n");
+    if (name !== "beastquest") failures.push(`RPM Name is ${name}, not beastquest`);
+    if (rpmVersion !== version) failures.push(`RPM Version is ${rpmVersion}, but the app's page says ${version}`);
+    if (release !== "1") failures.push(`RPM Release is ${release}, not 1`);
+    const programs = files.filter((f) => f.kind === "elf").map(elfOf);
+    const elfMachine = programs[0]?.machine ?? "";
+    if (arch !== elfMachine) failures.push(`RPM Arch is ${arch}, but the programs are for ${elfMachine}`);
+    if (license !== "GPL-3.0-or-later") failures.push(`RPM License is ${license}, not GPL-3.0-or-later`);
+    if (url !== "https://github.com/beastquest-dev/BeastQuest") failures.push(`RPM URL is ${url}, not https://github.com/beastquest-dev/BeastQuest`);
+    const reqs = outputLines(queryRpm(rpmPath, "[%{REQUIRENAME}\n]"));
+    const promised = reqs.map((r) => /^libc\.so\.6\(GLIBC_(\d+(?:\.\d+)+)\)\(64bit\)$/.exec(r)?.[1]).find((v) => v !== undefined);
+    for (const elf of programs) {
+      const { newest } = glibcNeeded(elf.versions);
+      if (promised === undefined || compareVersions(promised, newest) < 0) {
+        failures.push(`RPM Requires: asks for C library ${promised ?? "(none)"}, but a program needs ${newest}`);
+      }
+    }
   }
   return failures.length === 0
     ? pass("package-details", `version ${version}, ${date}`)
@@ -2111,7 +2191,7 @@ export interface LinuxAuditOptions extends AuditOptions {
 
 const METAINFO_TEMPLATE = join(dirname(import.meta.path), "../app/packages/linux", METAINFO_NAME);
 
-function auditOpenPackage(open: OpenPackage, files: readonly BundleFile[], options: AuditOptions): CheckResult[] {
+function auditOpenPackage(open: OpenPackage, files: readonly BundleFile[], options: AuditOptions, packagePath?: string): CheckResult[] {
   const guide = checkGuide(open.root, files.map((f) => f.path), options.guidePath);
   if (guide.hits.length) return [fail("guide-pack", guide.summary, guide.hits)];
   const programs = files.filter((f) => f.kind === "elf");
@@ -2132,7 +2212,7 @@ function auditOpenPackage(open: OpenPackage, files: readonly BundleFile[], optio
     open.layout.length === 0
       ? pass("package-layout", "only the expected parts; every file belongs to root, with no special rights")
       : fail("package-layout", `${open.layout.length} problem(s)`, open.layout),
-    checkLinuxDetails(open.kind, files, elfOf, readLimited(METAINFO_TEMPLATE).toString("utf8")),
+    checkLinuxDetails(open.kind, files, elfOf, readLimited(METAINFO_TEMPLATE).toString("utf8"), packagePath),
     checkForbiddenApis(programs, helperData, stringsOf, importsOf, LINUX_FORBIDDEN_APIS),
     checkLinuxLibraries(programs, elfOf, open.machine),
     checkBuilderIdentity(files, bytesOf, options, open.root, budget),
@@ -2145,7 +2225,7 @@ function auditOpenPackage(open: OpenPackage, files: readonly BundleFile[], optio
   ];
 }
 
-/** Both packages must install the same files, so what one was tested for holds for the other. */
+/** Every provided Linux package must install the same files under usr/. */
 function checkSameFiles(files: ReadonlyMap<LinuxPackageKind, readonly BundleFile[]>): CheckResult {
   const lines = (kind: LinuxPackageKind): Set<string> =>
     new Set(
@@ -2153,45 +2233,60 @@ function checkSameFiles(files: ReadonlyMap<LinuxPackageKind, readonly BundleFile
         .filter((f) => f.path.startsWith("usr/") && f.path !== APPIMAGE_LICENSE)
         .map((f) => `${f.path} ${f.kind === "symlink" ? readlinkSync(f.absolute) : sha256(readLimited(f.absolute))}`),
     );
-  const [a, b] = [lines("AppImage"), lines("deb")];
-  const differ = [...new Set([...a, ...b])].filter((l) => !(a.has(l) && b.has(l))).map((l) => l.split(" ")[0]!);
+  const kinds = [...files.keys()];
+  const baseKind = kinds[0]!;
+  const base = lines(baseKind);
+  const differ: string[] = [];
+  for (const kind of kinds.slice(1)) {
+    const other = lines(kind);
+    for (const l of new Set([...base, ...other])) {
+      if (!(base.has(l) && other.has(l))) differ.push(`${baseKind} vs ${kind}: ${l.split(" ")[0]!}`);
+    }
+  }
   return differ.length === 0
-    ? pass("same-files", `the AppImage and the .deb hold the same ${a.size} files under usr`)
-    : fail("same-files", "the AppImage and the .deb differ", [...new Set(differ)]);
+    ? pass("same-files", `${kinds.join(", ")} hold the same ${base.size} files under usr`)
+    : fail("same-files", `${kinds.join(", ")} differ`, [...new Set(differ)]);
 }
 
 function withLinuxPackages<T>(
   paths: readonly string[],
   runtimes: Readonly<Record<string, string>>,
-  use: (open: ReadonlyMap<LinuxPackageKind, OpenPackage>, files: ReadonlyMap<LinuxPackageKind, readonly BundleFile[]>) => T,
+  use: (open: ReadonlyMap<LinuxPackageKind, OpenPackage>, files: ReadonlyMap<LinuxPackageKind, readonly BundleFile[]>, sources: ReadonlyMap<LinuxPackageKind, string>) => T,
 ): T {
   const scratch = mkdtempSync(join(tmpdir(), "audit-linux-"));
   try {
     const open = new Map<LinuxPackageKind, OpenPackage>();
     const files = new Map<LinuxPackageKind, readonly BundleFile[]>();
+    const sources = new Map<LinuxPackageKind, string>();
     for (const path of paths) {
       const kind = linuxPackageKind(path);
-      if (kind === null || open.has(kind)) throw new AuditError("give one AppImage, one .deb, or one of each");
+      if (kind === null || open.has(kind)) throw new AuditError("give at most one AppImage, one .deb, and one .rpm");
       const work = join(scratch, kind);
       const root = join(work, "root");
       mkdirSync(work);
-      const pack = kind === "AppImage" ? openAppImage(resolve(path), root, runtimes) : openDeb(resolve(path), root, work);
+      const abs = resolve(path);
+      const pack = kind === "AppImage"
+        ? openAppImage(abs, root, runtimes)
+        : kind === "deb"
+          ? openDeb(abs, root, work)
+          : openRpm(abs, root, work);
       open.set(kind, pack);
+      sources.set(kind, abs);
       files.set(kind, listBundle(root, true));
     }
-    return use(open, files);
+    return use(open, files, sources);
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }
 }
 
 export function auditLinuxPackages(paths: readonly string[], options: LinuxAuditOptions): CheckResult[] {
-  return withLinuxPackages(paths, options.runtimes ?? APPIMAGE_RUNTIMES, (open, files) => {
+  return withLinuxPackages(paths, options.runtimes ?? APPIMAGE_RUNTIMES, (open, files, sources) => {
     const results = [...open.values()].flatMap((o) =>
-      auditOpenPackage(o, files.get(o.kind)!, options).map((r) => ({ ...r, name: `${o.kind} ${r.name}` })),
+      auditOpenPackage(o, files.get(o.kind)!, options, sources.get(o.kind)).map((r) => ({ ...r, name: `${o.kind} ${r.name}` })),
     );
     // A leaked secret or guide is reported alone, as on the Mac.
-    if (open.size === 2 && results.every((r) => r.status === "PASS" || !/guide-pack|discord-secrets/.test(r.name))) results.push(checkSameFiles(files));
+    if (open.size >= 2 && results.every((r) => r.status === "PASS" || !/guide-pack|discord-secrets/.test(r.name))) results.push(checkSameFiles(files));
     return results;
   });
 }
@@ -2217,7 +2312,7 @@ function main(argv: readonly string[]): number {
   const positional = args.filter((a, i) => !a.startsWith("--") && !(manifestFlag >= 0 && i === manifestFlag + 1));
   const linux = positional.length > 0 && positional.every((p) => linuxPackageKind(p) !== null);
   if ((positional.length !== 1 && !linux) || manifestPath === undefined) {
-    console.error("usage: bun scripts/audit-release.ts <BeastQuest.app> | <AppImage> <deb> [--manifest <file>] [--write-manifest]");
+    console.error("usage: bun scripts/audit-release.ts <BeastQuest.app> | <AppImage> <deb> <rpm> [--manifest <file>] [--write-manifest]");
     return 2;
   }
   const bundle = positional[0]!;

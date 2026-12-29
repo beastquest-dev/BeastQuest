@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds BeastQuest for 64-bit Linux and packages it as an AppImage and a .deb.
+# Builds BeastQuest for 64-bit Linux and packages it as an AppImage, a .deb, and an .rpm.
 # docs/LINUX.md lists the packages this needs and says how to install the result.
 set -euo pipefail
 
@@ -61,7 +61,7 @@ case "$ARCH" in
         ;;
     *) die "BeastQuest is built for 64-bit Linux only (this is $ARCH)" ;;
 esac
-for tool in bun readelf strip mksquashfs unsquashfs dpkg-deb sha256sum; do
+for tool in bun readelf strip mksquashfs unsquashfs dpkg-deb rpmbuild rpm2cpio cpio sha256sum; do
     command -v "$tool" >/dev/null 2>&1 || die "$tool is needed (docs/LINUX.md lists the packages)"
 done
 [[ -f "$ROOT_DIR/ruffle/LICENSE.md" ]] || die "the ruffle folder is empty; run: git submodule update --init"
@@ -100,15 +100,18 @@ OUT_DIR="$TARGET_DIR/$PROFILE/linux"
 STAGE_DIR="$OUT_DIR/stage"
 APPDIR="$OUT_DIR/BeastQuest.AppDir"
 DEB_DIR="$OUT_DIR/deb"
+RPM_DIR="$OUT_DIR/rpmbuild"
+RPM_ARCH="$ARCH"
 APPIMAGE="$OUT_DIR/BeastQuest-$VERSION-$ARCH.AppImage"
 DEB="$OUT_DIR/beastquest_${VERSION}_$DEB_ARCH.deb"
+RPM="$OUT_DIR/beastquest-$VERSION-1.$RPM_ARCH.rpm"
 AUDIT="$OUT_DIR/BeastQuest-$VERSION-linux.audit.txt"
 
 # What an earlier build left must not outlive a failed one.
 mkdir -p "$OUT_DIR"
-rm -rf "${STAGE_DIR:?}" "${APPDIR:?}" "${DEB_DIR:?}"
+rm -rf "${STAGE_DIR:?}" "${APPDIR:?}" "${DEB_DIR:?}" "${RPM_DIR:?}"
 rm -f "${OUT_DIR:?}"/*.partial "${OUT_DIR:?}"/*.AppImage "${OUT_DIR:?}"/*.deb \
-    "${OUT_DIR:?}"/*.sha256 "${OUT_DIR:?}"/*.audit.txt
+    "${OUT_DIR:?}"/*.rpm "${OUT_DIR:?}"/*.sha256 "${OUT_DIR:?}"/*.audit.txt
 mkdir -p "$STAGE_DIR"
 
 if [[ "$DO_BUILD" -eq 1 ]]; then
@@ -149,6 +152,17 @@ deb_package() {
     esac
 }
 
+# The RPM capability name for each linked library soname (works on Fedora, RHEL, openSUSE).
+rpm_dep() {
+    case "$1" in
+        libc.so.6|libm.so.6|libdl.so.2|libpthread.so.0|librt.so.1|ld-linux-*) ;;
+        libgcc_s.so.1|libstdc++.so.6|libasound.so.2|libudev.so.1|libssl.so.3|libcrypto.so.3|libfontconfig.so.1|libfreetype.so.6)
+            echo "$1()(64bit)"
+            ;;
+        *) die "a program is linked to $1, which no RPM capability is listed for" ;;
+    esac
+}
+
 LINKED="$(LC_ALL=C readelf -dW "$STAGE_DIR/$BIN_NAME" "$STAGE_DIR/$CLI_NAME" \
     | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p' | sort -u)"
 [[ -n "$LINKED" ]] || die "could not read which libraries the programs are linked to"
@@ -158,14 +172,21 @@ GLIBC="$(LC_ALL=C readelf -VW "$STAGE_DIR/$BIN_NAME" "$STAGE_DIR/$CLI_NAME" \
 # Loaded when the window opens rather than linked.
 PACKAGES=(libfontconfig1 libx11-6 libx11-xcb1 libxcursor1 libxi6 libxkbcommon0 libxkbcommon-x11-0
     libwayland-client0 libvulkan1)
+RPM_REQUIRES=("libc.so.6(GLIBC_$GLIBC)(64bit)" "libfontconfig.so.1()(64bit)" "libX11.so.6()(64bit)"
+    "libX11-xcb.so.1()(64bit)" "libXcursor.so.1()(64bit)" "libXi.so.6()(64bit)"
+    "libxkbcommon.so.0()(64bit)" "libxkbcommon-x11.so.0()(64bit)"
+    "libwayland-client.so.0()(64bit)" "libvulkan.so.1()(64bit)")
 while IFS= read -r library; do
     package="$(deb_package "$library")"
     [[ -z "$package" ]] || PACKAGES+=("$package")
+    cap="$(rpm_dep "$library")"
+    [[ -z "$cap" ]] || RPM_REQUIRES+=("$cap")
 done <<< "$LINKED"
 DEPENDS="libc6 (>= $GLIBC)"
 while IFS= read -r package; do
     DEPENDS+=", $package"
 done < <(printf '%s\n' "${PACKAGES[@]}" | LC_ALL=C sort -u)
+RPM_REQ_LIST="$(printf '%s\n' "${RPM_REQUIRES[@]}" | LC_ALL=C sort -u | paste -sd ', ' - | sed 's/,/, /g')"
 
 echo "==> Assembling BeastQuest $VERSION..."
 SHARE="$APPDIR/usr/share"
@@ -225,6 +246,53 @@ chmod -R u=rwX,go=rX "$DEB_DIR"
 find "$DEB_DIR" -exec touch -h -d "@$SOURCE_DATE_EPOCH" {} +
 dpkg-deb --root-owner-group -Zxz --build "$DEB_DIR" "$DEB.partial" >/dev/null
 
+echo "==> Packaging $(basename "$RPM")..."
+mkdir -p "$RPM_DIR"/{BUILD,RPMS,SOURCES,SPECS,SRPMS,BUILDROOT}
+RPM_FILES_LIST="$RPM_DIR/files.list"
+(cd "$APPDIR" && find usr -mindepth 1 \( -type f -o -type l \) | LC_ALL=C sort | sed 's|^|/|') > "$RPM_FILES_LIST"
+cat > "$RPM_DIR/SPECS/beastquest.spec" <<SPEC
+%global debug_package %{nil}
+%global _build_id_links none
+%global __strip /bin/true
+%global __os_install_post %{nil}
+%global _binary_payload w2.xzdio
+%global _source_payload w2.xzdio
+%global _rpmfilename %%{ARCH}/%%{NAME}-%%{VERSION}-%%{RELEASE}.%%{ARCH}.rpm
+
+Name: beastquest
+Version: $VERSION
+Release: 1
+Summary: AdventureQuest Worlds client with bots
+License: GPL-3.0-or-later
+URL: https://github.com/beastquest-dev/BeastQuest
+AutoReqProv: no
+Requires: $RPM_REQ_LIST
+Recommends: xdg-utils
+
+%description
+BeastQuest plays AdventureQuest Worlds in its own window, with no browser and
+no Flash Player. It opens several accounts in tabs, runs bots and scripts, and
+keeps saved accounts on this computer only.
+
+%install
+rm -rf %{buildroot}
+mkdir -p %{buildroot}
+cp -a "$APPDIR/usr" %{buildroot}/usr
+find %{buildroot} -exec touch -h -d "@$SOURCE_DATE_EPOCH" {} +
+
+%files -f $RPM_FILES_LIST
+%defattr(-,root,root,-)
+SPEC
+rpmbuild -bb --nodeps --target "$RPM_ARCH-linux" \
+    --define "_topdir $RPM_DIR" \
+    --define "_buildhost beastquest" \
+    --define "_clamp_mtime_to_source_date_epoch 1" \
+    --define "use_source_date_epoch_as_buildtime 1" \
+    "$RPM_DIR/SPECS/beastquest.spec" >/dev/null
+BUILT_RPM="$RPM_DIR/RPMS/$RPM_ARCH/beastquest-$VERSION-1.$RPM_ARCH.rpm"
+[[ -f "$BUILT_RPM" ]] || die "rpmbuild did not produce $BUILT_RPM"
+cp "$BUILT_RPM" "$RPM.partial"
+
 echo "==> Packaging $(basename "$APPIMAGE")..."
 RUNTIME="${BQ_APPIMAGE_RUNTIME:-$TARGET_DIR/appimage-runtime-$RUNTIME_RELEASE-$ARCH}"
 if [[ ! -f "$RUNTIME" ]]; then
@@ -245,16 +313,16 @@ mksquashfs "$APPDIR" "$OUT_DIR/squashfs.partial" -all-root -noappend -no-xattrs 
 cat "$RUNTIME" "$OUT_DIR/squashfs.partial" > "$APPIMAGE.partial"
 rm -f "$OUT_DIR/squashfs.partial"
 chmod 755 "$APPIMAGE.partial"
-chmod 644 "$DEB.partial"
+chmod 644 "$DEB.partial" "$RPM.partial"
 
 # A release build must pass the release audit before its packages get their real names.
 if [[ "$PROFILE" == "release" ]]; then
     bun scripts/personal-details.ts reminders || true
     if [[ "$WRITE_MANIFEST" -eq 1 ]]; then
-        bun scripts/audit-release.ts --write-manifest "$APPIMAGE.partial" "$DEB.partial"
+        bun scripts/audit-release.ts --write-manifest "$APPIMAGE.partial" "$DEB.partial" "$RPM.partial"
     fi
     echo "==> Auditing the packages..."
-    if ! bun scripts/audit-release.ts "$APPIMAGE.partial" "$DEB.partial" > "$AUDIT.partial"; then
+    if ! bun scripts/audit-release.ts "$APPIMAGE.partial" "$DEB.partial" "$RPM.partial" > "$AUDIT.partial"; then
         cat "$AUDIT.partial"
         rm -f "${OUT_DIR:?}"/*.partial
         die "the release audit failed; nothing was packaged"
@@ -267,7 +335,7 @@ if [[ "$PROFILE" == "release" ]]; then
     mv "$AUDIT.partial" "$AUDIT"
 fi
 echo "==> Ready in $OUT_DIR:"
-for package in "$APPIMAGE" "$DEB"; do
+for package in "$APPIMAGE" "$DEB" "$RPM"; do
     mv "$package.partial" "$package"
     name="$(basename "$package")"
     (cd "$OUT_DIR" && sha256sum "$name" > "$name.sha256")

@@ -7,7 +7,7 @@ use crate::theme::{Palette, Space, Type};
 use crate::tools::templates::Make;
 use grimlite_bot::script_library::chain::CHAIN_EXTENSION;
 use grimlite_bot::script_library::discovery::{Browse, Rating, Standings, load_ratings, ratings_path};
-use grimlite_bot::engine::run_record::{RunRecord, RunStore};
+use grimlite_bot::engine::run_record::{RunRecord, RunStore, bot_account_hash};
 use std::collections::BTreeSet;
 
 mod goal;
@@ -126,6 +126,8 @@ pub(crate) struct Farm {
     back: Vec<Page>,
     reading: Reading,
     evidence: Evidence,
+    /// Opaque hash of the character currently logged in on this tab.
+    account: Option<String>,
     /// Recent runs, then pinned scripts, rebuilt when what it depends on changes.
     shelf: Vec<home::Pick>,
     shelf_favorites: Option<BTreeSet<String>>,
@@ -153,6 +155,7 @@ impl Default for Farm {
             back: Vec::new(),
             reading: Reading::Wanted,
             evidence: Evidence::default(),
+            account: None,
             shelf: Vec::new(),
             shelf_favorites: None,
             stale: true,
@@ -411,8 +414,36 @@ impl ScriptsWindow {
         self.bot.runner.runs().store()
     }
 
+    /// Run records belonging strictly to the character currently logged in on this tab.
+    /// Legacy records without an account hash stay hidden, and logged-out tabs show none.
+    pub(super) fn active_account_runs(&self) -> Vec<RunRecord> {
+        let Some(account) = bot_account_hash(&self.bot) else {
+            return Vec::new();
+        };
+        self.farm
+            .evidence
+            .runs
+            .iter()
+            .filter(|r| r.account.as_deref() == Some(account.as_str()))
+            .cloned()
+            .collect()
+    }
+
+    /// Detects character login/switch/logout and invalidates per-account Farm state.
+    pub(super) fn sync_farm_account(&mut self) -> Option<String> {
+        let current = bot_account_hash(&self.bot);
+        if current != self.farm.account {
+            self.farm.account.clone_from(&current);
+            self.farm.stale = true;
+            self.farm.shelf_favorites = None;
+            self.farm.started = None;
+        }
+        current
+    }
+
     /// Reads the run history and the ratings on a thread, then orders the lists by them.
     pub(super) fn poll_evidence(&mut self, ctx: &Context) {
+        self.sync_farm_account();
         match &self.farm.reading {
             Reading::Wanted => {
                 let slot = Arc::new(Mutex::new(None));
@@ -445,7 +476,8 @@ impl ScriptsWindow {
         if self.farm.stale && let LoadState::Ready(lib) = &self.load {
             self.farm.stale = false;
             self.farm.shelf_favorites = None;
-            self.browser.standings = Standings::now(lib, &self.farm.evidence.ratings, &self.farm.evidence.runs);
+            let account_runs = self.active_account_runs();
+            self.browser.standings = Standings::now(lib, &self.farm.evidence.ratings, &account_runs);
             self.applied = None;
         }
     }

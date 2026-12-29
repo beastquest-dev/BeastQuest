@@ -34,8 +34,9 @@ impl ScriptsWindow {
         }
         let LoadState::Ready(lib) = &self.load else { return };
         let hidden = |i: usize| self.browser.catalog.guides[i].hidden();
+        let account_runs = self.active_account_runs();
         let mut shelf: Vec<Pick> = Vec::new();
-        for run in &self.farm.evidence.runs {
+        for run in &account_runs {
             if shelf.len() == SHELF - 2 {
                 break;
             }

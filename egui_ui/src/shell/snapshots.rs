@@ -608,7 +608,7 @@ mod tests {
                 let store = dir.join("runs");
                 let runs = grimlite_bot::engine::run_record::RunStore::new(store.clone());
                 for (n, name, outcome) in [(2, "GoldBot.gbot", "finished"), (1, "GoldBroken.cs", "error")] {
-                    runs.save(&farm::tests::record(n, name, outcome, "x"), std::time::SystemTime::now()).unwrap();
+                    runs.save(&farm::tests::record_for(Some("Testhero"), n, name, outcome, "x"), std::time::SystemTime::now()).unwrap();
                 }
                 let mut f = Fixture::new(true);
                 let mut scripts = ScriptsWindow::with_paths(f.bot.clone(), dir.clone(), dir.join("state.json"));

@@ -51,20 +51,31 @@ impl ScriptsWindow {
     /// Notices a run starting or ending, whoever started it.
     pub(in crate::tools::scripts) fn watch_run(&mut self, ctx: &Context) {
         self.maker_watch(ctx);
-        let now = self.bot.runner.runs().current().map(|r| r.run_id.clone());
+        let now = self.bot.runner.runs().current().map(|r| (r.run_id.clone(), r.kind));
         let watch = &mut self.farm.watch;
-        if now.as_deref() != watch.going.as_ref().map(|g| g.id.as_str()) {
+        let now_id = now.as_ref().map(|(id, _)| id.as_str());
+        if now_id != watch.going.as_ref().map(|g| g.id.as_str()) {
             if let Some(old) = watch.going.take() {
                 watch.ended = Some((old.id, Instant::now()));
             }
-            if let Some(id) = now {
+            if let Some((id, kind)) = now {
+                // If a .gbot/chain started directly outside Farm (e.g. from Bot Manager), remember it.
+                if matches!(kind, grimlite_bot::engine::run_record::RunKind::Gbot | grimlite_bot::engine::run_record::RunKind::QuestChain) {
+                    let loaded_name = self.bot.runner.loaded_name();
+                    let matches_file = matches!(&self.tab_last_script, Some(last_script::TabLastScript::File(f)) if
+                        f.format != ScriptFormat::SkuaCs
+                        && (f.title == loaded_name || f.path.file_name().is_some_and(|n| n.to_string_lossy() == loaded_name)));
+                    if !matches_file && self.bot.runner.has_commands() {
+                        self.tab_last_script = Some(last_script::TabLastScript::LoadedGbot);
+                    }
+                }
                 // A run id starts with its start time in milliseconds.
                 let started = id.split('-').next().and_then(|ms| ms.parse::<u64>().ok()).unwrap_or(0);
                 let ago = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_or(Duration::ZERO, |d| d.saturating_sub(Duration::from_millis(started)));
                 let state = &self.bot.state;
-                watch.going = Some(Going {
+                self.farm.watch.going = Some(Going {
                     id,
                     since: Instant::now().checked_sub(ago).unwrap_or_else(Instant::now),
                     base: (ago < Duration::from_secs(2)).then(|| (state.kill_count(), state.drop_count())),

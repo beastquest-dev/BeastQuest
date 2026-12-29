@@ -241,12 +241,41 @@ pub struct RunTotals {
     pub goal_need: Option<i64>,
 }
 
+/// Returns a stable, opaque 16-hex-char identifier for an account name so run history can be
+/// separated per account without storing login or character names on disk.
+pub fn account_hash(username: &str) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let normalized = username.trim().to_ascii_lowercase();
+    if normalized.is_empty() {
+        return None;
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(b"beastquest-account-v1:");
+    hasher.update(normalized.as_bytes());
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(16);
+    for byte in &digest[..8] {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{byte:02x}");
+    }
+    Some(out)
+}
+
+/// The opaque per-account identifier for the character currently logged in on `bot`, if any.
+pub fn bot_account_hash(bot: &crate::Bot) -> Option<String> {
+    account_hash(&bot.state.username_lower())
+}
+
 /// One finished (or refused) run, as saved and as `bot.stopped` carries it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunRecord {
     pub version: u32,
     pub run_id: String,
     pub origin: RunOrigin,
+    /// Opaque per-account hash saved locally so Farm can show each account's own recent scripts.
+    /// Stripped from `bot.stopped` wire events and absent on legacy records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
     /// The script's file or chain name, no folder; scrubbed.
     pub name: String,
     pub kind: RunKind,
@@ -264,11 +293,13 @@ pub struct RunRecord {
 
 impl RunRecord {
     /// The `bot.stopped` payload: the record and the fields that hold outside text.
+    /// Local-only account separation hash is intentionally omitted from wire events.
     pub fn stopped_payload(&self) -> Value {
         #[cfg(test)]
         build_count::note(&self.run_id);
         let mut v = serde_json::to_value(self).unwrap_or_else(|_| json!({}));
         if let Value::Object(m) = &mut v {
+            m.remove("account");
             m.insert("untrusted_paths".into(), json!(["/name", "/reason"]));
         }
         v
@@ -651,6 +682,8 @@ fn short_key(key: &str) -> Option<String> {
 pub struct RunStart {
     pub origin: RunOrigin,
     pub kind: RunKind,
+    /// Opaque account hash (`bot_account_hash(bot)`) for per-account Farm history.
+    pub account: Option<String>,
     /// The loaded script's name as the runner holds it (scrubbed before it leaves).
     pub name: String,
     pub approval_key: Option<String>,
@@ -678,6 +711,7 @@ pub struct ActiveRun {
     pub run_id: String,
     pub origin: RunOrigin,
     pub kind: RunKind,
+    account: Option<String>,
     name: String,
     approval: Option<String>,
     steps: Option<usize>,
@@ -703,6 +737,7 @@ impl ActiveRun {
             run_id: new_run_id(wall),
             origin: start.origin,
             kind: start.kind,
+            account: start.account,
             name: start.name,
             approval: start.approval_key.as_deref().and_then(short_key),
             steps: start.steps,
@@ -828,6 +863,7 @@ impl ActiveRun {
             version: RECORD_VERSION,
             run_id: self.run_id.clone(),
             origin: self.origin,
+            account: self.account.clone(),
             name: scrub.clean(&self.name, NAME_MAX),
             kind: self.kind,
             approval: self.approval.clone(),

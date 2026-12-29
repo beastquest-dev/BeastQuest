@@ -13,6 +13,7 @@
 
 mod discovery;
 pub(crate) mod farm;
+mod last_script;
 mod options;
 mod question;
 pub use options::{apply_chain_options, apply_gbot_options};
@@ -97,7 +98,15 @@ struct LibraryTrust {
 /// What waits for a read of the scripts folder. The read takes long enough to notice, so it is
 /// made on its own thread, and one start hands the same read to every step.
 enum AfterRead {
-    Review { title: String, path: PathBuf, report: ScriptReport, approval: skua::CsApproval, run: bool, open_options: bool },
+    Review {
+        title: String,
+        path: PathBuf,
+        report: ScriptReport,
+        approval: skua::CsApproval,
+        run: bool,
+        open_options: bool,
+        skip_options: bool,
+    },
     /// The owner approved with the trust box ticked.
     Trust { pending: PendingRun, answer: Answer },
     Start { path: PathBuf, record: CsRecord, permit_trade: bool },
@@ -140,6 +149,16 @@ struct PendingRun {
     /// The script is approved already and lost only its trading: it may run without it.
     run_untraded: bool,
 }
+
+/// A C# script restart requested by "Save and restart", waiting for the old run to stop.
+struct PendingCsRestart {
+    path: PathBuf,
+    record: CsRecord,
+    permit_trade: bool,
+    requested_at: Instant,
+}
+
+const CS_RESTART_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// What happens once the owner approves.
 enum AfterApproval {
@@ -188,6 +207,11 @@ pub struct ScriptsWindow {
     options_modal: Option<options::Modal>,
     local_options_path: PathBuf,
     local_options: options::SavedOptionsStore,
+    last_scripts_path: PathBuf,
+    last_scripts: last_script::LastScriptStore,
+    last_script_account: Option<String>,
+    tab_last_script: Option<last_script::TabLastScript>,
+    pending_restart: Option<PendingCsRestart>,
     local_has_options_cache: std::cell::RefCell<std::collections::BTreeMap<PathBuf, bool>>,
     cs_options_cache: std::collections::BTreeMap<(PathBuf, String), (bool, bool)>,
     local_detail: Option<LocalDetail>,
@@ -232,6 +256,13 @@ impl ScriptsWindow {
         };
         let local_options_path = options::SavedOptionsStore::path_for(&state_path);
         let local_options = options::SavedOptionsStore::load(&local_options_path);
+        let last_scripts_path = last_script::LastScriptStore::path_for(&state_path);
+        let last_scripts = last_script::LastScriptStore::load(&last_scripts_path);
+        let last_script_account = grimlite_bot::engine::run_record::bot_account_hash(&bot);
+        let tab_last_script = last_script_account
+            .as_deref()
+            .and_then(|h| last_scripts.get(h))
+            .map(last_script::TabLastScript::File);
         Self {
             chain_editor: ChainEditor::new(root.clone()),
             templates: TemplatesWindow::new(root.clone()),
@@ -261,6 +292,11 @@ impl ScriptsWindow {
             options_modal: None,
             local_options_path,
             local_options,
+            last_scripts_path,
+            last_scripts,
+            last_script_account,
+            tab_last_script,
+            pending_restart: None,
             local_has_options_cache: Default::default(),
             cs_options_cache: std::collections::BTreeMap::new(),
             local_detail: None,
@@ -416,6 +452,9 @@ impl ScriptsWindow {
     /// editors, and following the tab's run.
     pub fn background(&mut self, ctx: &Context) {
         self.last_ctx = Some(ctx.clone());
+        self.sync_last_script_account();
+        self.poll_folder_read();
+        self.poll_pending_restart(ctx);
         self.take_review_request();
         self.show_pending(ctx);
         self.show_options_modal(ctx);
@@ -657,7 +696,7 @@ impl ScriptsWindow {
                 (
                     format!("No scripts on {THIS_COMPUTER} yet"),
                     "Scripts are written by other players and kept in public repositories. You \
-                     choose which to download, and see each one's link and licence first.",
+                     choose which to download, and see each one's link and license first.",
                 )
             } else {
                 (
@@ -1326,14 +1365,18 @@ impl ScriptsWindow {
         let saved = self.local_options.get_for(&self.root, &path, &sha256).cloned();
         match options::local_form_for(&path, format, &raw, saved.as_ref()) {
             Ok(form) => {
-                let can_run = !skua::cs_running(&self.bot);
+                let edit_action = self.cs_edit_action(&path);
                 self.options_modal = Some(options::Modal::open_local(
                     title,
                     path,
                     raw,
                     sha256,
                     form,
-                    options::ModalMode::Edit { can_run },
+                    options::ModalMode::Edit(if edit_action == options::EditAction::Run {
+                        options::EditAction::Run
+                    } else {
+                        options::EditAction::None
+                    }),
                 ));
             }
             Err(e) => self.status = Some((false, e)),
@@ -1363,9 +1406,208 @@ impl ScriptsWindow {
         }
     }
 
+    fn sync_last_script_account(&mut self) {
+        let current = grimlite_bot::engine::run_record::bot_account_hash(&self.bot);
+        if current != self.last_script_account {
+            self.last_script_account.clone_from(&current);
+            self.tab_last_script = current
+                .as_deref()
+                .and_then(|h| self.last_scripts.get(h))
+                .map(last_script::TabLastScript::File);
+        }
+    }
+
+    fn remember_last_script(&mut self, title: String, path: PathBuf, format: ScriptFormat) {
+        if !last_script::LastScript::is_runnable(format) {
+            return;
+        }
+        let entry = last_script::LastScript { title, path, format };
+        self.tab_last_script = Some(last_script::TabLastScript::File(entry.clone()));
+        if let Some(account) = grimlite_bot::engine::run_record::bot_account_hash(&self.bot) {
+            self.last_script_account = Some(account.clone());
+            let _ = self.last_scripts.set(&account, entry, &self.last_scripts_path);
+        }
+    }
+
+    pub(crate) fn has_last_script(&self) -> bool {
+        match &self.tab_last_script {
+            Some(last_script::TabLastScript::File(f)) => f.path.is_file(),
+            Some(last_script::TabLastScript::LoadedGbot) => self.bot.runner.has_commands(),
+            None => false,
+        }
+    }
+
+    pub(crate) fn last_script_label(&self) -> Option<String> {
+        match &self.tab_last_script {
+            Some(last_script::TabLastScript::File(f)) if f.path.is_file() => {
+                Some(f.display_name())
+            }
+            Some(last_script::TabLastScript::LoadedGbot) if self.bot.runner.has_commands() => {
+                let name = self.bot.runner.loaded_name();
+                (!name.is_empty()).then_some(name)
+            }
+            _ => None,
+        }
+    }
+
+    /// Starts the tab's last used script (`.cs`, `.gbot`, or `.bqchain`) directly using saved
+    /// options, or falls back to the loaded `.gbot` commands.
+    pub(crate) fn run_last_script(&mut self) {
+        self.sync_last_script_account();
+        match self.tab_last_script.clone() {
+            Some(last_script::TabLastScript::File(last)) => {
+                if !last.path.is_file() {
+                    self.tab_last_script = None;
+                    if self.bot.runner.has_commands() {
+                        self.bot.start_bot();
+                    } else {
+                        self.status = Some((
+                            false,
+                            format!("Last script \"{}\" could not be found.", last.display_name()),
+                        ));
+                    }
+                    return;
+                }
+                match last.format {
+                    ScriptFormat::SkuaCs => self.review_cs_inner(last.title, last.path, true, false, true),
+                    ScriptFormat::Gbot | ScriptFormat::Chain => {
+                        let loaded = self.bot.runner.loaded_name();
+                        let matches_loaded = self.bot.runner.has_commands()
+                            && (loaded == last.title
+                                || last
+                                    .path
+                                    .file_name()
+                                    .is_some_and(|n| n.to_string_lossy() == loaded));
+                        if matches_loaded {
+                            self.bot.start_bot();
+                        } else {
+                            self.begin_run_direct(last.title, last.path);
+                        }
+                    }
+                    ScriptFormat::Lua => {
+                        if self.bot.runner.has_commands() {
+                            self.bot.start_bot();
+                        }
+                    }
+                }
+            }
+            Some(last_script::TabLastScript::LoadedGbot) | None => {
+                if self.bot.runner.has_commands() {
+                    self.bot.start_bot();
+                }
+            }
+        }
+    }
+
+    fn begin_run_direct(&mut self, title: String, path: PathBuf) {
+        let raw = match grimlite_bot::script_library::read_script(&path) {
+            Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+            Err(e) => {
+                self.status = Some((false, format!("Could not read {}: {e}", path.shown())));
+                return;
+            }
+        };
+        if skua::skua_run_status(&self.bot).is_some_and(|r| r.running) {
+            self.status = Some((false, "Not run: a C# script is running on this tab. Stop it first.".into()));
+            return;
+        }
+        let sha256 = sha256_hex(raw.as_bytes());
+        let is_chain = ScriptFormat::of_my_file(&path) == Some(ScriptFormat::Chain)
+            || path.extension().and_then(|e| e.to_str()) == Some("bqchain");
+        let report = if is_chain {
+            analyze_chain_text(&raw)
+        } else {
+            risk::analyze_gbot_from(&raw, &path)
+        };
+        if let Some(reason) = report.blocked_reason() {
+            self.status = Some((false, format!("Not run. {reason}")));
+            return;
+        }
+        self.refresh_permissions();
+        if !gate::may_run(&self.state, &report.approval_key) {
+            self.pending = Some(PendingRun {
+                title,
+                action: AfterApproval::Run(path),
+                raw,
+                sha256,
+                key: report.approval_key.clone(),
+                report,
+                code: None,
+                trust: None,
+                open_options: false,
+                run_untraded: false,
+            });
+            return;
+        }
+        let saved = self.local_options.get_for(&self.root, &path, &sha256).cloned();
+        self.requests.push(ScriptsRequest::Run {
+            path,
+            raw,
+            options: saved,
+        });
+    }
+
+    fn is_running_cs_script(&self, path: &std::path::Path) -> bool {
+        let Some(status) = skua::skua_run_status(&self.bot).filter(|s| s.running) else {
+            return false;
+        };
+        if let Some(running_path) = status.path.as_deref() {
+            if running_path == path {
+                return true;
+            }
+            if let (Ok(a), Ok(b)) = (std::fs::canonicalize(running_path), std::fs::canonicalize(path)) {
+                return a == b;
+            }
+            return false;
+        }
+        path.file_name().is_some_and(|n| n.to_string_lossy() == status.script)
+    }
+
+    fn cs_edit_action(&self, path: &std::path::Path) -> options::EditAction {
+        if !skua::cs_running(&self.bot) {
+            options::EditAction::Run
+        } else if self.is_running_cs_script(path) {
+            options::EditAction::Restart
+        } else {
+            options::EditAction::None
+        }
+    }
+
+    fn poll_pending_restart(&mut self, ctx: &Context) {
+        let Some(waiting) = &self.pending_restart else {
+            return;
+        };
+        if !skua::cs_running(&self.bot) {
+            let Some(waiting) = self.pending_restart.take() else {
+                return;
+            };
+            self.refresh_permissions();
+            let library = self.library_to_read(&waiting.record);
+            self.with_folder(
+                library,
+                AfterRead::Start {
+                    path: waiting.path,
+                    record: waiting.record,
+                    permit_trade: waiting.permit_trade,
+                },
+            );
+            return;
+        }
+        if waiting.requested_at.elapsed() > CS_RESTART_TIMEOUT {
+            self.pending_restart = None;
+            self.status = Some((
+                false,
+                "Saved options, but the running script did not stop in time to restart.".into(),
+            ));
+            return;
+        }
+        ctx.request_repaint_after(Duration::from_millis(100));
+    }
+
     /// The one way any page starts a script: through the review for its format.
     fn begin(&mut self, title: String, path: PathBuf, format: ScriptFormat) {
         self.farm.started = Some((title.clone(), path.clone(), format));
+        self.remember_last_script(title.clone(), path.clone(), format);
         match format {
             ScriptFormat::Gbot | ScriptFormat::Chain => self.begin_run(title, path),
             ScriptFormat::SkuaCs => self.begin_run_cs(title, path),
@@ -1544,6 +1786,17 @@ impl ScriptsWindow {
     }
 
     fn review_cs_for(&mut self, title: String, path: PathBuf, run: bool, open_options: bool) {
+        self.review_cs_inner(title, path, run, open_options, false);
+    }
+
+    fn review_cs_inner(
+        &mut self,
+        title: String,
+        path: PathBuf,
+        run: bool,
+        open_options: bool,
+        skip_options: bool,
+    ) {
         let (report, approval) = match skua::preview_cs(&path, &self.root) {
             Ok(v) => v,
             Err(e) => {
@@ -1563,7 +1816,10 @@ impl ScriptsWindow {
             CsCheck::Approved { .. } => None,
             _ => self.library_to_read(&record).or_else(offered),
         };
-        self.with_folder(library, AfterRead::Review { title, path, report, approval, run, open_options });
+        self.with_folder(
+            library,
+            AfterRead::Review { title, path, report, approval, run, open_options, skip_options },
+        );
     }
 
     /// The folder to read before starting this script: the one the owner trusted, when nothing
@@ -1614,8 +1870,8 @@ impl ScriptsWindow {
     fn after_read(&mut self, then: AfterRead, read: Option<LibraryRead>) {
         let read = read.as_ref();
         match then {
-            AfterRead::Review { title, path, report, approval, run, open_options } => {
-                self.show_review(title, path, report, approval, run, open_options, read);
+            AfterRead::Review { title, path, report, approval, run, open_options, skip_options } => {
+                self.show_review(title, path, report, approval, run, open_options, skip_options, read);
             }
             AfterRead::Trust { pending, answer } => self.approved(pending, answer, read),
             AfterRead::Start { path, record, permit_trade } => self.start_cs(path, &record, permit_trade, read),
@@ -1642,6 +1898,7 @@ impl ScriptsWindow {
         approval: skua::CsApproval,
         run: bool,
         open_options: bool,
+        skip_options: bool,
         read: Option<&LibraryRead>,
     ) {
         self.refresh_permissions();
@@ -1668,7 +1925,11 @@ impl ScriptsWindow {
                     if !self.save_state() { return; }
                 }
                 if run {
-                    self.start_cs_or_prompt_options(title, path, record, true, read);
+                    if skip_options {
+                        self.start_cs(path, &record, true, read);
+                    } else {
+                        self.start_cs_or_prompt_options(title, path, record, true, read);
+                    }
                 } else if open_options {
                     self.open_cs_options_modal(title, path, record);
                 } else {
@@ -1735,7 +1996,7 @@ impl ScriptsWindow {
             return;
         }
         let ctx = self.last_ctx.clone().unwrap_or_default();
-        let can_run = !skua::cs_running(&self.bot);
+        let action = self.cs_edit_action(&path);
         self.options_modal = Some(options::Modal::start_cs(
             &ctx,
             &self.bot,
@@ -1743,22 +2004,43 @@ impl ScriptsWindow {
             path,
             record,
             true,
-            options::ModalMode::Edit { can_run },
+            options::ModalMode::Edit(action),
         ));
     }
 
     fn show_options_modal(&mut self, ctx: &Context) {
-        let Some(modal) = &mut self.options_modal else {
+        let updated_mode = match self.options_modal.as_ref() {
+            Some(modal) if matches!(modal.mode, options::ModalMode::Edit(_)) => {
+                let new_action = match &modal.target {
+                    options::ModalTarget::Cs { path, .. } => self.cs_edit_action(path),
+                    options::ModalTarget::Local { .. } => {
+                        if !skua::cs_running(&self.bot) {
+                            options::EditAction::Run
+                        } else {
+                            options::EditAction::None
+                        }
+                    }
+                };
+                Some(options::ModalMode::Edit(new_action))
+            }
+            Some(_) => None,
+            None => return,
+        };
+        let Some(ref mut modal) = self.options_modal else {
             return;
         };
+        if let Some(m) = updated_mode {
+            modal.mode = m;
+        }
         let mode = modal.mode;
-        match modal.show(
+        let outcome = modal.show(
             ctx,
             &self.bot,
             &self.root,
             &mut self.local_options,
             &self.local_options_path,
-        ) {
+        );
+        match outcome {
             options::ModalOutcome::Open => {}
             options::ModalOutcome::Close => {
                 self.options_modal = None;
@@ -1785,6 +2067,31 @@ impl ScriptsWindow {
                 self.refresh_permissions();
                 let library = self.library_to_read(&record);
                 self.with_folder(library, AfterRead::Start { path, record, permit_trade });
+            }
+            options::ModalOutcome::RestartCs {
+                path,
+                record,
+                permit_trade,
+                has_options,
+            } => {
+                self.options_modal = None;
+                self.cs_options_cache
+                    .insert((path.clone(), record.key.clone()), (has_options, true));
+                self.options.clear_form();
+                let stopped = skua::stop_skua_script(&self.bot, "Restarting with saved options");
+                if stopped {
+                    self.status = Some((true, "Restarting script with saved options...".into()));
+                    self.pending_restart = Some(PendingCsRestart {
+                        path,
+                        record,
+                        permit_trade,
+                        requested_at: Instant::now(),
+                    });
+                } else {
+                    self.refresh_permissions();
+                    let library = self.library_to_read(&record);
+                    self.with_folder(library, AfterRead::Start { path, record, permit_trade });
+                }
             }
             options::ModalOutcome::SavedCs {
                 path,
@@ -1826,10 +2133,23 @@ impl ScriptsWindow {
 
     fn start_cs(&mut self, path: PathBuf, record: &CsRecord, permit_trade: bool, read: Option<&LibraryRead>) {
         self.refresh_permissions();
-        let Some(start) = self.cs_start(path, record, permit_trade, read) else {
+        let Some(start) = self.cs_start(path.clone(), record, permit_trade, read) else {
             self.status = Some((false, "Approval changed. Review this script again.".into()));
             return;
         };
+        let title = self
+            .tab_last_script
+            .as_ref()
+            .and_then(|last| match last {
+                last_script::TabLastScript::File(f) if f.path == path => Some(f.title.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| {
+                path.file_stem()
+                    .or_else(|| path.file_name())
+                    .map_or_else(|| path.shown().to_string(), |s| s.to_string_lossy().into_owned())
+            });
+        self.remember_last_script(title, path, ScriptFormat::SkuaCs);
         self.status = Some(match skua::start_skua_script(&self.bot, &start) {
             Ok(msg) => (true, msg),
             Err(e) => (false, e),
@@ -3819,6 +4139,30 @@ impl ScriptsWindow {
     pub(crate) fn is_loading(&self) -> bool {
         self.open && matches!(self.load, LoadState::NotStarted | LoadState::Loading(_))
     }
+
+    pub(crate) fn remember_test_script(&mut self, title: String, path: PathBuf, format: ScriptFormat) {
+        self.remember_last_script(title, path, format);
+    }
+
+    pub(crate) fn queue_test_restart(&mut self, path: PathBuf, record: CsRecord) {
+        let stopped = skua::stop_skua_script(&self.bot, "Restarting with saved options");
+        if stopped {
+            self.pending_restart = Some(PendingCsRestart {
+                path,
+                record,
+                permit_trade: true,
+                requested_at: Instant::now(),
+            });
+        }
+    }
+
+    pub(crate) fn has_pending_restart(&self) -> bool {
+        self.pending_restart.is_some()
+    }
+
+    pub(crate) fn test_status(&self) -> Option<&(bool, String)> {
+        self.status.as_ref()
+    }
 }
 
 #[cfg(test)]
@@ -3837,5 +4181,51 @@ mod relogin_box_tests {
         let run = skua::SkuaRelogin { path: a.clone(), on: false, open: false };
         assert_eq!(relogin_box(&ticked, &a, Some(&run)), (false, false));
         assert_eq!(relogin_box(&ticked, &b, Some(&run)), (false, true));
+    }
+
+    #[test]
+    fn last_script_persists_per_account_across_windows() {
+        let dir = std::env::temp_dir().join(format!("bq-scripts-last-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let state_path = dir.join("scripts.json");
+        let cs_path = dir.join("Farm.cs");
+        let gbot_path = dir.join("Gold.gbot");
+        std::fs::write(&cs_path, "// cs").unwrap();
+        std::fs::write(&gbot_path, "{}").unwrap();
+
+        let bot_a = Bot::new();
+        bot_a.state.update_player(grimlite_bot::state::PlayerSnapshot {
+            logged_in: true,
+            username: "Alice".into(),
+            ..Default::default()
+        });
+        let mut w_a = ScriptsWindow::with_paths(bot_a.clone(), dir.clone(), state_path.clone());
+        w_a.remember_last_script("Farm One".into(), cs_path.clone(), ScriptFormat::SkuaCs);
+        assert!(w_a.has_last_script());
+        assert_eq!(w_a.last_script_label().as_deref(), Some("Farm One"));
+
+        // Different account on a second window must NOT see Alice's last script.
+        let bot_b = Bot::new();
+        bot_b.state.update_player(grimlite_bot::state::PlayerSnapshot {
+            logged_in: true,
+            username: "Bob".into(),
+            ..Default::default()
+        });
+        let mut w_b = ScriptsWindow::with_paths(bot_b.clone(), dir.clone(), state_path.clone());
+        assert!(!w_b.has_last_script());
+        w_b.remember_last_script("Gold Bot".into(), gbot_path.clone(), ScriptFormat::Gbot);
+
+        // Fresh window logged in as Alice restores Farm One.
+        let w_a2 = ScriptsWindow::with_paths(bot_a, dir.clone(), state_path.clone());
+        assert!(w_a2.has_last_script());
+        assert_eq!(w_a2.last_script_label().as_deref(), Some("Farm One"));
+
+        // Fresh window logged in as Bob restores Gold Bot.
+        let w_b2 = ScriptsWindow::with_paths(bot_b, dir.clone(), state_path);
+        assert!(w_b2.has_last_script());
+        assert_eq!(w_b2.last_script_label().as_deref(), Some("Gold Bot"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

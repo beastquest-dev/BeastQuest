@@ -48,16 +48,23 @@ fn stamp(secs: u64) -> String {
 }
 
 /// `n` orders the runs, newest highest. The id carries the time, and old runs are cleared away.
-pub(crate) fn record(n: u64, name: &str, outcome: &str, reason: &str) -> RunRecord {
+pub(crate) fn record_for(account: Option<&str>, n: u64, name: &str, outcome: &str, reason: &str) -> RunRecord {
     let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
     // Half a minute off the full minute, so the pictures always say 12 min ago.
     let ended = ms / 1_000 - 750;
+    let hash = account.and_then(grimlite_bot::engine::run_record::account_hash);
     serde_json::from_value(serde_json::json!({
-        "version": 1, "run_id": format!("{:013}-{n:08x}", ms - 60_000 + n * 1_000), "origin": "owner", "name": name,
+        "version": 1, "run_id": format!("{:013}-{n:08x}", ms - 60_000 + n * 1_000), "origin": "owner",
+        "account": hash, "name": name,
         "kind": "skua_cs", "approval": null, "started_at": stamp(ended - 478), "ended_at": stamp(ended),
         "duration_s": 478, "outcome": outcome, "reason": reason,
         "totals": {"kills": 0, "drops": 0, "deaths": 0, "relogs": 0, "recoveries": 0, "goal_have": null, "goal_need": null},
     })).unwrap()
+}
+
+/// `n` orders the runs, newest highest. The id carries the time, and old runs are cleared away.
+pub(crate) fn record(n: u64, name: &str, outcome: &str, reason: &str) -> RunRecord {
+    record_for(Some("Hero"), n, name, outcome, reason)
 }
 
 /// The Farm window on its own, over a made-up library and run history.
@@ -79,6 +86,11 @@ impl Window {
             RunStore::new(store.clone()).save(run, std::time::SystemTime::now()).unwrap();
         }
         let bot = Bot::new();
+        bot.state.update_player(grimlite_bot::state::PlayerSnapshot {
+            logged_in: true,
+            username: "Hero".into(),
+            ..Default::default()
+        });
         let mut scripts = ScriptsWindow::with_paths(bot.clone(), dir.clone(), dir.join("state.json"));
         scripts.farm.test_store = Some(store);
         scripts.templates = TemplatesWindow::with_data_dir(dir.clone(), dir.join("no-data"));
@@ -207,7 +219,10 @@ fn nothing_is_recommended_without_evidence() {
 #[test]
 fn home_asks_one_question_and_offers_the_last_run() {
     let mut w = Window::new("home", &[record(2, "GoldBot.gbot", "finished", ""), record(1, "CoreBots.cs", "error", "x")]);
-    assert!(w.shows("Ran 12 min ago") && w.shows("Gold Bot") && w.shows("Run again"));
+    // Logged out: neither player stats nor account run history are shown.
+    w.bot.state.update_player(grimlite_bot::state::PlayerSnapshot::default());
+    w.frames(3);
+    assert!(!w.shows("Run again"), "{:?}", w.texts);
     for row in ["Levels", "Gold", "Class points", "Reputation", "An item", "Quests and story", "More", "Bot Maker", "Search all"] {
         assert!(w.top_of(row).is_some(), "no {row}: {:?}", w.texts);
     }
@@ -222,12 +237,14 @@ fn home_asks_one_question_and_offers_the_last_run() {
     {
         let mut p = w.bot.state.player.write();
         p.logged_in = true;
+        p.username = "Hero".into();
         p.level = 13;
         p.gold = 41_200;
         p.class_name = "Warrior".into();
         p.class_rank = 4;
     }
     w.frames(3);
+    assert!(w.shows("Ran 12 min ago") && w.shows("Gold Bot") && w.shows("Run again"), "{:?}", w.texts);
     assert!(w.shows("You are 13") && w.shows("You have 41,200") && w.shows("Warrior, rank 4"), "{:?}", w.texts);
 }
 
@@ -714,4 +731,41 @@ fn maker_clicking_a_sentence_opens_its_editor_before_the_next_step() {
     assert!(w.top_of("Change this step").unwrap() < w.top_of("Merge Assault Pack").unwrap());
     w.click("Done");
     assert!(!w.shows("Change this step"));
+}
+
+#[test]
+fn recent_scripts_and_run_again_are_isolated_per_account_and_hide_legacy_runs() {
+    let runs = [
+        record_for(Some("Alice"), 3, "GoldOne.cs", "finished", ""),
+        record_for(Some("Bob"), 2, "GoldTwo.cs", "finished", ""),
+        record_for(None, 1, "GoldBot.gbot", "finished", ""),
+    ];
+    let mut w = Window::new("per-account", &runs);
+    // "Hero" has no runs of its own and must NOT see Alice's, Bob's, or legacy untagged runs.
+    assert!(!w.shows("Run again"), "untagged/other-account runs leaked: {:?}", w.texts);
+
+    // Log in as Alice: sees only GoldOne.cs.
+    w.bot.state.update_player(grimlite_bot::state::PlayerSnapshot {
+        logged_in: true,
+        username: "Alice".into(),
+        ..Default::default()
+    });
+    w.frames(4);
+    assert!(w.shows("Run again") && w.shows("Gold One"), "{:?}", w.texts);
+    assert!(!w.shows("Gold Two") && !w.shows("Gold Bot"), "{:?}", w.texts);
+
+    // Switch to Bob: sees only GoldTwo.cs.
+    w.bot.state.update_player(grimlite_bot::state::PlayerSnapshot {
+        logged_in: true,
+        username: "Bob".into(),
+        ..Default::default()
+    });
+    w.frames(4);
+    assert!(w.shows("Run again") && w.shows("Gold Two"), "{:?}", w.texts);
+    assert!(!w.shows("Gold One") && !w.shows("Gold Bot"), "{:?}", w.texts);
+
+    // Log out: nothing shown.
+    w.bot.state.update_player(grimlite_bot::state::PlayerSnapshot::default());
+    w.frames(4);
+    assert!(!w.shows("Run again"), "logged-out tab must not show recent runs: {:?}", w.texts);
 }

@@ -1298,6 +1298,9 @@ impl GrimliteUi {
     /// The tool windows and overlays (docked or floating), after the bars.
     pub(crate) fn show_windows(&mut self, ctx: &Context) {
         let hotkey_effects = self.tools.show(ctx);
+        if hotkey_effects.toggle_bot {
+            self.toggle_tab_bot(true);
+        }
         if hotkey_effects.toggle_bot_manager {
             self.show_bot_manager = !self.show_bot_manager;
         }
@@ -1509,7 +1512,25 @@ impl GrimliteUi {
         }
     }
 
-    fn show_nav_bot_toggles(&self, ui: &mut Ui, qa_h: f32) {
+    fn toggle_tab_bot(&mut self, from_hotkey: bool) {
+        use grimlite_bot::script_library::skua;
+        if skua::cs_running(&self.bot) {
+            let reason = if from_hotkey {
+                "Start / Stop hotkey was pressed on this tab"
+            } else {
+                "Stop was pressed on this tab"
+            };
+            skua::stop_skua_script(&self.bot, reason);
+        } else if self.bot.runner.is_running() {
+            self.bot.stop_bot();
+        } else if self.tools.scripts.has_last_script() {
+            self.tools.scripts.run_last_script();
+        } else if self.bot.runner.has_commands() {
+            self.bot.start_bot();
+        }
+    }
+
+    fn show_nav_bot_toggles(&mut self, ui: &mut Ui, qa_h: f32) {
         let rtl = ui.layout().main_dir() == egui::Direction::RightToLeft;
         let order = if rtl { [false, true] } else { [true, false] };
         for is_bot in order {
@@ -1518,31 +1539,29 @@ impl GrimliteUi {
                 let cs_running = skua::cs_running(&self.bot);
                 let bot_running = cs_running || self.bot.runner.is_running();
                 let has_cmds = self.bot.runner.has_commands();
+                let has_last = self.tools.scripts.has_last_script();
+                let hover = if bot_running {
+                    "Stop the running script".to_owned()
+                } else if let Some(name) = self.tools.scripts.last_script_label() {
+                    format!("Start {name}")
+                } else if has_cmds {
+                    "Start the script loaded in Farm".to_owned()
+                } else {
+                    "Nothing to run yet: pick a script or make one in Farm".to_owned()
+                };
                 if theme::compact_toggle_pill(
                     ui,
                     bot_running,
-                    bot_running || has_cmds,
+                    bot_running || has_cmds || has_last,
                     "Run Bot",
                     if cs_running { "Stop Skua" } else { "Running" },
                     true,
                     qa_h,
                 )
-                .on_hover_text(if bot_running {
-                    "Stop the running script"
-                } else if has_cmds {
-                    "Start the script loaded in Farm"
-                } else {
-                    "Nothing to run yet: pick a script or make one in Farm"
-                })
+                .on_hover_text(hover)
                 .clicked()
                 {
-                    if cs_running {
-                        skua::stop_skua_script(&self.bot, "Stop was pressed on this tab");
-                    } else if bot_running {
-                        self.bot.stop_bot();
-                    } else {
-                        self.bot.start_bot();
-                    }
+                    self.toggle_tab_bot(false);
                 }
                 if !cs_running {
                     tools::progress_view::compact(ui, &self.bot);

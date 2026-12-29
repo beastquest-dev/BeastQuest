@@ -163,14 +163,14 @@ pub const CHAPTERS: &[Chapter] = &[
     Chapter {
         id: "script-library",
         title: "Getting the script library",
-        will_do: "Nothing downloads by itself. You open Farm, press Search all, then Download the script library, read each source's link and licence, then decide whether to press Download.",
-        intro_new: this_computer!("BeastQuest comes with no bots. Other players write them and keep them in public GitHub repositories. The Get scripts window lists those sources with what each holds and its licence. A source downloads only when you press its Download button: through your proxy if you set one, otherwise straight from ", " to GitHub."),
-        intro_switching: "No bot pack ships with the app. Pick a source in Get scripts, check its licence, press Download. With a proxy set it goes only through the proxy. A script starts as soon as you press Run, and it can buy, sell, trade and bank. Its page in Farm lists its steps and risks.",
+        will_do: "Nothing downloads by itself. You open Farm, press Search all, then Download the script library, read each source's link and license, then decide whether to press Download.",
+        intro_new: this_computer!("BeastQuest comes with no bots. Other players write them and keep them in public GitHub repositories. The Get scripts window lists those sources with what each holds and its license. A source downloads only when you press its Download button: through your proxy if you set one, otherwise straight from ", " to GitHub."),
+        intro_switching: "No bot pack ships with the app. Pick a source in Get scripts, check its license, press Download. With a proxy set it goes only through the proxy. A script starts as soon as you press Run, and it can buy, sell, trade and bank. Its page in Farm lists its steps and risks.",
         available: true,
         show_tool: Some("grimlite_bot_manager"),
         items: &[
             seen("open", "Open Farm", |s| s.tool("grimlite_bot_manager")),
-            choose("licence", "In Get scripts, read a source's link and licence", "I read it"),
+            choose("licence", "In Get scripts, read a source's link and license", "I read it"),
             choose("decide", "Press Download on a source, or decide not to", "Done"),
         ],
     },

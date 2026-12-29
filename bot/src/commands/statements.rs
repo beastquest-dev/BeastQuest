@@ -621,6 +621,7 @@ mod tests {
         let start = || RunStart {
             origin: RunOrigin::Owner,
             kind: RunKind::Gbot,
+            account: None,
             name: "rep.gbot".into(),
             approval_key: None,
             steps: None,

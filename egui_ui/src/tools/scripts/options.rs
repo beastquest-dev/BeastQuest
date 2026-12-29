@@ -417,9 +417,16 @@ pub(super) enum ModalTarget {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum EditAction {
+    None,
+    Run,
+    Restart,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum ModalMode {
     BeforeRun,
-    Edit { can_run: bool },
+    Edit(EditAction),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -427,6 +434,7 @@ enum PendingSave {
     None,
     SaveOnly,
     SaveAndRun,
+    SaveAndRestart,
 }
 
 pub(super) struct Modal {
@@ -447,6 +455,12 @@ pub(super) enum ModalOutcome {
         record: CsRecord,
         permit_trade: bool,
         saved_now: bool,
+        has_options: bool,
+    },
+    RestartCs {
+        path: PathBuf,
+        record: CsRecord,
+        permit_trade: bool,
         has_options: bool,
     },
     RunLocal {
@@ -572,6 +586,14 @@ impl Modal {
                                     has_options,
                                 };
                             }
+                            if saving == PendingSave::SaveAndRestart {
+                                return ModalOutcome::RestartCs {
+                                    path: path.clone(),
+                                    record: record.clone(),
+                                    permit_trade: *permit_trade,
+                                    has_options,
+                                };
+                            }
                             self.form = Some(form);
                             self.message = Some(Ok("Options saved.".into()));
                             outcome = ModalOutcome::SavedCs {
@@ -665,6 +687,9 @@ impl Modal {
                             None if self.mode == ModalMode::BeforeRun => {
                                 ui.label("Set options before starting, or run with defaults.")
                             }
+                            None if self.mode == ModalMode::Edit(EditAction::Restart) => {
+                                ui.label("Save and restart applies changes right away. Save applies from the next run.")
+                            }
                             None => ui.label("Saved options apply from the next run."),
                         };
                         ui.add_space(theme::Space::SM);
@@ -696,16 +721,31 @@ impl Modal {
                                         close = true;
                                     }
                                 }
-                                ModalMode::Edit { can_run } => {
-                                    if can_run
-                                        && theme::primary_button(
-                                            ui,
-                                            "Save and run",
-                                            [116.0, theme::Space::CONTROL_H_COMPACT],
-                                        )
-                                        .clicked()
-                                    {
-                                        save_action = Some((PendingSave::SaveAndRun, values(form)));
+                                ModalMode::Edit(action) => {
+                                    match action {
+                                        EditAction::Run => {
+                                            if theme::primary_button(
+                                                ui,
+                                                "Save and run",
+                                                [116.0, theme::Space::CONTROL_H_COMPACT],
+                                            )
+                                            .clicked()
+                                            {
+                                                save_action = Some((PendingSave::SaveAndRun, values(form)));
+                                            }
+                                        }
+                                        EditAction::Restart => {
+                                            if theme::primary_button(
+                                                ui,
+                                                "Save and restart",
+                                                [144.0, theme::Space::CONTROL_H_COMPACT],
+                                            )
+                                            .clicked()
+                                            {
+                                                save_action = Some((PendingSave::SaveAndRestart, values(form)));
+                                            }
+                                        }
+                                        EditAction::None => {}
                                     }
                                     if ui.button("Save").clicked() {
                                         save_action = Some((PendingSave::SaveOnly, values(form)));
@@ -2257,5 +2297,89 @@ mod tests {
         // Nothing is applied, so the script runs exactly as written.
         assert!(matches!(&h2.state().2, Some(ModalOutcome::RunLocal { options: None, .. })));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn options_modal_shows_save_and_restart_only_for_running_cs_script() {
+        let dir = std::env::temp_dir().join(format!("bq-opts-restart-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store_path = dir.join("script-options.json");
+        let script = dir.join("Farm.cs");
+        std::fs::write(&script, "// cs").unwrap();
+        let bot = Bot::new();
+
+        let make_form = || OptionsForm {
+            storage: "Farm".into(),
+            preconfigure: false,
+            saved: true,
+            options: vec![OptionField {
+                group: "Options".into(),
+                name: "qty".into(),
+                display_name: "Count".into(),
+                description: "Target count".into(),
+                kind: OptionKind::Int,
+                enum_values: Vec::new(),
+                default: "1".into(),
+                value: "10".into(),
+            }],
+        };
+
+        let make_record = || CsRecord {
+            key: "a".repeat(64),
+            main_sha256: "a".repeat(64),
+            includes: Vec::new(),
+            risks: BTreeMap::new(),
+            library: None,
+        };
+
+        let build = |action: EditAction| {
+            let modal = Modal {
+                title: "Farm".into(),
+                target: ModalTarget::Cs {
+                    path: script.clone(),
+                    record: make_record(),
+                    permit_trade: true,
+                },
+                mode: ModalMode::Edit(action),
+                form: Some(make_form()),
+                job: None,
+                saving: PendingSave::None,
+                message: None,
+            };
+            egui_kittest::Harness::builder()
+                .with_size(egui::vec2(640.0, 480.0))
+                .build_ui_state(
+                    |ui, (modal, store): &mut (Option<Modal>, SavedOptionsStore)| {
+                        if let Some(m) = modal {
+                            let _ = m.show(ui.ctx(), &bot, &dir, store, &store_path);
+                        }
+                    },
+                    (Some(modal), SavedOptionsStore::default()),
+                )
+        };
+
+        // Running this script: show "Save and restart" alongside "Save".
+        let mut h_restart = build(EditAction::Restart);
+        h_restart.run_steps(2);
+        h_restart.get_by_label("Save and restart");
+        h_restart.get_by_label("Save");
+        assert!(h_restart.query_by_label("Save and run").is_none());
+
+        // Another script running: show "Save", hide both "Save and restart" and "Save and run".
+        let mut h_none = build(EditAction::None);
+        h_none.run_steps(2);
+        h_none.get_by_label("Save");
+        assert!(h_none.query_by_label("Save and restart").is_none());
+        assert!(h_none.query_by_label("Save and run").is_none());
+
+        // Idle: show "Save and run" alongside "Save".
+        let mut h_run = build(EditAction::Run);
+        h_run.run_steps(2);
+        h_run.get_by_label("Save and run");
+        h_run.get_by_label("Save");
+        assert!(h_run.query_by_label("Save and restart").is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

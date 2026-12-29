@@ -2188,7 +2188,7 @@ fn a_typed_answer_is_never_logged_or_published() {
     let dir = scratch_dir();
     bot.runner.runs().set_dir(Some(dir.clone()));
     let record = begin_cs_record(&bot, RunStart {
-        origin: RunOrigin::Owner, kind: RunKind::SkuaCs, name: "Ask.cs".into(),
+        origin: RunOrigin::Owner, kind: RunKind::SkuaCs, account: None, name: "Ask.cs".into(),
         approval_key: None, steps: None, kills: 0, drops: 0, scrub: Scrubber::for_bot(&bot),
     });
     let panel = {

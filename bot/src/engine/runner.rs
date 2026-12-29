@@ -583,6 +583,7 @@ impl BotRunner {
         let start = RunStart {
             origin,
             kind: if self.plan.read().is_some() { RunKind::QuestChain } else { RunKind::Gbot },
+            account: crate::engine::run_record::bot_account_hash(bot),
             name: self.loaded_name(),
             approval_key: approval_key.map(str::to_string),
             steps: Some(self.command_count()),
@@ -657,6 +658,7 @@ impl BotRunner {
             RunStart {
                 origin,
                 kind: if plan.is_some() { RunKind::QuestChain } else { RunKind::Gbot },
+                account: crate::engine::run_record::bot_account_hash(&bot),
                 name: name.clone(),
                 approval_key: grant.key().map(str::to_string),
                 steps: Some(config.commands.len()),

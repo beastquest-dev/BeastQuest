@@ -27,7 +27,7 @@ Checksums, updates and building from source are in [docs/INSTALL.md](docs/INSTAL
 
 ### Linux
 
-For Ubuntu 22.04 or newer and similar systems (64-bit Intel and AMD). Download the `.deb` or the AppImage from [Releases](https://github.com/beastquest-dev/BeastQuest/releases), then follow [docs/LINUX.md](docs/LINUX.md). C# scripts there also need the .NET 10 runtime and Linux 6.2 or newer. This is the first Linux version.
+For Ubuntu 22.04 or newer, Fedora, and similar systems (64-bit Intel and AMD). Download the `.deb`, the `.rpm`, or the AppImage from [Releases](https://github.com/beastquest-dev/BeastQuest/releases), then follow [docs/LINUX.md](docs/LINUX.md). C# scripts there also need the .NET 10 runtime and Linux 6.2 or newer. This is the first Linux version.
 
 ## Minimum Mac
 

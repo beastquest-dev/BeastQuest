@@ -124,6 +124,7 @@ struct HotkeyBinding {
 /// UI-level window toggles requested by triggered hotkeys.
 #[derive(Default)]
 pub struct HotkeyEffects {
+    pub toggle_bot: bool,
     pub toggle_bot_manager: bool,
     pub toggle_maid: bool,
     pub toggle_travels: bool,
@@ -183,11 +184,7 @@ impl HotkeysWindow {
             if pressed_root || pressed_child {
                 match b.action {
                     HotkeyAction::ToggleBot => {
-                        if self.bot.runner.is_running() {
-                            self.bot.stop_bot();
-                        } else {
-                            self.bot.start_bot();
-                        }
+                        effects.toggle_bot = true;
                     }
                     HotkeyAction::ToggleAutoAttack => {
                         self.bot.auto_attack.toggle(self.bot.clone());

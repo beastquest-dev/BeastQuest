@@ -207,6 +207,8 @@ pub struct SkuaStart {
 pub struct SkuaRunStatus {
     /// File name of the script.
     pub script: String,
+    /// Full path of the script file, when known by the launcher.
+    pub path: Option<PathBuf>,
     pub running: bool,
     /// The last lines of the run's log, in plain words, oldest first.
     pub lines: Vec<String>,
