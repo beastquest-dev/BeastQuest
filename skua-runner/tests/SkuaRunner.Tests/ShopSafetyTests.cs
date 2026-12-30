@@ -53,7 +53,7 @@ public sealed class ShopSafetyTests
         Assert.Equal(7, args["item_id"]!.GetValue<int>());
         Assert.Equal(102, args["shop_item_id"]!.GetValue<int>());
         Assert.Equal(3, args["qty"]!.GetValue<int>());
-        Assert.False(args.ContainsKey("item"));
+        Assert.Equal("Ore", args["item"]!.GetValue<string>());
     }
 
     [Fact]

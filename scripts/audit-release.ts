@@ -308,6 +308,9 @@ export const HOST_ALLOWLIST: Readonly<Record<string, string>> = {
   // until the new run is read and listed (and the old one removed).
   "www.aq.comaqwwiki.wikidot.com": `${ADJACENT}www.aq.com + aqwwiki.wikidot.com (the Help menu's links)`,
   "aqwwiki.wikidot.combeastquestcheck": `${ADJACENT}aqwwiki.wikidot.com + "BeastQuest", "Check for new versions"`,
+  "aqwwiki.wikidot.comcheck": `${ADJACENT}aqwwiki.wikidot.com + "Check for new versions" (1.2.1 macOS string packing)`,
+  "updiscord.comdiscordapp.com": `${ADJACENT}"up" + discord.com + discordapp.com (1.2.1 macOS string packing)`,
+  "eload.github.com": `${ADJACENT}"eload" + github.com (1.2.1 Linux string packing)`,
   "ipv6.icanhazip.comstruct": `${ADJACENT}ipv6.icanhazip.com + "struct"`,
   // Contacted in normal use.
   "game.aq.com": "contacted: the game itself (version file, game movie and art), from Artix Entertainment",

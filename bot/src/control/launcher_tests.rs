@@ -1948,6 +1948,9 @@ struct Server {
     /// the game leaves.
     logout: Mutex<(&'static str, bool)>,
     calls: Mutex<Vec<String>>,
+    /// When set, the AC balance a loaded login shows. Logged out, the game reads 0 and not loaded,
+    /// as `StateReader` does.
+    coins: Mutex<Option<i64>>,
 }
 
 impl Server {
@@ -1962,7 +1965,19 @@ impl Server {
         if on {
             p.username = self.who.lock().clone();
         }
+        if let Some(coins) = *self.coins.lock() {
+            p.loaded = on;
+            p.coins = if on { coins } else { 0 };
+        }
         bot.state.update_player(p);
+    }
+
+    /// The balance changes in the game while it is logged in and loaded.
+    fn set_coins(&self, coins: i64) {
+        *self.coins.lock() = Some(coins);
+        if let Some(bot) = self.bot.upgrade() {
+            bot.state.update_player(PlayerSnapshot { loaded: true, coins, ..bot.player_snapshot() });
+        }
     }
 }
 
@@ -2022,7 +2037,7 @@ struct Run2 {
 impl Run2 {
     fn new(mode: &str, times: RestartTimes) -> Self {
         let f = Fixture::timed(mode, Duration::from_millis(600), true, times);
-        let game = Arc::new(Server { bot: Arc::downgrade(&f.bot), who: Mutex::new("Hero".into()), join: Mutex::new("connecting"), logout: Mutex::new(("true", true)), calls: Mutex::default() });
+        let game = Arc::new(Server { bot: Arc::downgrade(&f.bot), who: Mutex::new("Hero".into()), join: Mutex::new("connecting"), logout: Mutex::new(("true", true)), calls: Mutex::default(), coins: Mutex::default() });
         f.bot.set_host(game.clone());
         f.bot.set_scripts_state_path(Some(f.dir.join("scripts-state.json")));
         let r = Self { f, game };
@@ -2243,29 +2258,97 @@ fn a_file_changed_since_the_approval_is_not_started_again() {
 }
 
 #[test]
-fn a_run_that_bought_is_not_started_again_even_with_no_reply() {
+fn a_gold_buy_is_started_again() {
     let r = Run2::new("farm", CALM);
     r.start(true);
     r.game_sends("%xt%zm%buyItem%1%14%55%900%");
     r.drop_out();
-    let why = r.end();
-    assert!(why.contains("it bought something (a hand click counts)"), "{why}");
-    assert_eq!(r.logins(), 0);
+    r.ups(2);
+    assert_eq!(r.logins(), 1, "{}", r.f.lines());
+    r.stop();
 }
 
 #[test]
-fn a_message_beastquest_does_not_know_blocks_the_start_over_and_is_logged_once() {
+fn an_unknown_message_allows_the_start_over() {
     let r = Run2::new("farm", CALM);
     r.start(true);
     r.game_sends("%xt%zm%fakeDelete%1%5%");
     r.game_sends("%xt%zm%fakeDelete%1%6%");
     std::thread::sleep(Duration::from_millis(200));
     r.drop_out();
+    r.ups(2);
+    assert_eq!(r.logins(), 1, "{}", r.f.lines());
+    r.stop();
+}
+
+#[test]
+fn a_sale_blocks_the_start_over_in_plain_words() {
+    let r = Run2::new("farm", CALM);
+    r.start(true);
+    r.game_sends("%xt%zm%sellItem%1%14%1%77%");
+    r.drop_out();
     let why = r.end();
-    assert!(why.contains("sent a game message BeastQuest doesn't know (fakeDelete)"), "{why}");
+    assert!(why.contains("it sold an item"), "{why}");
     assert_eq!(r.logins(), 0);
-    let log = r.f.launcher.run_log(&r.f.bot).unwrap().join("\n");
-    assert_eq!(log.matches("doesn't know (fakeDelete).").count(), 1, "{log}");
+}
+
+#[test]
+fn an_ac_priced_buy_blocks_the_start_over_in_plain_words() {
+    let r = Run2::new("farm", CALM);
+    let mut shop = crate::game::state::ShopInfo::default();
+    shop.items.push(crate::game::state::ShopItem { item_id: 14, cost: 100, ac: true, ..Default::default() });
+    *r.f.bot.state.shop.write() = Some(shop);
+    r.start(true);
+    r.game_sends("%xt%zm%buyItem%1%14%55%900%");
+    r.drop_out();
+    let why = r.end();
+    assert!(why.contains("spent AdventureCoins (AC)"), "{why}");
+    assert_eq!(r.logins(), 0);
+}
+
+/// A logged-out game reads 0 AC: an account with AC still starts over after a disconnect.
+#[test]
+fn an_account_with_ac_starts_over_after_a_disconnect() {
+    let r = Run2::new("farm", CALM);
+    r.game.set_coins(500);
+    r.start(true);
+    r.game_sends("%xt%zm%gar%1%0%a1>m:1%wvz%");
+    r.drop_out();
+    assert_eq!(r.f.bot.read_player(|p| (p.logged_in, p.coins)), (false, 0));
+    // The login messages go out while the balance reads 0.
+    r.game_sends("<msg t='sys'><body action='login' r='0'></body></msg>");
+    r.game_sends("%xt%zm%firstJoin%1%");
+    r.ups(2);
+    assert_eq!(r.logins(), 1, "{}", r.f.lines());
+    assert!(r.f.lines().contains("Starting the script again from the top (1 of 10)."), "{}", r.f.lines());
+    r.stop();
+}
+
+#[test]
+fn an_ac_drop_while_logged_in_blocks_the_start_over() {
+    let r = Run2::new("farm", CALM);
+    r.game.set_coins(500);
+    r.start(true);
+    r.game.set_coins(400);
+    r.game_sends("%xt%zm%gar%1%0%a1>m:1%wvz%");
+    r.drop_out();
+    let why = r.end();
+    assert!(why.contains("spent AdventureCoins (AC)"), "{why}");
+    assert_eq!(r.logins(), 0);
+}
+
+/// No message went out after the spend: the balance read after the login still catches it.
+#[test]
+fn an_ac_drop_seen_only_after_the_login_blocks_the_start() {
+    let r = Run2::new("farm", CALM);
+    r.game.set_coins(500);
+    r.start(true);
+    r.once_at("before_start", |_, _| panic!("got as far as the start"));
+    *r.game.coins.lock() = Some(400);
+    r.drop_out();
+    let why = r.end();
+    assert!(why.contains("spent AdventureCoins (AC)"), "{why}");
+    assert_eq!(r.f.status().lines.iter().filter(|l| *l == UP).count(), 1);
 }
 
 #[test]
@@ -2471,6 +2554,9 @@ fn a_no_right_after_the_new_helper_is_registered_kills_it_and_ends_the_run() {
 #[test]
 fn a_hand_purchase_during_the_login_is_seen_before_the_start() {
     let r = Run2::new("farm", CALM);
+    let mut shop = crate::game::state::ShopInfo::default();
+    shop.items.push(crate::game::state::ShopItem { item_id: 14, cost: 100, ac: true, ..Default::default() });
+    *r.f.bot.state.shop.write() = Some(shop);
     *r.game.join.lock() = "full";
     r.start(true);
     r.once_at("before_start", |_, _| panic!("got as far as the start"));
@@ -2479,7 +2565,7 @@ fn a_hand_purchase_during_the_login_is_seen_before_the_start() {
     r.game_sends("%xt%zm%buyItem%1%14%55%900%");
     *r.game.join.lock() = "connecting";
     let why = r.end();
-    assert!(why.contains("it bought something"), "{why}");
+    assert!(why.contains("spent AdventureCoins (AC)"), "{why}");
 }
 
 #[test]

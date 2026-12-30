@@ -2046,7 +2046,6 @@ fn run_engine(
         }
         "shop.buy" => {
             need_login(bot)?;
-            let item = p.str("item")?;
             let qty = p.opt_i32("qty")?.unwrap_or(1).max(1);
             let shop_id = p.opt_i32("shop_id")?.unwrap_or(0);
             if shop_id > 0 {
@@ -2061,6 +2060,18 @@ fn run_engine(
             if shop_item_id.is_some() && item_id.is_none() {
                 return Err(ControlError::bad_request("`shop_item_id` needs `item_id`"));
             }
+            let item = p.opt_str("item")?.unwrap_or_default();
+            let item = if item.trim().is_empty() {
+                if let Some(id) = item_id {
+                    crate::engine::world::shop_item(&bot.state, "", Some(id), shop_item_id)
+                        .map(|listing| listing.name)
+                        .unwrap_or_default()
+                } else {
+                    return Err(ControlError::bad_request("item or item_id is required"));
+                }
+            } else {
+                item
+            };
             if let Some(id) = item_id {
                 let args = [FlashArg::from(qty), FlashArg::from(id), FlashArg::from(shop_item_id.unwrap_or(0))];
                 guard::check_flash_call("buyItemQtyById", &args).map_err(|why| {
@@ -2071,7 +2082,7 @@ fn run_engine(
             if let Some(why) = crate::engine::world::buy_blocker(&bot.state, shop_id, &item, item_id, shop_item_id, qty) {
                 return Err(ControlError::new(ErrorCode::Refused, format!("not bought: {why}")));
             }
-            let before = bot.state.item_qty(0, &item, false);
+            let before = bot.state.item_qty(item_id.unwrap_or(0), &item, false);
             let cmd = BotCommand::Buy {
                 shop_id,
                 item_name: item.clone(),
@@ -2081,7 +2092,7 @@ fn run_engine(
                 shop_item_id: shop_item_id.unwrap_or(0),
             };
             run_one(bot, run, BotConfig::default(), cmd)?;
-            Ok(json!({"item": item, "qty_before": before, "qty_after": bot.state.item_qty(0, &item, false)}))
+            Ok(json!({"item": item, "qty_before": before, "qty_after": bot.state.item_qty(item_id.unwrap_or(0), &item, false)}))
         }
         "shop.sell" => {
             need_login(bot)?;

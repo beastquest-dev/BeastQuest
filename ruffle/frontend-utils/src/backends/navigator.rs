@@ -243,6 +243,8 @@ struct ClientSetup {
 impl ClientSetup {
     fn build(&self, public_only: Option<&PublicAddresses>) -> Option<Rc<reqwest::Client>> {
         let mut builder = reqwest::ClientBuilder::new()
+            .connect_timeout(std::time::Duration::from_secs(15))
+            .read_timeout(std::time::Duration::from_secs(30))
             .cookie_store(true)
             .user_agent(concat!(
                 "Ruffle/",

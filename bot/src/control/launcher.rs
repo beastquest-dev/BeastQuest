@@ -358,9 +358,6 @@ impl Run {
             let _ = bot.drop_governor.set_script_filter(None);
             bot.capture.set_outgoing_watch(None);
         }
-        for name in self.items.new_unknown() {
-            self.keep(&format!("Sent a game message BeastQuest doesn't know ({name})."));
-        }
         self.items.disarm();
         // Recorded before the tab is free for the next start.
         end_cs_record(&self.run_tab, &self.record, &self.bot, status, killed, reason.as_deref());
@@ -835,9 +832,15 @@ impl HelperLauncher {
 
         // Armed before the helper can send anything.
         let items = Arc::new(changes::ItemWatch::default());
-        items.arm();
+        // Only a balance read while logged in and loaded counts (a logged-out game reports 0).
+        items.arm(bot.read_player(|player| (player.logged_in && player.loaded).then_some(player.coins)));
         let noted = Arc::clone(&items);
-        bot.capture.set_outgoing_watch(Some(Arc::new(move |data: &[u8]| noted.note(data))));
+        let noted_bot = Arc::downgrade(bot);
+        bot.capture.set_outgoing_watch(Some(Arc::new(move |data: &[u8]| {
+            if let Some(bot) = noted_bot.upgrade() {
+                noted.note(data, &bot.state);
+            }
+        })));
         bot.relogin.begin_run(bot);
         let waits_on_purpose = crate::script_library::state::ScriptsState::load(&bot.scripts_state_path())
             .is_ok_and(|s| s.waits_on_purpose(&approved.key));

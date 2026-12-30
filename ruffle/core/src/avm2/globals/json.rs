@@ -238,7 +238,7 @@ impl<'gc> AvmSerializer<'gc> {
             Value::Null => JsonValue::Null,
             Value::Undefined => JsonValue::Null,
             Value::Integer(i) => JsonValue::from(i),
-            Value::Number(n) => JsonValue::from(n),
+            Value::Number(n) => number_json(n),
             Value::Bool(b) => JsonValue::from(b),
             Value::String(s) => JsonValue::from(s.to_utf8_lossy().deref()),
             Value::Object(obj) => {
@@ -291,7 +291,13 @@ impl<'gc> AvmSerializer<'gc> {
             Value::Null | Value::Undefined => out.extend_from_slice(b"null"),
             Value::Integer(i) => scalar(out, i),
             // As `JsonValue::from(f64)`: NaN and the infinities are null.
-            Value::Number(n) => scalar(out, n),
+            Value::Number(n) => {
+                if n.is_finite() && n.fract() == 0.0 && n.abs() <= 9_007_199_254_740_992.0 {
+                    scalar(out, n as i64);
+                } else {
+                    scalar(out, n);
+                }
+            }
             Value::Bool(b) => scalar(out, b),
             Value::String(s) => scalar(out, s.to_utf8_lossy().deref()),
             Value::Object(obj) => {
@@ -405,6 +411,16 @@ impl<'gc> AvmSerializer<'gc> {
         let empty = istr!("");
         let mapped = self.map_value(activation, || empty, value)?;
         self.serialize_value(activation, mapped)
+    }
+}
+
+fn number_json(n: f64) -> JsonValue {
+    if !n.is_finite() {
+        JsonValue::Null
+    } else if n.fract() == 0.0 && n.abs() <= 9_007_199_254_740_992.0 {
+        JsonValue::from(n as i64)
+    } else {
+        JsonValue::from(n)
     }
 }
 
@@ -564,6 +580,29 @@ pub fn stringify<'gc>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn whole_numbers_have_integer_json_spelling_on_both_paths() {
+        for (n, expected) in [
+            (268_435_456.0, "268435456"),
+            (1_000_000_000.0, "1000000000"),
+            (9_007_199_254_740_992.0, "9007199254740992"),
+            (-0.0, "0"),
+            (-268_435_456.0, "-268435456"),
+            (1.5, "1.5"),
+            (f64::NAN, "null"),
+            (f64::INFINITY, "null"),
+        ] {
+            assert_eq!(number_json(n).to_string(), expected);
+            let mut bytes = Vec::new();
+            if n.is_finite() && n.fract() == 0.0 && n.abs() <= 9_007_199_254_740_992.0 {
+                serde_json::to_writer(&mut bytes, &(n as i64)).unwrap();
+            } else {
+                serde_json::to_writer(&mut bytes, &n).unwrap();
+            }
+            assert_eq!(bytes, expected.as_bytes());
+        }
+    }
 
     #[test]
     fn reuses_thread_local_scratch_capacity_across_calls() {

@@ -21,8 +21,7 @@ use std::path::{Path, PathBuf};
 pub const MAX_SESSIONS: usize = 5;
 /// The most the session logs take together.
 pub const MAX_TOTAL_BYTES: u64 = 25 * 1024 * 1024;
-/// One session's log stops growing here (with one line saying so), so that this session and
-/// the older ones kept stay within `MAX_TOTAL_BYTES`. A crash still gets its crash file.
+/// Each session log rotates here, keeping the session and older logs within `MAX_TOTAL_BYTES`.
 pub const SESSION_CAP_BYTES: u64 = 10 * 1024 * 1024;
 /// Crash files older than this are removed when BeastQuest starts.
 pub const CRASH_KEEP_DAYS: i64 = 14;
@@ -142,7 +141,36 @@ pub fn open_session(dir: &Path, now: DateTime<Utc>) -> io::Result<(PathBuf, Sess
     }
     let (path, file) = create_new_named(dir, SESSION_PREFIX, now, SESSION_SUFFIX)?;
     grimlite_egui::tools::report::save_logs::note_session_log(&path);
-    Ok((path, SessionWriter::new(file, redact_line, SESSION_CAP_BYTES)))
+    let rotate_dir = dir.to_path_buf();
+    let writer = SessionWriter::new(file, redact_line, SESSION_CAP_BYTES).with_rotator(move || {
+        let now = Utc::now();
+        let (path, file) = create_new_named(&rotate_dir, SESSION_PREFIX, now, SESSION_SUFFIX)?;
+        if let Err(err) = tidy(&rotate_dir, now) {
+            eprintln!("Couldn't tidy the logs folder: {err}");
+        }
+        grimlite_egui::tools::report::save_logs::note_session_log(&path);
+        Ok(file)
+    });
+    Ok((path, writer))
+}
+
+/// What ends a line cut to fit one file.
+const TRUNCATED: &str = "... (line truncated)\n";
+
+/// Cuts `line` (which ends in `\n`) to at most `cap` bytes, on a character boundary, so one line
+/// alone never goes past a file's cap.
+fn fit_line(line: &mut String, cap: u64) {
+    let cap = usize::try_from(cap).unwrap_or(usize::MAX);
+    if line.len() <= cap {
+        return;
+    }
+    let (suffix, room) = if cap > TRUNCATED.len() { (TRUNCATED, cap - TRUNCATED.len()) } else { ("\n", cap.saturating_sub(1)) };
+    let mut keep = room.min(line.len());
+    while !line.is_char_boundary(keep) {
+        keep -= 1;
+    }
+    line.truncate(keep);
+    line.push_str(suffix);
 }
 
 /// The session log's writer: whole lines, each through the redaction, up to a cap.
@@ -153,6 +181,7 @@ pub struct SessionWriter<W: Write> {
     written: u64,
     cap: u64,
     capped: bool,
+    rotator: Option<Box<dyn FnMut() -> io::Result<W> + Send>>,
 }
 
 impl<W: Write> SessionWriter<W> {
@@ -164,7 +193,13 @@ impl<W: Write> SessionWriter<W> {
             written: 0,
             cap,
             capped: false,
+            rotator: None,
         }
+    }
+
+    fn with_rotator(mut self, rotator: impl FnMut() -> io::Result<W> + Send + 'static) -> Self {
+        self.rotator = Some(Box::new(rotator));
+        self
     }
 
     fn emit(&mut self, line: &[u8]) -> io::Result<()> {
@@ -174,13 +209,38 @@ impl<W: Write> SessionWriter<W> {
         let text = String::from_utf8_lossy(line);
         let mut out = (self.redact)(&text).into_owned();
         out.push('\n');
+        fit_line(&mut out, self.cap);
         if self.written + out.len() as u64 > self.cap {
-            self.capped = true;
-            let notice = format!(
-                "(This session's log reached {} MB; later lines are not kept. A crash still gets its crash file.)\n",
-                self.cap / (1024 * 1024)
-            );
-            return self.inner.write_all(notice.as_bytes());
+            // A file with nothing in it yet is never left behind for a new one (`fit_line` makes
+            // every line fit an empty file).
+            if self.written > 0
+                && let Some(rotator) = self.rotator.as_mut()
+            {
+                match rotator() {
+                    Ok(next) => {
+                        let notice = format!(
+                            "(This session's log reached {} MB; continuing in a new file.)\n",
+                            self.cap / (1024 * 1024)
+                        );
+                        let mut old = std::mem::replace(&mut self.inner, next);
+                        self.written = 0;
+                        let _ = old.write_all(notice.as_bytes()).and_then(|()| old.flush());
+                    }
+                    Err(err) => {
+                        // Not tried again: one notice, and the old file stops growing.
+                        self.capped = true;
+                        let notice = format!(
+                            "(This session's log reached {} MB and no new file could be started ({err}); later lines are not kept.)\n",
+                            self.cap / (1024 * 1024)
+                        );
+                        return self.inner.write_all(notice.as_bytes());
+                    }
+                }
+            } else {
+                self.capped = true;
+                let notice = format!("(This session's log reached {} MB; later lines are not kept.)\n", self.cap / (1024 * 1024));
+                return self.inner.write_all(notice.as_bytes());
+            }
         }
         self.written += out.len() as u64;
         self.inner.write_all(out.as_bytes())
@@ -566,6 +626,112 @@ mod tests {
         assert!(text.starts_with("line 0\n"));
         assert_eq!(text.matches("later lines are not kept").count(), 1);
         assert!(!text.contains("line 49"));
+    }
+
+    #[test]
+    fn a_real_session_rotates_and_keeps_lines_written_after_the_cap() {
+        let dir = TempDir::new("rotate");
+        let (first, mut writer) = open_session(&dir.0, at(1, 9)).unwrap();
+        let pending = "after the cap";
+        let under = "x".repeat(9 * 1024 * 1024);
+        writeln!(writer, "{under}").unwrap();
+        let over = "y".repeat(2 * 1024 * 1024);
+        writeln!(writer, "{over}").unwrap();
+        writeln!(writer, "{pending}").unwrap();
+        drop(writer);
+
+        let files = names(&dir.0, SESSION_PREFIX);
+        assert_eq!(files.len(), 2, "{files:?}");
+        let rotated = files.iter().map(|name| dir.0.join(name)).find(|path| path != &first).unwrap();
+        let current = fs::read_to_string(rotated).unwrap();
+        assert!(fs::read_to_string(&first).unwrap().ends_with("continuing in a new file.)\n"));
+        assert!(!current.contains("continuing in a new file"));
+        assert!(current.contains(pending));
+        let total: u64 = files.iter().map(|name| fs::metadata(dir.0.join(name)).unwrap().len()).sum();
+        assert!(total <= MAX_TOTAL_BYTES, "{total} > {MAX_TOTAL_BYTES}");
+    }
+
+    /// An in-memory file the test can read while the writer holds it.
+    #[derive(Clone, Default)]
+    struct Shared(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl Shared {
+        fn text(&self) -> String {
+            String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+        }
+    }
+
+    impl Write for Shared {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_failed_rotation_is_not_retried_and_the_old_file_stops_growing() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let first = Shared::default();
+        let tries = std::sync::Arc::new(AtomicUsize::new(0));
+        let counted = tries.clone();
+        let mut writer = SessionWriter::new(first.clone(), redact_line, 100).with_rotator(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+            Err(io::Error::other("disk full"))
+        });
+        for i in 0..50 {
+            writeln!(writer, "line {i}").unwrap();
+        }
+        assert!(writer.capped);
+        assert_eq!(tries.load(Ordering::SeqCst), 1);
+        let size = first.text().len();
+        for i in 50..100 {
+            writeln!(writer, "line {i}").unwrap();
+        }
+        drop(writer);
+        let text = first.text();
+        assert_eq!(text.len(), size, "{text}");
+        assert_eq!(text.matches("later lines are not kept").count(), 1, "{text}");
+        assert!(text.contains("disk full") && !text.contains("line 49"), "{text}");
+        assert_eq!(tries.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn an_oversized_line_is_cut_to_the_cap_and_no_empty_file_is_left() {
+        let files = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Shared>::new()));
+        let first = Shared::default();
+        let made = files.clone();
+        let cap = 100;
+        let mut writer = SessionWriter::new(first.clone(), redact_line, cap).with_rotator(move || {
+            let next = Shared::default();
+            made.lock().unwrap().push(next.clone());
+            Ok(next)
+        });
+        // Two-byte characters, so a cut at a byte count can land inside one.
+        let long = "\u{e9}".repeat(500);
+        writeln!(writer, "{long}").unwrap();
+        assert!(files.lock().unwrap().is_empty(), "an empty file was rotated away");
+        let cut = first.text();
+        assert!(cut.len() as u64 <= cap, "{} bytes", cut.len());
+        assert!(cut.starts_with('\u{e9}') && cut.ends_with("... (line truncated)\n"), "{cut}");
+
+        // The next line goes to a new file, which starts with it.
+        writeln!(writer, "after").unwrap();
+        drop(writer);
+        let made = files.lock().unwrap();
+        assert_eq!(made.len(), 1);
+        assert_eq!(made[0].text(), "after\n");
+        assert!(first.text().starts_with(&cut) && first.text().ends_with("continuing in a new file.)\n"));
+
+        // Tiny caps still give a line that fits.
+        for cap in [1u64, 5, 21, 22] {
+            let mut line = "\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\n".to_string();
+            fit_line(&mut line, cap);
+            assert!(line.len() as u64 <= cap && line.ends_with('\n'), "{cap}: {line:?}");
+        }
     }
 
     fn seeded_redaction(line: &str) -> Cow<'_, str> {

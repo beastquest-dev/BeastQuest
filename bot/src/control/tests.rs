@@ -1767,6 +1767,17 @@ fn shop_buy_can_name_the_exact_listing() {
     run(&host, &s, "shop.buy", json!({"item": "Sword", "item_id": 1234})).unwrap();
     assert_eq!(args_of("buyItemQtyById"), vec![by_id(1, 1234, 0)]);
 
+    // The name is optional when the exact ID is supplied.
+    fake.calls.lock().clear();
+    run(&host, &s, "shop.buy", json!({"item_id": 1234})).unwrap();
+    assert_eq!(args_of("buyItemQtyById"), vec![by_id(1, 1234, 0)]);
+    fake.calls.lock().clear();
+    run(&host, &s, "shop.buy", json!({"item_id": 1234, "shop_item_id": 5678})).unwrap();
+    assert_eq!(args_of("buyItemQtyById"), vec![by_id(1, 1234, 5678)]);
+    let err = run(&host, &s, "shop.buy", json!({})).unwrap_err();
+    assert_eq!(err.code, ErrorCode::BadRequest);
+    assert!(err.message.contains("item or item_id is required"));
+
     // Without `trade`, nothing is bought.
     fake.calls.lock().clear();
     let plain = session(Role::Script, Caps::helper_default());

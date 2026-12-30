@@ -2,7 +2,7 @@
 //!
 //! - Only with the run's "log in again" box on. Off: a disconnect ends the run, and a stuck run
 //!   gets one map rejoin and then stops.
-//! - A run that may have changed items is never started again (`changes`).
+//! - A run that sold an item or spent AC is never started again (`changes`).
 //! - Logins go through `relogin::bring_back` (the `.gbot` rule). Starts over are limited per run,
 //!   per tab per hour, and only one may come from being stuck.
 //! - Everything that ends a run (Stop, a closed tab, a ban, the box, the approval) is read before
@@ -272,9 +272,6 @@ fn check(launcher: &HelperLauncher, run: &Run, proc: &Proc, quiet: &mut Quiet) {
     }
     let Some(bot) = run.bot.upgrade() else { return };
     let grace = launcher.config.stop_grace;
-    for name in run.items.new_unknown() {
-        run.keep(&format!("Sent a game message BeastQuest doesn't know ({name})."));
-    }
     if !bot.is_logged_in() {
         run.log("The game logged out. Stopping the script.");
         bring_down(run, proc, Why::Lost, grace);
@@ -374,6 +371,8 @@ impl HelperLauncher {
         if !run.relogin.load(Ordering::Acquire) {
             return end(String::new());
         }
+        // A buy outside the open shop still shows as a lower balance (skipped while logged out).
+        run.items.check_balance(&bot.state);
         if let Some(changed) = run.items.changed() {
             return end(items_changed(changed));
         }
@@ -444,6 +443,7 @@ impl HelperLauncher {
         run.record.note_relog();
         // Asked again around the start: a hand click during the login counts too.
         let go_on = || {
+            run.items.check_balance(&bot.state);
             go_on() && run.items.changed().is_none() && run.permit.alive(&bot.state.username_lower()).is_ok()
         };
         if !go_on() {

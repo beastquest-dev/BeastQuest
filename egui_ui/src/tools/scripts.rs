@@ -14,6 +14,7 @@
 mod discovery;
 pub(crate) mod farm;
 mod last_script;
+mod relogin_store;
 mod options;
 mod question;
 pub use options::{apply_chain_options, apply_gbot_options};
@@ -214,6 +215,7 @@ pub struct ScriptsWindow {
     options: options::Panel,
     /// The C# file whose "log in again" box is ticked. Off for every other file.
     relogin_for: HashSet<PathBuf>,
+    relogin_path: PathBuf,
     options_modal: Option<options::Modal>,
     local_options_path: PathBuf,
     local_options: options::SavedOptionsStore,
@@ -271,6 +273,8 @@ impl ScriptsWindow {
         let local_options = options::SavedOptionsStore::load(&local_options_path);
         let last_scripts_path = last_script::LastScriptStore::path_for(&state_path);
         let last_scripts = last_script::LastScriptStore::load(&last_scripts_path);
+        let relogin_path = relogin_store::path_for(&state_path);
+        let relogin_for = relogin_store::load(&relogin_path);
         let last_script_account = grimlite_bot::engine::run_record::bot_account_hash(&bot);
         let tab_last_script = last_script_account
             .as_deref()
@@ -301,7 +305,8 @@ impl ScriptsWindow {
             selected: None,
             detail: None,
             options: options::Panel::default(),
-            relogin_for: Default::default(),
+            relogin_for,
+            relogin_path,
             options_modal: None,
             local_options_path,
             local_options,
@@ -1073,7 +1078,14 @@ impl ScriptsWindow {
                 .add_enabled_ui(open, |ui| theme::checkbox(ui, &mut on, RELOGIN_LABEL).changed())
                 .inner;
             if changed {
-                set_relogin_box(&mut self.relogin_for, &path, on);
+                // Saved against the latest file, so another window's ticks are kept.
+                match relogin_store::toggle(&self.relogin_path, &path, on) {
+                    Ok(saved) => self.relogin_for = saved,
+                    Err(err) => {
+                        set_relogin_box(&mut self.relogin_for, &path, on);
+                        eprintln!("Couldn't save log in again settings: {err}");
+                    }
+                }
                 skua::set_skua_relogin(&self.bot, &path, on);
             }
         }

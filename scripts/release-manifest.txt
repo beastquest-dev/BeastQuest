@@ -4,7 +4,7 @@
 # signature (written by codesign) or link:<target> (symlinks). Regenerate with
 #   bun scripts/audit-release.ts <App> --write-manifest
 # and read the diff before committing it.
-837b41aeeabe9536041484d64db689a6991f8a7db7d02537bf800f1c0b3384a6  Contents/Info.plist
+d46d600265e942482110cf33ed51cebdb6d881379a71c1cdff8f844af2a3c6cb  Contents/Info.plist
 macho  Contents/MacOS/beastquest
 macho  Contents/MacOS/beastquest-cli
 82502191c9484b04d685374f9879a0066069c49b8acae7a04b01d38d07e8eca0  Contents/PkgInfo
@@ -13,7 +13,7 @@ macho  Contents/MacOS/beastquest-cli
 efcf0d8f2bcae17d7d2ba8c5d36798d3c55ab8e638578ede4d03bc49ef508f4f  Contents/Resources/licenses/OpenH264-license.txt
 e39a2fa3dfd7238f0924f568fabb659ee1a9d95ea6460dbae4bc9b67017a1c71  Contents/Resources/licenses/RUFFLE-LICENSE.md
 b440c8d0635249e612ce30f00e7b2aa908bfa627329d6f5791e28c11c700b398  Contents/Resources/licenses/SOURCE.txt
-fc14b8a9f174f589e34d416ad0c4d95024287a73a36b42dbad52cc1f0ffe9305  Contents/Resources/licenses/THIRD-PARTY-LICENSES.txt
+ae83dd5d4c046623e098465c9347eb95c3e83678ec36c2302c65a748e5d1e73d  Contents/Resources/licenses/THIRD-PARTY-LICENSES.txt
 d1e81695de028e65eb6347527e90d7c03b345524481ff849aa54a4ec02780c68  Contents/Resources/licenses/THIRD-PARTY-NOTICES.md
 4af5016c52af80d2be96b69331b05cbbfbbf04e427b5580d3a3d51424ed693d0  Contents/Resources/skua-runner/BeastQuest.ScriptApi.dll
 7d7eb5c066cfe883b439b1200bf5dcb387b1e5319dd2edbdaa9e23adfe416452  Contents/Resources/skua-runner/CommunityToolkit.Mvvm.dll
@@ -216,7 +216,7 @@ code:fac1174a5a59ce870ebd008cc3078ad7736d8fd530446a0a97854bfb4ad97c09  Contents/
 ba9c470a434e1f133ca6c0e0a6c6ec66ed3dcd3514035282cb20483ce6bbe449  Contents/Resources/skua-runner/netstandard.dll
 code:dbf233a958582e8b0cd2c22d075f255f320a1190252d6af791090de2c441bbe3  Contents/Resources/skua-runner/skua-runner
 06ac88c99d56300cc489d549c2647f323c09629d92f64d799e36c346050503ce  Contents/Resources/skua-runner/skua-runner.deps.json
-952343c41fcda13e7b480af15e8b0de96497b113fcd3e6e0d3a2db2c98a4b2c6  Contents/Resources/skua-runner/skua-runner.dll
+9c6e8e875dd2a4866603f6395e3e72d06f546bbd6d6afc20e6dd69cfd0e0e583  Contents/Resources/skua-runner/skua-runner.dll
 2c3ab4a1d04f11c37b6396228b30a69fa44ae616465909830d1b9b31a06a62bb  Contents/Resources/skua-runner/skua-runner.runtimeconfig.json
 signature  Contents/_CodeSignature/CodeResources
 # The Linux packages (generated: written anew by each build, so checked by what it says).
@@ -230,7 +230,7 @@ d36f06d34faa72741b029e4c90bf0f2da7f2113ae52f6a36d01236a9a4877d14  linux-appimage
 10f489db67b8ac7489e58d392166c928302ba5698506dd652311da5d89f0a0f8  linux-appimage/usr/Resources/skua-runner/Microsoft.CodeAnalysis.dll
 a28c251dfe36d881e9e2462e171441b8b0ec156fe3f452602c9149b1b9efe05b  linux-appimage/usr/Resources/skua-runner/Newtonsoft.Json.dll
 ab6cf38292744fde46c570bbd95ad26f229a7c3ec11c289d5b873659b3b9724e  linux-appimage/usr/Resources/skua-runner/skua-runner.deps.json
-50ef2986e6fb4c3348258f6ba9aaa499f9e255a4709e0ec81c0d3eaf37779b62  linux-appimage/usr/Resources/skua-runner/skua-runner.dll
+317e9a6eb504372d33531ece9237f7c1be11079b588d43bc3f60fdc6afe20086  linux-appimage/usr/Resources/skua-runner/skua-runner.dll
 9c407144603f2720f9942f35cb56ba6556d7a03dcde46bbbddaca8466853fa59  linux-appimage/usr/Resources/skua-runner/skua-runner.runtimeconfig.json
 elf  linux-appimage/usr/bin/beastquest
 elf  linux-appimage/usr/bin/beastquest-cli
@@ -241,7 +241,7 @@ aa154fc9070614bbe7921f89db11efd1dba7a1f3a41685958110e2230f9c0ca1  linux-appimage
 efcf0d8f2bcae17d7d2ba8c5d36798d3c55ab8e638578ede4d03bc49ef508f4f  linux-appimage/usr/share/doc/beastquest/licenses/OpenH264-license.txt
 e39a2fa3dfd7238f0924f568fabb659ee1a9d95ea6460dbae4bc9b67017a1c71  linux-appimage/usr/share/doc/beastquest/licenses/RUFFLE-LICENSE.md
 537984cb25c57a06c608a7cb6e41bf682eb6f11250b3d51c484c38187a86405a  linux-appimage/usr/share/doc/beastquest/licenses/SOURCE.txt
-e7721380583acc33004cd5b9e223da2350776dc0862364687aa637964a39134a  linux-appimage/usr/share/doc/beastquest/licenses/THIRD-PARTY-LICENSES.txt
+b0448dfb0c93ec1072e4acd8708f268fca91ce8d4ba54ee3924117ca34d4ddbd  linux-appimage/usr/share/doc/beastquest/licenses/THIRD-PARTY-LICENSES.txt
 d1e81695de028e65eb6347527e90d7c03b345524481ff849aa54a4ec02780c68  linux-appimage/usr/share/doc/beastquest/licenses/THIRD-PARTY-NOTICES.md
 c562a597d0b995aa481f4d7d0eddd55411b0fb94243d065ab08fa27eec0c222d  linux-appimage/usr/share/icons/hicolor/128x128/apps/beastquest.png
 76a46df62d3f334e6f112c7894ee0ad8e415a9ab39588f4ef43b91438539dd35  linux-appimage/usr/share/icons/hicolor/16x16/apps/beastquest.png
@@ -258,7 +258,7 @@ d36f06d34faa72741b029e4c90bf0f2da7f2113ae52f6a36d01236a9a4877d14  linux-deb/usr/
 10f489db67b8ac7489e58d392166c928302ba5698506dd652311da5d89f0a0f8  linux-deb/usr/Resources/skua-runner/Microsoft.CodeAnalysis.dll
 a28c251dfe36d881e9e2462e171441b8b0ec156fe3f452602c9149b1b9efe05b  linux-deb/usr/Resources/skua-runner/Newtonsoft.Json.dll
 ab6cf38292744fde46c570bbd95ad26f229a7c3ec11c289d5b873659b3b9724e  linux-deb/usr/Resources/skua-runner/skua-runner.deps.json
-50ef2986e6fb4c3348258f6ba9aaa499f9e255a4709e0ec81c0d3eaf37779b62  linux-deb/usr/Resources/skua-runner/skua-runner.dll
+317e9a6eb504372d33531ece9237f7c1be11079b588d43bc3f60fdc6afe20086  linux-deb/usr/Resources/skua-runner/skua-runner.dll
 9c407144603f2720f9942f35cb56ba6556d7a03dcde46bbbddaca8466853fa59  linux-deb/usr/Resources/skua-runner/skua-runner.runtimeconfig.json
 elf  linux-deb/usr/bin/beastquest
 elf  linux-deb/usr/bin/beastquest-cli
@@ -268,7 +268,7 @@ elf  linux-deb/usr/bin/beastquest-cli
 efcf0d8f2bcae17d7d2ba8c5d36798d3c55ab8e638578ede4d03bc49ef508f4f  linux-deb/usr/share/doc/beastquest/licenses/OpenH264-license.txt
 e39a2fa3dfd7238f0924f568fabb659ee1a9d95ea6460dbae4bc9b67017a1c71  linux-deb/usr/share/doc/beastquest/licenses/RUFFLE-LICENSE.md
 537984cb25c57a06c608a7cb6e41bf682eb6f11250b3d51c484c38187a86405a  linux-deb/usr/share/doc/beastquest/licenses/SOURCE.txt
-e7721380583acc33004cd5b9e223da2350776dc0862364687aa637964a39134a  linux-deb/usr/share/doc/beastquest/licenses/THIRD-PARTY-LICENSES.txt
+b0448dfb0c93ec1072e4acd8708f268fca91ce8d4ba54ee3924117ca34d4ddbd  linux-deb/usr/share/doc/beastquest/licenses/THIRD-PARTY-LICENSES.txt
 d1e81695de028e65eb6347527e90d7c03b345524481ff849aa54a4ec02780c68  linux-deb/usr/share/doc/beastquest/licenses/THIRD-PARTY-NOTICES.md
 c562a597d0b995aa481f4d7d0eddd55411b0fb94243d065ab08fa27eec0c222d  linux-deb/usr/share/icons/hicolor/128x128/apps/beastquest.png
 76a46df62d3f334e6f112c7894ee0ad8e415a9ab39588f4ef43b91438539dd35  linux-deb/usr/share/icons/hicolor/16x16/apps/beastquest.png
@@ -283,7 +283,7 @@ d36f06d34faa72741b029e4c90bf0f2da7f2113ae52f6a36d01236a9a4877d14  linux-rpm/usr/
 10f489db67b8ac7489e58d392166c928302ba5698506dd652311da5d89f0a0f8  linux-rpm/usr/Resources/skua-runner/Microsoft.CodeAnalysis.dll
 a28c251dfe36d881e9e2462e171441b8b0ec156fe3f452602c9149b1b9efe05b  linux-rpm/usr/Resources/skua-runner/Newtonsoft.Json.dll
 ab6cf38292744fde46c570bbd95ad26f229a7c3ec11c289d5b873659b3b9724e  linux-rpm/usr/Resources/skua-runner/skua-runner.deps.json
-50ef2986e6fb4c3348258f6ba9aaa499f9e255a4709e0ec81c0d3eaf37779b62  linux-rpm/usr/Resources/skua-runner/skua-runner.dll
+317e9a6eb504372d33531ece9237f7c1be11079b588d43bc3f60fdc6afe20086  linux-rpm/usr/Resources/skua-runner/skua-runner.dll
 9c407144603f2720f9942f35cb56ba6556d7a03dcde46bbbddaca8466853fa59  linux-rpm/usr/Resources/skua-runner/skua-runner.runtimeconfig.json
 elf  linux-rpm/usr/bin/beastquest
 elf  linux-rpm/usr/bin/beastquest-cli
@@ -293,7 +293,7 @@ elf  linux-rpm/usr/bin/beastquest-cli
 efcf0d8f2bcae17d7d2ba8c5d36798d3c55ab8e638578ede4d03bc49ef508f4f  linux-rpm/usr/share/doc/beastquest/licenses/OpenH264-license.txt
 e39a2fa3dfd7238f0924f568fabb659ee1a9d95ea6460dbae4bc9b67017a1c71  linux-rpm/usr/share/doc/beastquest/licenses/RUFFLE-LICENSE.md
 537984cb25c57a06c608a7cb6e41bf682eb6f11250b3d51c484c38187a86405a  linux-rpm/usr/share/doc/beastquest/licenses/SOURCE.txt
-e7721380583acc33004cd5b9e223da2350776dc0862364687aa637964a39134a  linux-rpm/usr/share/doc/beastquest/licenses/THIRD-PARTY-LICENSES.txt
+b0448dfb0c93ec1072e4acd8708f268fca91ce8d4ba54ee3924117ca34d4ddbd  linux-rpm/usr/share/doc/beastquest/licenses/THIRD-PARTY-LICENSES.txt
 d1e81695de028e65eb6347527e90d7c03b345524481ff849aa54a4ec02780c68  linux-rpm/usr/share/doc/beastquest/licenses/THIRD-PARTY-NOTICES.md
 c562a597d0b995aa481f4d7d0eddd55411b0fb94243d065ab08fa27eec0c222d  linux-rpm/usr/share/icons/hicolor/128x128/apps/beastquest.png
 76a46df62d3f334e6f112c7894ee0ad8e415a9ab39588f4ef43b91438539dd35  linux-rpm/usr/share/icons/hicolor/16x16/apps/beastquest.png

@@ -458,6 +458,7 @@ internal sealed partial class ShopsPart : BotPart, IScriptShop
         {
             p["item_id"] = item.ID;
             if (item.ShopItemID > 0) p["shop_item_id"] = item.ShopItemID;
+            if (!string.IsNullOrWhiteSpace(item.Name)) p["item"] = item.Name;
         }
         else
             p["item"] = item.Name;
