@@ -1,0 +1,56 @@
+name: Bug report
+description: Report a bug or crash in BeastQuest (macOS or Linux)
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        One bug per issue. Hide character names before pasting logs or screenshots, and never post your login.
+  - type: input
+    id: version
+    attributes:
+      label: BeastQuest version
+      placeholder: "1.2.3"
+    validations:
+      required: true
+  - type: dropdown
+    id: package
+    attributes:
+      label: Package
+      options:
+        - macOS DMG (Apple silicon)
+        - macOS Homebrew
+        - Linux .deb
+        - Linux .rpm
+        - Linux AppImage
+        - Built from source
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: System
+      description: Mac model + macOS version, or Linux distro + kernel + X11/Wayland (mention .NET 10 if relevant)
+      placeholder: "M2 MacBook Air, macOS 15.2 / Fedora 42, Wayland"
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: What you did and what happened
+      placeholder: Step by step, what went wrong, and whether it happens every time
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs (optional)
+      description: Use Settings > Report a problem > Save all logs in the app. Check for character names before pasting.
+      render: text
