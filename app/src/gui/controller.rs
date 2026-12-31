@@ -881,6 +881,16 @@ impl GuiController {
         self.gui.active_bot()
     }
 
+    /// Arms the tab owning `bot` to start `account_hash`'s last script once login and map load finish.
+    pub fn arm_last_script(
+        &mut self,
+        bot: &std::sync::Arc<grimlite_bot::Bot>,
+        account_hash: String,
+        since: std::time::Instant,
+    ) {
+        self.gui.arm_last_script(bot, account_hash, since);
+    }
+
     /// Opens the tour, the course or the setup screen, as Help in the sidebar does (`help.show`).
     pub fn show_help(&self, flow: grimlite_egui::shell::onboarding::Flow) {
         self.control_pending.set(true);

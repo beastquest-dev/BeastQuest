@@ -105,6 +105,7 @@ impl ScriptFormat {
         match ext.as_str() {
             "gbot" => Some(Self::Gbot),
             chain::CHAIN_EXTENSION => Some(Self::Chain),
+            "cs" => Some(Self::SkuaCs),
             _ => None,
         }
     }
@@ -515,7 +516,7 @@ impl Library {
         });
     }
 
-    /// Adds every `.gbot` and quest chain under `My scripts` (up to [`MY_SCRIPTS_SCAN_LIMIT`] files).
+    /// Adds every `.gbot`, `.cs`, and quest chain under `My scripts` (up to [`MY_SCRIPTS_SCAN_LIMIT`] files).
     fn add_my_scripts(&mut self) {
         let dir = self.root.join(MY_SCRIPTS_DIR);
         let mut files = Vec::new();
@@ -550,6 +551,8 @@ impl Library {
             let mut tags = vec![MY_SCRIPTS_SOURCE.to_string()];
             if format == ScriptFormat::Chain {
                 tags.push("quest chain".to_string());
+            } else if format == ScriptFormat::SkuaCs {
+                tags.push("skua".to_string());
             }
             let entry = IndexEntry {
                 id: format!("mine:{inner}"),
@@ -1002,6 +1005,27 @@ mod tests {
             Library::load(&dir).unwrap_err(),
             LoadError::WrongVersion { found: 7 }
         ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn my_scripts_includes_skua_cs_files() {
+        let dir = std::env::temp_dir().join(format!("bq-lib-my-cs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(MY_SCRIPTS_DIR)).unwrap();
+        let src = b"// custom skua script\n";
+        std::fs::write(dir.join(MY_SCRIPTS_DIR).join("MyFarm.cs"), src).unwrap();
+        let lib = Library::load(&dir).expect("loads My scripts with .cs file");
+        let entry = lib
+            .entries
+            .iter()
+            .find(|e| e.entry.id == "mine:MyFarm.cs")
+            .expect("MyFarm.cs listed");
+        assert!(entry.mine);
+        assert_eq!(entry.entry.format, ScriptFormat::SkuaCs);
+        assert_eq!(entry.entry.source_repo, MY_SCRIPTS_SOURCE);
+        assert!(entry.entry.runnable);
+        assert!(entry.entry.tags.iter().any(|t| t == "skua"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

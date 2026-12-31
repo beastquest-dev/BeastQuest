@@ -13,7 +13,7 @@
 
 mod discovery;
 pub(crate) mod farm;
-mod last_script;
+pub(crate) mod last_script;
 mod relogin_store;
 mod options;
 mod question;
@@ -113,6 +113,8 @@ enum AfterRead {
     /// `defaults`: started with Run with defaults, so not with its options profile.
     Start { path: PathBuf, record: CsRecord, permit_trade: bool, defaults: bool },
     Trade { path: PathBuf, record: CsRecord, allow: bool },
+    /// Unattended start from "Launch + last script": never opens a review window.
+    UnattendedStart { title: String, path: PathBuf, record: CsRecord },
 }
 
 struct FolderRead {
@@ -161,6 +163,13 @@ struct PendingCsRestart {
 }
 
 const CS_RESTART_TIMEOUT: Duration = Duration::from_secs(15);
+const ARMED_START_TIMEOUT: Duration = Duration::from_secs(120);
+
+#[derive(Clone, Debug)]
+struct ArmedStart {
+    account: String,
+    since: Instant,
+}
 
 /// What happens once the owner approves.
 enum AfterApproval {
@@ -223,6 +232,7 @@ pub struct ScriptsWindow {
     last_scripts: last_script::LastScriptStore,
     last_script_account: Option<String>,
     tab_last_script: Option<last_script::TabLastScript>,
+    armed: Option<ArmedStart>,
     pending_restart: Option<PendingCsRestart>,
     /// The file whose newest run started with its defaults (Run with defaults), not its profile.
     /// Any other run start clears it.
@@ -314,6 +324,7 @@ impl ScriptsWindow {
             last_scripts,
             last_script_account,
             tab_last_script,
+            armed: None,
             pending_restart: None,
             defaults_run: None,
             local_has_options_cache: Default::default(),
@@ -472,6 +483,7 @@ impl ScriptsWindow {
     pub fn background(&mut self, ctx: &Context) {
         self.last_ctx = Some(ctx.clone());
         self.sync_last_script_account();
+        self.poll_armed_start(ctx);
         self.poll_folder_read();
         self.poll_pending_restart(ctx);
         self.take_review_request();
@@ -1482,9 +1494,154 @@ impl ScriptsWindow {
         }
     }
 
+    /// Arms this tab to start `account_hash`'s last script once login and map load finish.
+    pub(crate) fn arm_last_script(&mut self, account_hash: String, since: Instant) {
+        self.armed = Some(ArmedStart { account: account_hash, since });
+    }
+
+    pub(crate) fn is_armed(&self) -> bool {
+        self.armed.is_some()
+    }
+
+    pub(crate) fn has_pending_folder_read(&self) -> bool {
+        self.folder_read.is_some()
+    }
+
+    fn refuse_armed(&mut self, msg: String) {
+        self.armed = None;
+        self.bot.logs.push_script(msg.clone());
+        self.status = Some((false, msg));
+    }
+
+    /// Polls a pending "Launch + last script" start on this tab (active or background).
+    pub(crate) fn poll_armed_start(&mut self, ctx: &Context) {
+        self.sync_last_script_account();
+        let Some(armed) = self.armed.clone() else {
+            return;
+        };
+        if let Some(why) = self.bot.relogin.blocked() {
+            self.refuse_armed(format!("Not started: {why}"));
+            return;
+        }
+        if self.bot.runner.is_running() || skua::cs_running(&self.bot) {
+            self.armed = None;
+            return;
+        }
+        if armed.since.elapsed() >= ARMED_START_TIMEOUT {
+            self.refuse_armed("Not started: login timed out after 120 s.".into());
+            return;
+        }
+        let snap = self.bot.state.snapshot();
+        if !(snap.logged_in && !snap.map.trim().is_empty() && !snap.map_loading) {
+            ctx.request_repaint_after(Duration::from_millis(500));
+            return;
+        }
+        let current = grimlite_bot::engine::run_record::bot_account_hash(&self.bot);
+        if current.as_deref() != Some(armed.account.as_str()) {
+            self.refuse_armed("Not started: logged into a different account.".into());
+            return;
+        }
+        self.armed = None;
+        self.run_last_script_unattended(&armed.account);
+    }
+
+    fn run_last_script_unattended(&mut self, account_hash: &str) {
+        self.last_scripts = last_script::LastScriptStore::load(&self.last_scripts_path);
+        let Some(last) = self.last_scripts.get(account_hash) else {
+            self.refuse_armed("Not started: no saved last script for this account.".into());
+            return;
+        };
+        if !last.path.is_file() {
+            self.refuse_armed(format!(
+                "Not started: last script \"{}\" could not be found.",
+                last.display_name()
+            ));
+            return;
+        }
+        match last.format {
+            ScriptFormat::SkuaCs => {
+                let (report, approval) = match skua::preview_cs(&last.path, &self.root) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        self.refuse_armed(format!("Not started: {e}"));
+                        return;
+                    }
+                };
+                if let Some(reason) = report.blocked_reason() {
+                    self.refuse_armed(format!("Not started: {reason}"));
+                    return;
+                }
+                self.refresh_permissions();
+                let record = approval.record();
+                match check_cs_with(&self.state, &record, None) {
+                    CsCheck::Approved { .. } => {
+                        self.start_cs(last.path, &record, true, None, false);
+                    }
+                    _ => {
+                        if let Some(library) = self.library_to_read(&record) {
+                            self.with_folder(
+                                Some(library),
+                                AfterRead::UnattendedStart {
+                                    title: last.display_name(),
+                                    path: last.path,
+                                    record,
+                                },
+                            );
+                        } else {
+                            self.refuse_armed(format!(
+                                "Not started: {} changed since you approved it. Open Scripts to review.",
+                                last.display_name()
+                            ));
+                        }
+                    }
+                }
+            }
+            ScriptFormat::Gbot | ScriptFormat::Chain => {
+                let raw = match grimlite_bot::script_library::read_script(&last.path) {
+                    Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+                    Err(e) => {
+                        self.refuse_armed(format!("Not started: could not read {}: {e}", last.path.shown()));
+                        return;
+                    }
+                };
+                let sha256 = sha256_hex(raw.as_bytes());
+                let is_chain = ScriptFormat::of_my_file(&last.path) == Some(ScriptFormat::Chain)
+                    || last.path.extension().and_then(|e| e.to_str()) == Some("bqchain");
+                let report = if is_chain {
+                    analyze_chain_text(&raw)
+                } else {
+                    risk::analyze_gbot_from(&raw, &last.path)
+                };
+                if let Some(reason) = report.blocked_reason() {
+                    self.refuse_armed(format!("Not started: {reason}"));
+                    return;
+                }
+                self.refresh_permissions();
+                if !gate::may_run(&self.state, &report.approval_key) {
+                    self.refuse_armed(format!(
+                        "Not started: {} changed since you approved it. Open Scripts to review.",
+                        last.display_name()
+                    ));
+                    return;
+                }
+                let saved = self.local_options.get_for(&self.root, &last.path, &sha256).cloned();
+                self.defaults_run = None;
+                self.requests.push(ScriptsRequest::Run {
+                    path: last.path,
+                    raw,
+                    options: saved,
+                });
+            }
+            ScriptFormat::Lua => {
+                self.refuse_armed("Not started: Lua plugins cannot be auto-started.".into());
+            }
+        }
+    }
+
     /// Starts the tab's last used script (`.cs`, `.gbot`, or `.bqchain`) directly using saved
     /// options, or falls back to the loaded `.gbot` commands.
     pub(crate) fn run_last_script(&mut self) {
+        self.armed = None;
         self.sync_last_script_account();
         match self.tab_last_script.clone() {
             Some(last_script::TabLastScript::File(last)) => {
@@ -1532,6 +1689,7 @@ impl ScriptsWindow {
     }
 
     fn begin_run_direct(&mut self, title: String, path: PathBuf) {
+        self.armed = None;
         let raw = match grimlite_bot::script_library::read_script(&path) {
             Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
             Err(e) => {
@@ -1814,6 +1972,7 @@ impl ScriptsWindow {
     /// actually run. The key is the SHA-256 of the file's raw bytes, or, when it includes other
     /// files, a SHA-256 over all of them; the launcher checks the same key before it starts.
     fn begin_run_cs(&mut self, title: String, path: PathBuf) {
+        self.armed = None;
         self.review_cs(title, path, true);
     }
 
@@ -1833,6 +1992,7 @@ impl ScriptsWindow {
         open_options: bool,
         skip_options: bool,
     ) {
+        self.armed = None;
         let (report, approval) = match skua::preview_cs(&path, &self.root) {
             Ok(v) => v,
             Err(e) => {
@@ -1887,7 +2047,7 @@ impl ScriptsWindow {
         self.status = Some((true, "Checking...".into()));
     }
 
-    fn poll_folder_read(&mut self) {
+    pub(crate) fn poll_folder_read(&mut self) {
         let Some(waiting) = &self.folder_read else { return };
         let read = match waiting.done.try_recv() {
             Ok(read) => read,
@@ -1922,6 +2082,16 @@ impl ScriptsWindow {
                     if allow { self.state.grant_trade_cs(&record); }
                     else { self.state.revoke_trade_cs(&record); }
                     self.save_state();
+                }
+            }
+            AfterRead::UnattendedStart { title, path, record } => {
+                self.refresh_permissions();
+                if matches!(check_cs_with(&self.state, &record, read), CsCheck::Approved { .. }) {
+                    self.start_cs(path, &record, true, read, false);
+                } else {
+                    self.refuse_armed(format!(
+                        "Not started: {title} changed since you approved it. Open Scripts to review."
+                    ));
                 }
             }
         }
@@ -4389,6 +4559,203 @@ mod relogin_box_tests {
         assert!(w_b2.has_last_script());
         assert_eq!(w_b2.last_script_label().as_deref(), Some("Gold Bot"));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn armed_start_fires_once_after_login_for_matching_account() {
+        let dir = std::env::temp_dir().join(format!("bq-armed-fire-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let state_path = dir.join("scripts.json");
+        let gbot_path = dir.join("Gold.gbot");
+        let gbot_raw = r#"{"Commands":{"$values":[]}}"#;
+        std::fs::write(&gbot_path, gbot_raw).unwrap();
+
+        let bot = Bot::new();
+        let mut w = ScriptsWindow::with_paths(bot.clone(), dir.clone(), state_path.clone());
+        // Pre-approve this exact gbot so unattended start runs without a review dialog.
+        let report = risk::analyze_gbot_from(gbot_raw, &gbot_path);
+        w.state.approve(&report.approval_key);
+        assert!(w.save_state());
+
+        let alice_hash = grimlite_bot::engine::run_record::account_hash("Alice").unwrap();
+        w.last_scripts
+            .set(
+                &alice_hash,
+                last_script::LastScript {
+                    title: "Gold Bot".into(),
+                    path: gbot_path,
+                    format: ScriptFormat::Gbot,
+                },
+                &w.last_scripts_path,
+            )
+            .unwrap();
+
+        let ctx = Context::default();
+        w.arm_last_script(alice_hash, Instant::now());
+        // Before login it stays armed and emits no requests.
+        w.poll_armed_start(&ctx);
+        assert!(w.is_armed());
+        assert!(w.requests.is_empty());
+
+        // Login with map still loading stays armed.
+        bot.state.update_player(grimlite_bot::state::PlayerSnapshot {
+            logged_in: true,
+            username: "Alice".into(),
+            map: "battleon".into(),
+            map_loading: true,
+            ..Default::default()
+        });
+        w.poll_armed_start(&ctx);
+        assert!(w.is_armed());
+        assert!(w.requests.is_empty());
+
+        // Once map is loaded it fires exactly once and disarms.
+        bot.state.update_player(grimlite_bot::state::PlayerSnapshot {
+            logged_in: true,
+            username: "Alice".into(),
+            map: "battleon".into(),
+            map_loading: false,
+            ..Default::default()
+        });
+        w.poll_armed_start(&ctx);
+        assert!(!w.is_armed());
+        assert_eq!(w.requests.len(), 1);
+        assert!(w.pending.is_none());
+
+        // Subsequent poll does not fire again.
+        w.poll_armed_start(&ctx);
+        assert_eq!(w.requests.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn armed_start_never_fires_for_another_account() {
+        let dir = std::env::temp_dir().join(format!("bq-armed-wrong-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let state_path = dir.join("scripts.json");
+        let bot = Bot::new();
+        let mut w = ScriptsWindow::with_paths(bot.clone(), dir.clone(), state_path);
+        let alice_hash = grimlite_bot::engine::run_record::account_hash("Alice").unwrap();
+        w.arm_last_script(alice_hash, Instant::now());
+
+        bot.state.update_player(grimlite_bot::state::PlayerSnapshot {
+            logged_in: true,
+            username: "Bob".into(),
+            map: "battleon".into(),
+            map_loading: false,
+            ..Default::default()
+        });
+        w.poll_armed_start(&Context::default());
+        assert!(!w.is_armed());
+        assert!(w.requests.is_empty());
+        assert!(w.status.as_ref().is_some_and(|(ok, m)| !ok && m.contains("different account")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn armed_cs_start_refuses_changed_approval_without_review() {
+        let dir = std::env::temp_dir().join(format!("bq-armed-cs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let state_path = dir.join("scripts.json");
+        let cs_path = dir.join("Farm.cs");
+        std::fs::write(&cs_path, "// unapproved skua script\npublic class Farm {}\n").unwrap();
+
+        let bot = Bot::new();
+        bot.state.update_player(grimlite_bot::state::PlayerSnapshot {
+            logged_in: true,
+            username: "Alice".into(),
+            map: "battleon".into(),
+            map_loading: false,
+            ..Default::default()
+        });
+        let mut w = ScriptsWindow::with_paths(bot, dir.clone(), state_path);
+        let alice_hash = grimlite_bot::engine::run_record::account_hash("Alice").unwrap();
+        w.last_scripts
+            .set(
+                &alice_hash,
+                last_script::LastScript {
+                    title: "Farm".into(),
+                    path: cs_path,
+                    format: ScriptFormat::SkuaCs,
+                },
+                &w.last_scripts_path,
+            )
+            .unwrap();
+        w.arm_last_script(alice_hash, Instant::now());
+        w.poll_armed_start(&Context::default());
+
+        assert!(!w.is_armed());
+        assert!(w.pending.is_none(), "unattended start must never open a review window");
+        assert!(w.requests.is_empty());
+        assert!(w.status.as_ref().is_some_and(|(ok, m)| !ok && m.contains("Not started:")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn armed_start_expires_after_deadline() {
+        let dir = std::env::temp_dir().join(format!("bq-armed-exp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut w = ScriptsWindow::with_paths(Bot::new(), dir.clone(), dir.join("scripts.json"));
+        let alice_hash = grimlite_bot::engine::run_record::account_hash("Alice").unwrap();
+        w.arm_last_script(alice_hash, Instant::now() - ARMED_START_TIMEOUT - Duration::from_secs(1));
+        w.poll_armed_start(&Context::default());
+        assert!(!w.is_armed());
+        assert!(w.status.as_ref().is_some_and(|(ok, m)| !ok && m.contains("timed out")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn armed_start_skips_when_bot_running() {
+        let dir = std::env::temp_dir().join(format!("bq-armed-busy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let bot = Bot::new();
+        let mut w = ScriptsWindow::with_paths(bot.clone(), dir.clone(), dir.join("scripts.json"));
+        let alice_hash = grimlite_bot::engine::run_record::account_hash("Alice").unwrap();
+        w.arm_last_script(alice_hash, Instant::now());
+        bot.state.update_player(grimlite_bot::state::PlayerSnapshot {
+            logged_in: true,
+            username: "Alice".into(),
+            map: "battleon".into(),
+            map_loading: false,
+            ..Default::default()
+        });
+        let mut cfg = grimlite_bot::gbot::BotConfig::default();
+        cfg.commands.push(grimlite_bot::gbot::BotCommand::Delay { ms: 5_000 });
+        bot.runner.load_script(
+            "Busy".into(),
+            cfg,
+            None,
+            None,
+            grimlite_bot::script_library::gate::Provenance::Owner,
+        );
+        bot.try_start_bot().expect("starts busy bot");
+        w.poll_armed_start(&Context::default());
+        assert!(!w.is_armed());
+        assert!(w.requests.is_empty());
+        bot.runner.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn armed_start_disarms_when_account_refused() {
+        let dir = std::env::temp_dir().join(format!("bq-armed-refused-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let bot = Bot::new();
+        bot.relogin.block("account disabled");
+        let mut w = ScriptsWindow::with_paths(bot, dir.clone(), dir.join("scripts.json"));
+        let alice_hash = grimlite_bot::engine::run_record::account_hash("Alice").unwrap();
+        w.arm_last_script(alice_hash, Instant::now());
+        w.poll_armed_start(&Context::default());
+        assert!(!w.is_armed());
+        assert!(w.requests.is_empty());
+        assert!(w.status.as_ref().is_some_and(|(ok, m)| !ok && m.contains("Not started:")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

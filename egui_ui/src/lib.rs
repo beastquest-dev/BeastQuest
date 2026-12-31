@@ -1270,6 +1270,20 @@ impl GrimliteUi {
         self.tools.accounts.take_pending_launches()
     }
 
+    /// Arms this tab to run `account_hash`'s last script once login and map load finish.
+    pub fn arm_last_script(&mut self, account_hash: String, since: std::time::Instant) {
+        self.tools.scripts.arm_last_script(account_hash, since);
+    }
+
+    /// Polls any pending "Launch + last script" start and folder read on a background tab.
+    pub fn poll_background_armed(&mut self, ctx: &Context) {
+        if self.tools.scripts.is_armed() || self.tools.scripts.has_pending_folder_read() {
+            self.tools.scripts.poll_armed_start(ctx);
+            self.tools.scripts.poll_folder_read();
+            self.handle_scripts_requests(ctx);
+        }
+    }
+
     /// Returns any virtual key actions queued by floating on-screen key buttons during the last frame.
     pub fn take_pending_key_actions(&mut self) -> Vec<grimlite_bot::keys::VirtualKeyAction> {
         self.tools.floating_keys.take_pending_key_actions()

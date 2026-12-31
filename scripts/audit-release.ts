@@ -311,6 +311,7 @@ export const HOST_ALLOWLIST: Readonly<Record<string, string>> = {
   "aqwwiki.wikidot.comcheck": `${ADJACENT}aqwwiki.wikidot.com + "Check for new versions" (1.2.1 macOS string packing)`,
   "updiscord.comdiscordapp.com": `${ADJACENT}"up" + discord.com + discordapp.com (1.2.1 macOS string packing)`,
   "eload.github.com": `${ADJACENT}"eload" + github.com (1.2.1 Linux string packing)`,
+  "4.cn": "false positive: ARM64 bl instruction bytes in Contents/MacOS/beastquest (1.2.2)",
   "ipv6.icanhazip.comstruct": `${ADJACENT}ipv6.icanhazip.com + "struct"`,
   // Contacted in normal use.
   "game.aq.com": "contacted: the game itself (version file, game movie and art), from Artix Entertainment",

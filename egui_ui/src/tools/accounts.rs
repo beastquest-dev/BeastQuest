@@ -29,6 +29,7 @@ pub struct LaunchAccountSpec {
     pub username: String,
     pub password: String,
     pub server: String,
+    pub then_run_last: bool,
 }
 
 #[derive(Default)]
@@ -63,6 +64,8 @@ pub struct AccountsWindow {
     /// successfully or starts a new list.
     load_error: Option<LoadFailure>,
     confirm_start_new: bool,
+    /// Cached `last-scripts.json` loaded when the window opens, for hover text without per-frame disk I/O.
+    last_scripts_cache: crate::tools::scripts::last_script::LastScriptStore,
 }
 
 /// The saved list and the key that unlocks it.
@@ -126,6 +129,7 @@ impl AccountsWindow {
             files,
             load_error: None,
             confirm_start_new: false,
+            last_scripts_cache: crate::tools::scripts::last_script::LastScriptStore::default(),
         };
         window.reload();
         window
@@ -207,6 +211,39 @@ impl AccountsWindow {
         }
     }
 
+    fn build_launch_specs(&self, then_run_last: bool) -> Vec<LaunchAccountSpec> {
+        let server = self.selected_server.clone();
+        self.accounts
+            .iter()
+            .filter(|a| {
+                self.selected_accounts
+                    .contains(&a.username.to_ascii_lowercase())
+            })
+            .map(|a| LaunchAccountSpec {
+                username: a.username.clone(),
+                password: a.password.clone(),
+                server: server.clone(),
+                then_run_last,
+            })
+            .collect()
+    }
+
+    fn ticked_without_last_script(&self) -> Vec<&str> {
+        self.accounts
+            .iter()
+            .filter(|a| {
+                self.selected_accounts
+                    .contains(&a.username.to_ascii_lowercase())
+            })
+            .filter(|a| {
+                grimlite_bot::engine::run_record::account_hash(&a.username)
+                    .and_then(|h| self.last_scripts_cache.get(&h))
+                    .is_none()
+            })
+            .map(|a| a.username.as_str())
+            .collect()
+    }
+
     /// Takes any queued multi-launch account specs requested by the user this frame.
     pub fn take_pending_launches(&mut self) -> Vec<LaunchAccountSpec> {
         std::mem::take(&mut self.pending_launches)
@@ -224,6 +261,9 @@ impl AccountsWindow {
         if !self.was_open {
             self.was_open = true;
             self.reload();
+            let state_path = grimlite_bot::script_library::state::default_state_path();
+            let last_path = crate::tools::scripts::last_script::LastScriptStore::path_for(&state_path);
+            self.last_scripts_cache = crate::tools::scripts::last_script::LastScriptStore::load(&last_path);
         }
 
         // Apply async "Import from Form" result if available.
@@ -375,25 +415,43 @@ impl AccountsWindow {
                                             ui,
                                             &btn_lbl,
                                             selected_count > 0,
-                                            [96.0, crate::theme::Space::CONTROL_H_COMPACT],
+                                            [88.0, crate::theme::Space::CONTROL_H_COMPACT],
                                         )
                                         .on_hover_text("Open a tab for each ticked account and log it in")
                                         .clicked()
                                         {
-                                            let server = self.selected_server.clone();
-                                            let specs: Vec<LaunchAccountSpec> = self
-                                                .accounts
-                                                .iter()
-                                                .filter(|a| {
-                                                    self.selected_accounts
-                                                        .contains(&a.username.to_ascii_lowercase())
-                                                })
-                                                .map(|a| LaunchAccountSpec {
-                                                    username: a.username.clone(),
-                                                    password: a.password.clone(),
-                                                    server: server.clone(),
-                                                })
-                                                .collect();
+                                            let specs = self.build_launch_specs(false);
+                                            if !specs.is_empty() {
+                                                self.pending_launches.extend(specs);
+                                                self.selected_accounts.clear();
+                                                close_after_login = true;
+                                            }
+                                        }
+
+                                        let last_lbl = if selected_count > 0 {
+                                            format!("Launch + last ({selected_count})")
+                                        } else {
+                                            "Launch + last".to_string()
+                                        };
+                                        let missing = self.ticked_without_last_script();
+                                        let last_hover = if missing.is_empty() {
+                                            "Open each ticked account, log in, and run its last script.".to_string()
+                                        } else {
+                                            format!(
+                                                "Open each ticked account, log in, and run its last script.\nNo last script saved for: {}",
+                                                missing.join(", ")
+                                            )
+                                        };
+                                        if green_action_button(
+                                            ui,
+                                            &last_lbl,
+                                            selected_count > 0,
+                                            [132.0, crate::theme::Space::CONTROL_H_COMPACT],
+                                        )
+                                        .on_hover_text(last_hover)
+                                        .clicked()
+                                        {
+                                            let specs = self.build_launch_specs(true);
                                             if !specs.is_empty() {
                                                 self.pending_launches.extend(specs);
                                                 self.selected_accounts.clear();
@@ -1430,6 +1488,7 @@ mod tests {
                 },
                 load_error: None,
                 confirm_start_new: false,
+                last_scripts_cache: crate::tools::scripts::last_script::LastScriptStore::default(),
             };
             for add_field in [false, visible] {
                 window.show_add_password = add_field;
@@ -1912,6 +1971,27 @@ mod tests {
         assert_eq!(utc_stamp(0), "19700101-000000");
         assert_eq!(utc_stamp(1_798_761_600 + 3_661), "20270101-010101");
         assert_eq!(utc_stamp(951_782_400), "20000229-000000");
+    }
+
+    #[test]
+    fn launch_with_last_script_sets_flag_only_for_ticked() {
+        let (dir, files) = temp_files("launchlast");
+        let mut window = AccountsWindow::with_files(Bot::new(), files);
+        window.accounts = vec![acct("Alice", "one"), acct("Bob", "two"), acct("Cara", "three")];
+        window.selected_server = "Artix".to_string();
+        window.selected_accounts.insert("alice".to_string());
+        window.selected_accounts.insert("cara".to_string());
+
+        let with_last = window.build_launch_specs(true);
+        assert_eq!(with_last.len(), 2);
+        assert!(with_last.iter().all(|s| s.then_run_last && s.server == "Artix"));
+        let names: Vec<&str> = with_last.iter().map(|s| s.username.as_str()).collect();
+        assert_eq!(names, vec!["Alice", "Cara"]);
+
+        let plain = window.build_launch_specs(false);
+        assert_eq!(plain.len(), 2);
+        assert!(plain.iter().all(|s| !s.then_run_last));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

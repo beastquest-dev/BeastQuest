@@ -3131,6 +3131,12 @@ impl ApplicationHandler<RuffleEvent> for App {
                     grimlite_egui::TabBarAction::LaunchAccounts(specs) => {
                         let mut reused_active = false;
                         for spec in specs {
+                            let arm_hash = spec
+                                .then_run_last
+                                .then(|| {
+                                    grimlite_bot::engine::run_record::account_hash(&spec.username)
+                                })
+                                .flatten();
                             if !reused_active
                                 && let Some(active_bot) = main_window.gui.active_bot()
                                 && !active_bot.is_logged_in()
@@ -3141,10 +3147,24 @@ impl ApplicationHandler<RuffleEvent> for App {
                                     spec.password,
                                     spec.server,
                                 );
+                                if let Some(hash) = arm_hash {
+                                    main_window.gui.arm_last_script(
+                                        &active_bot,
+                                        hash,
+                                        std::time::Instant::now(),
+                                    );
+                                }
                             } else if let Some(bot) =
                                 main_window.gui.create_new_tab(&mut main_window.player)
                             {
                                 bot.spawn_auto_login(spec.username, spec.password, spec.server);
+                                if let Some(hash) = arm_hash {
+                                    main_window.gui.arm_last_script(
+                                        &bot,
+                                        hash,
+                                        std::time::Instant::now(),
+                                    );
+                                }
                             }
                         }
                         true

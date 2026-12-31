@@ -121,6 +121,7 @@ dependencies = [
  "ndk-context",
  "ndk-sys",
  "num_enum",
+ "simd_cesu8",
  "thiserror 2.0.21",
 ]
 
@@ -129,6 +130,23 @@ name = "android-properties"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fc7eb209b1518d6bb87b283c20095f5228ecda460da70b44f0802523dea6da04"
+
+[[package]]
+name = "android_log-sys"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "84521a3cf562bc62942e294181d9eef17eb38ceb8c68677bc49f144e4c3d4f8d"
+
+[[package]]
+name = "android_logger"
+version = "0.15.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dbb4e440d04be07da1f1bf44fb4495ebd58669372fe0cffa6e48595ac5bd88a3"
+dependencies = [
+ "android_log-sys",
+ "env_filter",
+ "log",
+]
 
 [[package]]
 name = "android_system_properties"
@@ -342,7 +360,7 @@ checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
 
 [[package]]
 name = "beastquest"
-version = "1.2.1"
+version = "1.2.2"
 dependencies = [
  "anyhow",
  "ashpd",
@@ -412,7 +430,7 @@ dependencies = [
 
 [[package]]
 name = "beastquest-cli"
-version = "1.2.1"
+version = "1.2.2"
 dependencies = [
  "clap",
  "grimlite_bot",
@@ -1770,6 +1788,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "env_filter"
+version = "0.1.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1bf3c259d255ca70051b30e2e95b5446cdb8949ac4cd22c0d7fd634d89f568e2"
+dependencies = [
+ "log",
+ "regex",
+]
+
+[[package]]
 name = "env_home"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2503,7 +2531,7 @@ dependencies = [
 
 [[package]]
 name = "grimlite-headless"
-version = "1.2.1"
+version = "1.2.2"
 dependencies = [
  "async-task",
  "dirs",
@@ -2524,8 +2552,39 @@ dependencies = [
 ]
 
 [[package]]
+name = "grimlite_android"
+version = "1.2.2"
+dependencies = [
+ "android-activity",
+ "android_logger",
+ "async-task",
+ "egui",
+ "egui-wgpu",
+ "futures",
+ "grimlite_bot",
+ "grimlite_egui",
+ "grimlite_frontend",
+ "jni 0.22.4",
+ "log",
+ "ndk",
+ "rayon",
+ "reqwest",
+ "ruffle_core",
+ "ruffle_frontend_utils",
+ "ruffle_render",
+ "ruffle_render_software",
+ "ruffle_render_wgpu",
+ "rustls",
+ "rustls-platform-verifier",
+ "serde_json",
+ "tokio",
+ "url",
+ "wgpu",
+]
+
+[[package]]
 name = "grimlite_bot"
-version = "1.2.1"
+version = "1.2.2"
 dependencies = [
  "anyhow",
  "bzip2",
@@ -2553,7 +2612,7 @@ dependencies = [
 
 [[package]]
 name = "grimlite_egui"
-version = "1.2.1"
+version = "1.2.2"
 dependencies = [
  "arboard",
  "egui",
@@ -2566,7 +2625,7 @@ dependencies = [
 
 [[package]]
 name = "grimlite_frontend"
-version = "1.2.1"
+version = "1.2.2"
 dependencies = [
  "async-channel",
  "bytemuck",
@@ -2582,7 +2641,7 @@ dependencies = [
 
 [[package]]
 name = "grimlite_host"
-version = "1.2.1"
+version = "1.2.2"
 dependencies = [
  "anyhow",
  "asc",
@@ -5423,6 +5482,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "48e13bd8c0e9365c43cfa5c9e8f9ad49d3c8444926c9aac819e0e4dc503c8fdf"
 dependencies = [
  "once_cell",
+ "ring",
  "rustls-pki-types",
  "rustls-webpki",
  "subtle",

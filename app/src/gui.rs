@@ -293,6 +293,20 @@ impl RuffleGui {
             .map(|(_, bot)| bot.clone())
     }
 
+    /// Arms the tab owning `bot` to start `account_hash`'s last script once login and map load finish.
+    pub fn arm_last_script(
+        &mut self,
+        bot: &Arc<grimlite_bot::Bot>,
+        account_hash: String,
+        since: std::time::Instant,
+    ) {
+        if let Some((tab_id, _)) = self.tab_bots.iter().find(|(_, b)| Arc::ptr_eq(b, bot))
+            && let Some(tab_ui) = self.tab_uis.get_mut(tab_id)
+        {
+            tab_ui.arm_last_script(account_hash, since);
+        }
+    }
+
     pub fn set_active_tab(&mut self, tab_id: u64) {
         self.active_tab_id = tab_id;
         self.control_registry.set_active(tab_id);
@@ -427,6 +441,13 @@ impl RuffleGui {
                 let _ = self
                     .event_loop
                     .send_event(RuffleEvent::GrimliteTabAction(action));
+            }
+        }
+
+        // Poll armed "Launch + last script" starts on background tabs as well.
+        for (&tab_id, tab_ui) in &mut self.tab_uis {
+            if tab_id != self.active_tab_id {
+                tab_ui.poll_background_armed(egui_ctx);
             }
         }
 
