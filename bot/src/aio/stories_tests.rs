@@ -603,3 +603,12 @@ fn every_shipped_reason_is_short_and_plain() {
         assert!(why.len() < 130 && !why.ends_with('.') && !item.is_empty(), "{quest} {item}: {why}");
     }
 }
+
+#[test]
+fn a_wiki_drop_is_found_whatever_the_ellipsis_or_apostrophe() {
+    assert!(!wiki_spots(8898, "Mr Ded... Dead").is_empty());
+    assert!(!wiki_spots(8898, "Mr Ded\u{2026} Dead").is_empty());
+    assert!(!wiki_spots(10662, "Legionnaire\u{2019}s Anima").is_empty());
+    assert!(!wiki_spots(10662, "legionnaire's anima").is_empty());
+    assert!(wiki_spots(1, "Mr Ded... Dead").is_empty());
+}

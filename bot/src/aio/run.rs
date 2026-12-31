@@ -185,8 +185,8 @@ pub(super) trait World {
     /// The map the character stands in and what `login`'s file says about monsters. The file
     /// is saved when `with` says it changed it.
     fn sight(&self, login: &str, with: &mut dyn FnMut(Option<&Room>, &mut Memory) -> bool);
-    /// Scans and plans. `None` while the character is loading.
-    fn look(&self) -> Option<Plan>;
+    /// Scans and plans. `None` while the character is loading, `Err` when its goals can't be read.
+    fn look(&self) -> Option<Result<Plan, String>>;
     fn start(&self, spot: &Spot) -> Result<(), String>;
     /// `None` until the game has sent the reputations.
     fn standing(&self, reputation: i32) -> Option<Standing>;
@@ -226,6 +226,14 @@ pub(super) trait World {
     fn class_routes(&self, step: &Step, state: &class::StateNow) -> Result<Vec<QuestChain>, String>;
     fn start_class(&self, chain: &QuestChain, ac: u64) -> Result<(), String>;
     fn restore(&self, login: &str, items: &[String], training: &str) -> Result<(), String>;
+    /// Remembers the outfit a rank run takes off, until it is back on.
+    fn lend_outfit(&self, _login: &str, _items: &[String], _training: &str) {}
+    /// Puts back an outfit an earlier plan left pending for this character. `Err` while it still is.
+    fn finish_outfit(&self) -> Result<(), String> {
+        Ok(())
+    }
+    /// ACs the last class run sent to the game. `None` when that is not known.
+    fn class_acs_spent(&self) -> Option<u64>;
     /// Where a story stands. None while the game can't be read.
     fn story(&self, slot: i32) -> Option<StoryNow>;
     /// What plays the rest of a story from where it stands. None while the game can't be read.
@@ -389,8 +397,8 @@ pub(super) struct Player<'a, W: World> {
     gear_visited: HashSet<(i32, u32)>,
     /// A piece its shop had nothing for, with the level at which the shop has the next one.
     gear_next: HashMap<(i32, Slot), i32>,
-    /// The next trip waits until the character has this much gold.
-    gear_waits_for: i64,
+    /// A piece its shop was short for waits until the character has this much gold.
+    gear_waits_for: HashMap<(i32, Slot), i64>,
     /// Enhancement types without a proven shop, already named in the log.
     gear_unproven: HashSet<i32>,
     /// The log already says that this plan may not buy enhancements.
@@ -451,7 +459,7 @@ impl<'a, W: World> Player<'a, W> {
             no_leveling: None,
             gear_visited: HashSet::new(),
             gear_next: HashMap::new(),
-            gear_waits_for: 0,
+            gear_waits_for: HashMap::new(),
             gear_unproven: HashSet::new(),
             gear_refused: false,
             no_buying: false,
@@ -490,7 +498,7 @@ impl<'a, W: World> Player<'a, W> {
         self.show();
 
         self.present()?;
-        let plan = self.wait_for(|world| world.look())?;
+        let plan = self.wait_for(|world| world.look())?.map_err(Halt::stopped)?;
         // The character can change while it is read.
         let me = self.present()?;
         let level = me.level;
@@ -561,8 +569,8 @@ impl<'a, W: World> Player<'a, W> {
             }
         };
         self.list(&plan, Some(&step.title));
-        // Gold is left alone while it is what the step collects.
-        if !matches!(playable(step), Some(Play::Farm(Need::Gold, _))) && self.gear_trip(&me)? {
+        // Gold is left alone while it is what the step collects, or what a class may cost.
+        if !matches!(playable(step), Some(Play::Farm(Need::Gold, _) | Play::Class)) && self.gear_trip(&me)? {
             // Stronger now, so the plan is looked at again.
             return Ok(());
         }
@@ -608,7 +616,7 @@ impl<'a, W: World> Player<'a, W> {
 
     /// The worn pieces that can be brought up now, when one of them is worth a trip.
     fn gear_wants(&mut self, me: &Me) -> Vec<Want> {
-        if self.no_buying || me.gold / gear::SHARE <= 0 || me.gold < self.gear_waits_for {
+        if self.no_buying || me.gold / gear::SHARE <= 0 {
             return Vec::new();
         }
         let Some(worn) = self.world.gear() else { return Vec::new() };
@@ -621,7 +629,12 @@ impl<'a, W: World> Player<'a, W> {
         }
         wants.retain(|want| {
             let early = self.gear_next.get(&(want.shop, want.slot)).is_some_and(|next| level < *next);
-            !early && !self.gear_visited.contains(&(want.shop, me.level))
+            // A piece that waited for gold goes back once there is enough, whatever else waits.
+            let open = match self.gear_waits_for.get(&(want.shop, want.slot)) {
+                Some(enough) => me.gold >= *enough,
+                None => !self.gear_visited.contains(&(want.shop, me.level)),
+            };
+            !early && open
         });
         if !wants.iter().any(|want| want.due) || !self.may_enhance() {
             return Vec::new();
@@ -658,6 +671,8 @@ impl<'a, W: World> Player<'a, W> {
                 return Ok(true);
             }
             self.gear_visited.insert((shop, me.level));
+            // Only this visit's shortfalls wait for gold.
+            self.gear_waits_for.retain(|(at, _), _| *at != shop);
             self.tell(format!("Going to the enhancement shop in {map}"));
             let items = match self.world.open_shop(shop, &map) {
                 Ok(items) => items,
@@ -692,8 +707,7 @@ impl<'a, W: World> Player<'a, W> {
                             want.word
                         ));
                         // At least what there was, so the next look can't go straight back.
-                        self.gear_waits_for = price.saturating_mul(gear::SHARE).max(me.gold);
-                        self.gear_visited.remove(&(shop, me.level));
+                        self.gear_waits_for.insert((shop, want.slot), price.saturating_mul(gear::SHARE).max(me.gold));
                         continue;
                     }
                 };
@@ -798,7 +812,7 @@ impl<'a, W: World> Player<'a, W> {
         }
         *looked = now;
         let waiting = waiting.clone();
-        let Some(plan) = self.world.look() else { return false };
+        let Some(Ok(plan)) = self.world.look() else { return false };
         let mut ready = plan.steps.iter().filter(|s| playable(s).is_some());
         let still = ready.clone().any(|s| s.title == waiting);
         !still || ready.any(|s| !self.gave_up.iter().any(|g| g.0 == s.title))
@@ -1353,6 +1367,13 @@ struct Shared {
     starts: std::sync::atomic::AtomicU64,
     /// On while the character is on a gear trip and may go on with it.
     trip: AtomicBool,
+    /// The outfit a rank run took off, until it is back on. A later Start on the same character
+    /// puts it back before any class step.
+    outfit: Mutex<Option<class::Outfit>>,
+    /// On while a pending outfit is being put on, so a new plan waits for it.
+    restoring: AtomicBool,
+    /// Threads waiting to put a pending outfit back on.
+    outfit_threads: std::sync::atomic::AtomicU32,
 }
 
 impl Shared {
@@ -1444,8 +1465,15 @@ impl AioRunner {
                     began: Instant::now(),
                     run_id: Mutex::new(None),
                     times: Kept::default(),
+                    class_coins: Mutex::new(None),
                 };
-                Player::new(&world, book, login).play();
+                world.wait_for_restore();
+                let played = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    Player::new(&world, book, login).play();
+                }));
+                if played.is_err() {
+                    world.after_panic();
+                }
             })
             .map(drop)
             .map_err(|e| format!("AIO Beast could not start: {e}"))
@@ -1493,6 +1521,12 @@ fn whole(value: &serde_json::Value) -> Option<i64> {
         serde_json::Value::String(text) => text.trim().parse().ok(),
         other => other.as_i64().or_else(|| other.as_f64().map(|n| n as i64)),
     }
+}
+
+/// Whether a run ended on a failed step of its own, which another spot or route can get past. A
+/// refusal (a right taken back, a consumption not allowed) is not one: it stops the plan.
+fn step_failed(progress: &crate::engine::progress::ProgressSnapshot) -> bool {
+    progress.failure.is_some() && !progress.denied
 }
 
 /// A run that ended, as the loop needs to know it.
@@ -1544,6 +1578,8 @@ struct BotWorld {
     run_id: Mutex<Option<String>>,
     /// The character's time book, read once.
     times: Kept,
+    /// The ACs in hand when the last class run started.
+    class_coins: Mutex<Option<i64>>,
 }
 
 impl BotWorld {
@@ -1557,8 +1593,31 @@ impl BotWorld {
         Some((login, seen))
     }
 
-    fn goals(login: &str) -> Option<Goals> {
-        GoalBook::of_login(login).ok().map(|book| book.goals)
+    fn goals(login: &str) -> Result<Goals, String> {
+        GoalBook::of_login(login).map(|book| book.goals).map_err(|why| format!("Cannot read the goals: {why}"))
+    }
+
+    /// Waits while an outfit left pending by an earlier plan is being put on.
+    fn wait_for_restore(&self) {
+        let from = Instant::now();
+        while self.shared.restoring.load(Ordering::Acquire) && from.elapsed() < LOADING_LIMIT {
+            if self.stop_asked().is_some() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    /// The loop panicked: its run must not go on alone, and a rank run's outfit goes back on.
+    fn after_panic(&self) {
+        tracing::error!("AIO Beast: the plan stopped on an internal error");
+        self.end("AIO Beast stopped because of an error.");
+        let outfit = self.shared.outfit.lock().clone().filter(|o| o.login == self.login);
+        if let Some(o) = outfit
+            && let Err(why) = self.put_back(&o.login, &o.items, &o.training)
+        {
+            tracing::warn!("AIO Beast: {why}");
+        }
     }
 }
 
@@ -1577,9 +1636,11 @@ impl BotWorld {
         }
         let before = last_run(&bot);
         chain.config.rest_below = REST_BELOW;
+        // Every run of the plan logs in again after a disconnect, as the plan's own waits expect.
+        chain.config.auto_relogin = true;
         let start = if let Some((source, ac)) = class {
             let mut start = super::classes::ClassStart::new(&chain.config, &self.login, ac)?;
-            let options = Self::goals(&self.login).ok_or("Cannot read class options.")?.options;
+            let options = Self::goals(&self.login)?.options;
             start.consumption = super::classes::Consumption::from_chain(source, &options);
             Some(start)
         } else { None };
@@ -1645,9 +1706,12 @@ impl World for BotWorld {
         Some(me)
     }
 
-    fn look(&self) -> Option<Plan> {
+    fn look(&self) -> Option<Result<Plan, String>> {
         let (login, seen) = self.seen()?;
-        let goals = Self::goals(&login)?;
+        let goals = match Self::goals(&login) {
+            Ok(goals) => goals,
+            Err(why) => return Some(Err(why)),
+        };
         let seen = if seen.all_classes.known().is_none() && self.read_bank_for_classes(&login, &goals) {
             self.seen()?.1
         } else {
@@ -1656,7 +1720,7 @@ impl World for BotWorld {
         let mut plan = plan(&seen, &goals, &self.facts);
         // A book that cannot be opened only means no measured times.
         let _ = self.times.with(&login, || TimeBook::of_login(&login), |times| times.fill(&mut plan, &seen));
-        Some(plan)
+        Some(Ok(plan))
     }
 
     fn sight(&self, login: &str, with: &mut dyn FnMut(Option<&Room>, &mut Memory) -> bool) {
@@ -1754,13 +1818,19 @@ impl World for BotWorld {
     }
     fn start_class(&self, chain: &QuestChain, ac: u64) -> Result<(), String> {
         let mut compiled = chain.compile()?;
-        compiled.config.auto_relogin = true;
+        *self.class_coins.lock() = self.coins();
         for cmd in &mut compiled.config.commands {
             if let crate::gbot::BotCommand::Kill { hunt, .. } = cmd { *hunt = false; }
         }
         self.launch(&chain.name, compiled, Some((chain, ac)))
     }
     fn restore(&self, login: &str, items: &[String], training: &str) -> Result<(), String> { self.put_back(login, items, training) }
+    fn lend_outfit(&self, login: &str, items: &[String], training: &str) {
+        *self.shared.outfit.lock() =
+            Some(class::Outfit { login: login.into(), items: items.to_vec(), training: training.into() });
+    }
+    fn finish_outfit(&self) -> Result<(), String> { self.pending_outfit() }
+    fn class_acs_spent(&self) -> Option<u64> { self.acs_spent() }
 
     fn story(&self, slot: i32) -> Option<StoryNow> {
         self.story_now(slot)
@@ -1787,7 +1857,7 @@ impl World for BotWorld {
             return going(&bot, run);
         }
         match runs.last().filter(|run| run.run_id == id) {
-            Some(run) => ended(run.outcome, run.reason, bot.progress.snapshot().failure.is_some()),
+            Some(run) => ended(run.outcome, run.reason, step_failed(&bot.progress.snapshot())),
             None if current.is_some() => {
                 ended(RunOutcome::StoppedByOwner, "Another script was started.".into(), false)
             }

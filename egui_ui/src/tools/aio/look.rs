@@ -11,7 +11,7 @@ use egui::Context;
 use grimlite_bot::Bot;
 use grimlite_bot::aio::facts::{CsvFacts, Facts};
 use grimlite_bot::aio::wiki::WikiFacts;
-use grimlite_bot::aio::goals::{GoalBook, GoalKind, Goals};
+use grimlite_bot::aio::goals::{GoalBook, GoalKind, Goals, changes_by_command};
 use grimlite_bot::aio::plan::{Plan, State, Step, Target, plan};
 use grimlite_bot::aio::scan::{Scan, TOP_STORY_VALUE, load_bank_in_game, scan};
 use grimlite_bot::aio::TOP_RANK;
@@ -44,7 +44,7 @@ pub(super) struct Progress {
     pub at_least: bool,
     pub done: bool,
     pub detail: String,
-    /// Measured minutes left, only when every part has been measured.
+    /// Measured minutes left, only when every part can be done now and has been measured.
     pub minutes: Option<u32>,
     /// Measured minutes that doing it early saves on the rest.
     pub saves: Option<u32>,
@@ -86,8 +86,13 @@ impl Group {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct View {
     pub progress: Vec<(GoalKind, Progress)>,
-    /// Measured minutes for the whole plan, only when every step has been measured.
+    /// Measured minutes for the steps that can be done now, only when each of them has been
+    /// measured. Level steps are left out of it, as nothing times leveling yet.
     pub minutes: Option<u32>,
+    /// Level steps were left out of `minutes`, so the real time is longer.
+    pub leveling: bool,
+    /// Some wanted steps can't be done now, so `minutes` leaves them out.
+    pub blocked: bool,
     pub steps: usize,
     /// The first step that is ready, with the reason it is first.
     pub first: Option<(String, String)>,
@@ -113,8 +118,9 @@ impl View {
 fn reach(target: &Target, scan: &Scan) -> Option<(f32, String)> {
     #[expect(clippy::cast_precision_loss, reason = "shown as a whole percent")]
     let part = |have: i64, want: i64| (have.max(0) as f32 / want.max(1) as f32).clamp(0.0, 1.0);
+    // Every reputation and class starts at rank 1, so rank 1 is none of the way.
     let rank_of = |rank: u32, top: u32| {
-        (part(i64::from(rank), i64::from(top)), format!("Rank {rank} of {top}"))
+        (part(i64::from(rank) - 1, i64::from(top) - 1), format!("Rank {rank} of {top}"))
     };
     match target {
         Target::Level { level } => scan
@@ -147,10 +153,23 @@ fn reach(target: &Target, scan: &Scan) -> Option<(f32, String)> {
     }
 }
 
-fn total_minutes<'a>(steps: impl Iterator<Item = &'a Step>) -> Option<u32> {
-    steps
-        .filter(|s| !matches!(s.state, State::Blocked(_)))
-        .try_fold(0_u32, |sum, s| Some(sum.saturating_add(s.time.takes?)))
+/// Measured minutes for the steps that can be done now, and whether level steps without a time
+/// were left out. `None` when any other step has no measured time.
+fn total_minutes<'a>(steps: impl Iterator<Item = &'a Step>) -> (Option<u32>, bool) {
+    let mut leveling = false;
+    let mut sum = Some(0_u32);
+    for s in steps.filter(|s| !matches!(s.state, State::Blocked(_))) {
+        match (s.time.takes, &s.target) {
+            (Some(m), _) => sum = sum.map(|t| t.saturating_add(m)),
+            (None, Target::Level { .. }) => leveling = true,
+            (None, _) => sum = None,
+        }
+    }
+    (sum, leveling)
+}
+
+fn is_blocked(step: &Step) -> bool {
+    matches!(step.state, State::Blocked(_))
 }
 
 /// The plan with this character's measured times in it.
@@ -175,7 +194,11 @@ fn progress(kind: &GoalKind, scan: &Scan, goals: &Goals, facts: &dyn Facts, time
     if total == 0 {
         return Progress { detail: "Nothing for this is in the game data".into(), ..Progress::default() };
     }
-    let minutes = total_minutes(plan.steps.iter());
+    // A goal with a part that can't be done now or isn't timed has no time of its own.
+    let minutes = match total_minutes(plan.steps.iter()) {
+        (Some(m), false) if !left.iter().any(|s| is_blocked(s)) => Some(m),
+        _ => None,
+    };
     let saves = left.iter().filter_map(|s| s.time.saves).reduce(u32::saturating_add);
     if left.is_empty() {
         return Progress {
@@ -257,6 +280,7 @@ pub(super) fn view(scan: &Scan, goals: &Goals, facts: &dyn Facts, times: Option<
         State::Unsure(why) => Some((s.title.as_str(), why.as_slice())),
         _ => None,
     }));
+    let (minutes, leveling) = total_minutes(steps.iter());
     let mut notes = Vec::new();
     if let Some(why) = scan.all_classes.why() {
         notes.push(format!("Some classes may be missing: {why}."));
@@ -267,8 +291,10 @@ pub(super) fn view(scan: &Scan, goals: &Goals, facts: &dyn Facts, times: Option<
             .iter()
             .map(|g| (g.kind.clone(), progress(&g.kind, scan, goals, facts, times)))
             .collect(),
-        minutes: total_minutes(steps.iter()),
-        steps: steps.iter().filter(|s| !matches!(s.state, State::Blocked(_))).count(),
+        minutes,
+        leveling,
+        blocked: steps.iter().any(|s| s.wanted && is_blocked(s)),
+        steps: steps.iter().filter(|s| !is_blocked(s)).count(),
         first: steps
             .iter()
             .find(|s| s.state == State::Ready)
@@ -392,6 +418,9 @@ impl Folders {
     }
 }
 
+/// Why a change made while a command changed the goals was not saved.
+pub(super) const STALE: &str = "A command changed your goals while you were changing them here, so your change was not saved. These are the saved goals now. Press Scan again, then make your change again if you still want it.";
+
 /// Which login the game has now. Case and spaces do not make another character.
 pub(super) fn login_now(bot: &Bot) -> Option<String> {
     bot.read_player(|p| p.logged_in.then(|| p.username.trim().to_lowercase()))
@@ -401,8 +430,9 @@ pub(super) fn login_now(bot: &Bot) -> Option<String> {
 pub(super) enum Ask {
     /// Scan again. `open` also sends the saved goals back; `bank` also has the game open its bank.
     Look { login: String, seq: u64, bank: bool, open: bool },
-    /// Save these goals and plan them.
-    Edit { login: String, seq: u64, goals: Goals },
+    /// Save these goals and plan them. `by_command` is the count of command changes the goals
+    /// were read after: when a command changed the file since, they are not saved.
+    Edit { login: String, seq: u64, goals: Goals, by_command: u64 },
 }
 
 /// The saved goals of a character.
@@ -467,13 +497,13 @@ impl Worker {
 
     fn answer(&mut self, asks: Vec<Ask>) -> Vec<Answer> {
         // Only the newest change of a character counts, and one scan answers every wait for one.
-        let mut edits: Vec<(String, u64, Goals)> = Vec::new();
+        let mut edits: Vec<(String, u64, Goals, u64)> = Vec::new();
         let mut look: Option<(String, u64, bool, bool)> = None;
         for ask in asks {
             match ask {
-                Ask::Edit { login, seq, goals } => {
+                Ask::Edit { login, seq, goals, by_command } => {
                     edits.retain(|(l, ..)| *l != login);
-                    edits.push((login, seq, goals));
+                    edits.push((login, seq, goals, by_command));
                 }
                 Ask::Look { login, seq, bank, open } => {
                     let (b, o) = look
@@ -485,8 +515,17 @@ impl Worker {
             }
         }
         let mut out = Vec::new();
-        for (login, seq, goals) in edits {
+        for (login, seq, goals, by_command) in edits {
             self.seen = self.seen.max(seq);
+            if by_command != changes_by_command() {
+                // Saving would undo what the command changed, so the file is read again instead.
+                self.book = None;
+                let opened = Some(self.opened(&login));
+                let not_saved = Some(STALE.into());
+                let view = self.view(&login);
+                out.push(Answer { login, seq: self.seen, looked: false, opened, not_saved, view });
+                continue;
+            }
             let not_saved = match self.book(&login) {
                 Ok(book) => {
                     book.goals = goals;
@@ -503,20 +542,24 @@ impl Worker {
                 // A command may have changed the file since it was read.
                 self.book = None;
             }
-            let opened = open.then(|| match self.book(&login) {
-                Ok(b) => Opened { goals: b.goals.clone(), read_only: b.read_only, note: b.note.clone() },
-                Err(why) => Opened {
-                    goals: Goals::default(),
-                    read_only: true,
-                    note: Some(format!("Your goals can't be opened: {why}")),
-                },
-            });
+            let opened = open.then(|| self.opened(&login));
             let found = self.look(&login, bank);
             self.scan = found.map(|s| (login.clone(), s));
             let view = self.view(&login);
             out.push(Answer { login, seq: self.seen, looked: true, opened, not_saved: None, view });
         }
         out
+    }
+
+    fn opened(&mut self, login: &str) -> Opened {
+        match self.book(login) {
+            Ok(b) => Opened { goals: b.goals.clone(), read_only: b.read_only, note: b.note.clone() },
+            Err(why) => Opened {
+                goals: Goals::default(),
+                read_only: true,
+                note: Some(format!("Your goals can't be opened: {why}")),
+            },
+        }
     }
 
     fn view(&mut self, login: &str) -> Option<(View, Arc<Choices>)> {

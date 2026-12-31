@@ -75,6 +75,8 @@ pub struct TimeBook {
     path: PathBuf,
     /// The file is from a newer version or could not be opened, so it is left as it is.
     read_only: bool,
+    /// Why the file could not be read, when that and not a newer version made it read-only.
+    unread: Option<String>,
     gold: Paid,
     reputations: BTreeMap<i32, Paid>,
     /// Monsters seen, the damage done to them, and what each farm paid.
@@ -95,8 +97,9 @@ impl Kept {
         use_book: impl FnOnce(&mut TimeBook) -> T,
     ) -> Result<T, String> {
         let mut held = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        // A book that could not be read is opened again, so one read error does not lose a run.
         let (login, mut book) = match held.take() {
-            Some(known) if known.0 == login => known,
+            Some(known) if known.0 == login && known.1.unread.is_none() => known,
             _ => (login.to_owned(), open()?),
         };
         let used = use_book(&mut book);
@@ -119,15 +122,17 @@ impl TimeBook {
         let empty = |read_only| Self {
             path: path.clone(),
             read_only,
+            unread: None,
             gold: Paid::default(),
             reputations: BTreeMap::new(),
             memory: Memory::default(),
         };
         let text = match read_text_limited(&path, MAX_BYTES) {
             Ok(text) => text,
-            Err(e) => {
-                return empty(!matches!(e.kind(), ErrorKind::NotFound | ErrorKind::InvalidData));
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::InvalidData) => {
+                return empty(false);
             }
+            Err(e) => return Self { unread: Some(e.to_string()), ..empty(true) },
         };
         let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
             return empty(false);
@@ -161,6 +166,9 @@ impl TimeBook {
     }
 
     pub fn save(&self) -> Result<(), String> {
+        if let Some(why) = &self.unread {
+            return Err(format!("the measured times could not be read, so they are not saved: {why}"));
+        }
         if self.read_only {
             return Ok(());
         }
@@ -202,7 +210,7 @@ impl TimeBook {
     }
 
     /// Shows the leveling a run adds: goals found too strong go last, each new level they wait
-    /// for with its own step before them.
+    /// for with its own step before them. Nothing times leveling yet, so those steps have no time.
     pub fn add_leveling(&self, plan: &mut Plan, scan: &Scan) {
         let Some(&level) = scan.level.known() else { return };
         let (mut waiting, mut steps) = (Vec::new(), Vec::new());
@@ -223,7 +231,7 @@ impl TimeBook {
         for (until, step) in waiting {
             if until > reached {
                 reached = until;
-                let mut leveling = Step {
+                steps.push(Step {
                     sources: Vec::new(),
                     target: Target::Level { level: until },
                     title: leveling_title(until, &step.title),
@@ -232,12 +240,7 @@ impl TimeBook {
                     why: vec![format!("{} is too strong until then", step.title)],
                     time: Default::default(),
                     not_known: vec!["the time it takes"],
-                };
-                if let Some(minutes) = self.minutes(&leveling.target, scan) {
-                    leveling.time.takes = Some(minutes);
-                    leveling.not_known.clear();
-                }
-                steps.push(leveling);
+                });
             }
             steps.push(step);
         }
@@ -355,6 +358,34 @@ mod tests {
         let mut book = TimeBook::of_login(who).unwrap();
         book.add(Counted::Gold, 10, secs(200)).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), newer);
+    }
+
+    #[test]
+    fn a_read_error_is_not_a_silent_save_and_the_kept_book_opens_again() {
+        let dir = std::env::temp_dir().join(format!("bq-unread-{}", std::process::id()));
+        let key = AccountKey::try_from("fedcba9876543210".repeat(4)).unwrap();
+        let path = TimeBook::open(&dir, &key).path;
+        // A folder where the file should be cannot be read, and is neither missing nor damaged.
+        std::fs::create_dir_all(&path).unwrap();
+        let broken = TimeBook::open(&dir, &key);
+        assert!(broken.unread.is_some());
+        let why = broken.save().unwrap_err();
+        assert!(why.contains("could not be read"), "{why}");
+        let (kept, mut opened) = (Kept::default(), 0);
+        let mut save = |kept: &Kept| {
+            let open = || {
+                opened += 1;
+                Ok(TimeBook::open(&dir, &key))
+            };
+            kept.with("hero", open, |b| b.add(Counted::Gold, 500, secs(300))).unwrap()
+        };
+        assert!(save(&kept).is_err());
+        std::fs::remove_dir(&path).unwrap();
+        assert_eq!(save(&kept), Ok(()));
+        assert_eq!(save(&kept), Ok(()));
+        assert_eq!(opened, 2, "opened again once the read error was gone, then kept");
+        assert_eq!(TimeBook::open(&dir, &key).gold, Paid { seconds: 600, gained: 1000 });
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

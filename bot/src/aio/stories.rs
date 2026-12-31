@@ -142,7 +142,7 @@ static WIKI_DROPS: LazyLock<BTreeMap<String, Vec<WikiDrop>>> = LazyLock::new(|| 
     let file: WikiDropsFile = serde_json::from_str(include_str!("../../data/aio/story-drops.json")).unwrap_or_default();
     let mut drops: BTreeMap<String, Vec<WikiDrop>> = BTreeMap::new();
     for d in file.drops {
-        drops.entry(d.item.to_lowercase()).or_default().push(d);
+        drops.entry(super::wiki::name_key(&d.item)).or_default().push(d);
     }
     drops
 });
@@ -150,7 +150,8 @@ static WIKI_DROPS: LazyLock<BTreeMap<String, Vec<WikiDrop>>> = LazyLock::new(|| 
 /// Where the wiki says this quest's item drops. Quest items often share a name ("Soldiers
 /// Defeated"), and each one only drops for its own quest, so another quest's rows say nothing.
 fn wiki_spots(quest: i32, item: &str) -> Vec<&'static WikiDrop> {
-    let rows = WIKI_DROPS.get(&item.to_lowercase()).into_iter().flatten();
+    // The wiki and the game spell some names differently: an ellipsis character, curly quotes.
+    let rows = WIKI_DROPS.get(&super::wiki::name_key(item)).into_iter().flatten();
     rows.filter(|d| d.quests.contains(&quest)).collect()
 }
 

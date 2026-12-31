@@ -159,7 +159,10 @@ impl Farm {
         if rank < self.rank {
             return Some(Shut::Rank(self.rank));
         }
-        let quest = facts.quest(self.quest?)?;
+        // Missing quest data is never read as open.
+        let Some(quest) = facts.quest(self.quest?) else {
+            return Some(Shut::Unread("the quest data is missing".into()));
+        };
         if quest.slot > 0 && quest.value > 1 {
             match scan.story_step(quest.slot) {
                 Reading::Known(step) if step >= quest.value - 1 => {}
@@ -479,6 +482,13 @@ mod tests {
         steps[7] = 2;
         scan.stories = Reading::Known(Stories { fields: vec![Reading::Known(steps)] });
         assert_eq!(quests(&story, &scan).unwrap(), [13]);
+    }
+
+    #[test]
+    fn a_farm_whose_quest_is_not_in_the_facts_is_not_taken_as_open() {
+        let book = book(vec![farm(99, 100)]);
+        let why = quests(&book, &who(50, false, 1)).unwrap_err();
+        assert!(why.contains("the quest data is missing"), "{why}");
     }
 
     #[test]

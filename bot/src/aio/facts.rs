@@ -154,7 +154,8 @@ impl CsvFacts {
         for (n, q) in out.quests.iter().enumerate() {
             out.by_id.insert(q.id, n);
             reputations.extend(q.faction);
-            if q.once && q.slot >= 0 {
+            // Slot 0 holds no story: its step can never be read as done.
+            if q.once && q.slot > 0 {
                 out.stories.entry(q.slot).or_default().push(q.id);
             }
         }
@@ -351,6 +352,14 @@ impl Way {
                 .find_map(|i| ingredient_choice(facts, &i.name))
         })
     }
+}
+
+/// The choice a class's quest needs: only one every wiki row for the quest asks for, since a row
+/// without it is a way around it.
+pub(super) fn quest_choice(facts: &dyn Facts, class: &str) -> Option<BigChoice> {
+    let mut choices = facts.ways(class).iter().filter(|w| w.by_quest).map(|w| w.required_choice(facts));
+    let first = choices.next()??;
+    choices.all(|c| c == Some(first)).then_some(first)
 }
 
 /// A prerequisite may itself be made only by routes behind a permanent choice.

@@ -111,10 +111,15 @@ impl Caller for ControlCaller {
 
     fn start_class(&self, bot: &Arc<Bot>, hold_back: Rights, class: Option<&crate::aio::classes::ClassStart>) -> Result<(), String> {
         let host = self.host.upgrade().ok_or("BeastQuest is closing.")?;
-        if class.is_some() && (self.session.role != Role::Agent ||
-            ((!hold_back.has(super::permit::Right::Bank) || !hold_back.has(super::permit::Right::Shop))
-                && !host.risky_for_agents())) {
-            return Err("Class purchases and bank moves need Allow risky actions.".into());
+        if class.is_some() {
+            // A script helper never plays a class route; only the owner or an assistant does.
+            if self.session.role != Role::Agent {
+                return Err("A script helper cannot start a class route. Start AIO Beast yourself for this class.".into());
+            }
+            let released = !hold_back.has(super::permit::Right::Bank) || !hold_back.has(super::permit::Right::Shop);
+            if released && !host.risky_for_agents() {
+                return Err("Class purchases and bank moves need Allow risky actions.".into());
+            }
         }
         exec::start_checked_without(&host, &self.session, bot, hold_back, class).map_err(|e| e.message)
     }

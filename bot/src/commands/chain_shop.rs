@@ -3,6 +3,7 @@
 
 use super::CommandContext;
 use super::{item, map};
+use crate::aio::classes::owns;
 use crate::bank;
 use crate::engine::chain_act::{ChainAction, Part};
 use crate::engine::pace::ms;
@@ -105,8 +106,10 @@ fn say(ctx: &CommandContext<'_>, text: String) {
     ctx.bot.logs.push_script(text);
 }
 
+/// How many of `item` the bag holds. An owned class counts as one, whatever its class points.
 fn in_bag(ctx: &CommandContext<'_>, item: &str) -> u32 {
-    u32::try_from(ctx.bot.state.item_qty(0, item, false)).unwrap_or(0)
+    let qty = u32::try_from(ctx.bot.state.item_qty(0, item, false)).unwrap_or(0);
+    qty.max(u32::from(owns(&ctx.bot.state.inventory.read(), item)))
 }
 
 /// An empty bag means the game has not sent it: a character always carries something.
@@ -130,14 +133,9 @@ fn in_bank(ctx: &CommandContext<'_>, item: &str) -> Result<u32, String> {
     if !ctx.bot.state.bank_loaded() {
         return Err("The game did not send your bank list. Nothing was bought or moved.".into());
     }
-    Ok(ctx
-        .bot
-        .state
-        .bank
-        .read()
-        .iter()
-        .find(|i| same_name(&i.name, item))
-        .map_or(0, |i| u32::try_from(i.qty).unwrap_or(0)))
+    let bank = ctx.bot.state.bank.read();
+    let qty = bank.iter().find(|i| same_name(&i.name, item)).map_or(0, |i| u32::try_from(i.qty).unwrap_or(0));
+    Ok(qty.max(u32::from(owns(&bank, item))))
 }
 
 struct Want<'a> {

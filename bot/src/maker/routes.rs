@@ -256,6 +256,22 @@ fn quest(c: &Value, who: Fighter) -> Result<Vec<ChainStep>, String> {
     Ok(lines)
 }
 fn rep(name: &str, rank: u32, who: Fighter) -> Result<Vec<Vec<ChainStep>>, String> {
+    struct MakerFacts {
+        quests: Vec<crate::aio::facts::QuestFact>,
+        by_id: std::collections::HashMap<i32, usize>,
+        stories: std::collections::BTreeMap<i32, Vec<i32>>,
+    }
+    impl crate::aio::facts::Facts for MakerFacts {
+        fn quests(&self) -> &[crate::aio::facts::QuestFact] { &self.quests }
+        fn quest(&self, id: i32) -> Option<&crate::aio::facts::QuestFact> {
+            self.by_id.get(&id).map(|&i| &self.quests[i])
+        }
+        fn classes(&self) -> &[crate::aio::facts::ClassFact] { &[] }
+        fn class(&self, _name: &str) -> Option<&crate::aio::facts::ClassFact> { None }
+        fn reputations(&self) -> &[i32] { &[] }
+        fn stories(&self) -> &std::collections::BTreeMap<i32, Vec<i32>> { &self.stories }
+        fn gold_cap(&self) -> i64 { 100_000_000 }
+    }
     let r = ways::FarmBook::shipped()
         .reputations
         .iter()
@@ -268,7 +284,27 @@ fn rep(name: &str, rank: u32, who: Fighter) -> Result<Vec<Vec<ChainStep>>, Strin
         id: r.id.ok_or("Unknown faction number.")?,
         rank,
     };
-    let chains = ways::chains_for(&target, &scan, &CsvFacts::default())?;
+    let mut quests = Vec::new();
+    let mut by_id = std::collections::HashMap::new();
+    for farm in &r.farms {
+        if let Some(id) = farm.quest
+            && !by_id.contains_key(&id)
+        {
+            by_id.insert(id, quests.len());
+            quests.push(crate::aio::facts::QuestFact {
+                id,
+                slot: 0,
+                value: 0,
+                ..Default::default()
+            });
+        }
+    }
+    let facts = MakerFacts {
+        quests,
+        by_id,
+        stories: std::collections::BTreeMap::new(),
+    };
+    let chains = ways::chains_for(&target, &scan, &facts)?;
     let mut routes = vec![];
     for chain in chains {
         if let Some(f) = chain.farm {

@@ -96,6 +96,10 @@ impl BotWorld {
     }
 
     pub(super) fn buy_enhancement(&self, order: &Order) -> Result<(), Oops> {
+        self.buy_enhancement_in(order, SpendBook::shared())
+    }
+
+    fn buy_enhancement_in(&self, order: &Order, book: &SpendBook) -> Result<(), Oops> {
         self.on_trip(|bot, ctx| {
             if ctx.is_in_combat() {
                 return Err(Oops::Skip("a fight started".into()));
@@ -103,6 +107,9 @@ impl BotWorld {
             let Some(login) = login_of(bot) else {
                 return Err(Oops::Skip("the game is logged out".into()));
             };
+            if login != self.login {
+                return Err(Oops::Skip("another character is logged in".into()));
+            }
             let (map, gold) = bot.read_player(|p| (p.map.clone(), p.gold));
             if !map.eq_ignore_ascii_case(&order.want.map) || gold < order.listing.cost {
                 return Err(Oops::Skip("the character or its gold is not where it was".into()));
@@ -110,7 +117,9 @@ impl BotWorld {
             // The item must still be worn as it was when the enhancement was picked.
             let worn = pieces_of(&bot.state.inventory_list());
             let same = worn.get(order.want.slot).is_some_and(|now| {
-                now.item_id == order.want.piece.item_id && now.level == order.want.piece.level
+                now.item_id == order.want.piece.item_id
+                    && now.char_item_id == order.want.piece.char_item_id
+                    && now.level == order.want.piece.level
             });
             if !same {
                 return Err(Oops::Skip(format!("the {} was changed", order.want.word)));
@@ -119,7 +128,7 @@ impl BotWorld {
             if !self.caller.may_enhance() {
                 return Err(Oops::Skip("an assistant started this plan".into()));
             }
-            let line = SpendBook::shared()
+            let line = book
                 .record_gear(
                     &ChainPurchase {
                         login: &login,
@@ -142,7 +151,8 @@ impl BotWorld {
                 Err("it was stopped".into())
             };
             if let Err(why) = sent {
-                if let Err(e) = line.finish(false, Some(gold), Some(&why)) {
+                // Never sent, so it costs nothing and counts against no cap.
+                if let Err(e) = line.cancelled(&why) {
                     bot.logs.push_debug(format!("[AIO Beast] {e}"));
                 }
                 return Err(Oops::Skip(why));
@@ -191,6 +201,91 @@ mod tests {
     fn the_message_is_the_one_the_games_shop_sends() {
         assert_eq!(message(1, &order(Slot::Weapon, 1, 18)), "%xt%zm%enhanceItemShop%1%1%2972%141%");
         assert_eq!(message(7, &order(Slot::Class, 15654, 18)), "%xt%zm%enhanceItemShop%7%15654%3055%141%");
+    }
+
+    struct Quiet;
+    impl crate::host::FlashHost for Quiet {
+        fn call(&self, _: &str, _: &[FlashArg]) -> Result<String, crate::host::BotError> {
+            Ok("false".into())
+        }
+    }
+
+    /// `username` logged in at the shop's map with plenty of gold, wearing the sword `order` is
+    /// for as the item `char_item_id`, and a spend book of its own.
+    fn at_the_shop(username: &str, char_item_id: i32) -> (Arc<Bot>, BotWorld, Order, SpendBook, std::path::PathBuf) {
+        let order = order(Slot::Weapon, 1, 18);
+        let bot = Bot::new();
+        bot.set_host(Arc::new(Quiet));
+        bot.state.update_player(crate::state::PlayerSnapshot {
+            logged_in: true,
+            loaded: true,
+            alive: true,
+            hp: 100,
+            state: 1,
+            username: username.into(),
+            map: order.want.map.clone(),
+            gold: 100_000,
+            ..Default::default()
+        });
+        let sword = crate::game::state::parse_simple_item(&serde_json::json!({
+            "ItemID": 1, "CharItemID": char_item_id, "sName": "A sword", "sType": "Sword", "sES": "Weapon",
+            "bEquip": 1, "EnhID": 1, "EnhLvl": order.want.piece.level, "EnhPatternID": order.want.pattern, "ProcID": 0
+        }))
+        .unwrap();
+        *bot.state.inventory.write() = vec![sword];
+        let world = BotWorld {
+            login: "hero".into(),
+            data: OnceLock::new(),
+            bot: Arc::downgrade(&bot),
+            shared: Default::default(),
+            caller: Box::new(OwnerCaller),
+            facts: WikiFacts::new(Default::default()).unwrap(),
+            story_dirs: Default::default(),
+            stories: OnceLock::new(),
+            began: Instant::now(),
+            run_id: Mutex::new(None),
+            times: Kept::default(),
+            class_coins: Mutex::new(None),
+        };
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "bq-aio-enhance-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let book = SpendBook::open(dir.clone(), Arc::new(crate::engine::spend::SystemClock));
+        (bot, world, order, book, dir)
+    }
+
+    /// W2 P2-3: an enhancement whose message never left is cancelled and counts against no cap.
+    #[test]
+    fn an_enhancement_never_sent_costs_nothing() {
+        let (bot, world, order, book, dir) = at_the_shop("Hero", 11);
+        // A test tab has no game socket, so the send fails.
+        assert!(matches!(world.buy_enhancement_in(&order, &book), Err(Oops::Skip(_))));
+        let lines = book.today_lines(&book.account_key("hero").unwrap()).unwrap();
+        assert_eq!(lines.len(), 1);
+        assert_eq!((lines[0].sent, lines[0].counted()), (Some(false), 0));
+        bot.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// W2 P2-6: nothing is written down or sent for another character or another item.
+    #[test]
+    fn an_enhancement_is_only_for_the_plans_character_and_item() {
+        for (username, char_item_id, why) in
+            [("Other", 11, "another character"), ("Hero", 12, "was changed")]
+        {
+            let (bot, world, order, book, dir) = at_the_shop(username, char_item_id);
+            match world.buy_enhancement_in(&order, &book) {
+                Err(Oops::Skip(said)) => assert!(said.contains(why), "{said}"),
+                other => panic!("{other:?}"),
+            }
+            let login = username.to_lowercase();
+            assert!(book.today_lines(&book.account_key(&login).unwrap()).unwrap().is_empty());
+            bot.shutdown();
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 
     #[test]

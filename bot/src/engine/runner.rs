@@ -1978,7 +1978,7 @@ fn stop_denied(bot: &Arc<Bot>, run: &ActiveRun, running: &AtomicBool, outcome: R
     bot.logs.push_script(&line);
     bot.logs.push_debug(format!("[Bot] {line}"));
     run.note_end(outcome, why);
-    bot.publish_progress(&bot.progress.fail(why.to_string()));
+    bot.publish_progress(&bot.progress.deny(why.to_string()));
     running.store(false, Ordering::Release);
 }
 

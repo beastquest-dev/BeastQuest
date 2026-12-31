@@ -68,6 +68,7 @@ impl GoalKind {
             }
             Self::Class { name } => name_ok(name),
             Self::Reputation { id } => *id > 0,
+            // Slot 0 holds no story, but 1.2.2 offered it: a saved one still loads (`add` refuses a new one).
             Self::Story { slot } => *slot >= 0,
             Self::Level { level } => *level > 0,
             Self::Gold { amount } => *amount > 0,
@@ -163,6 +164,9 @@ impl Goals {
     /// Adds a goal at the end.
     pub fn add(&mut self, kind: GoalKind) -> Result<(), String> {
         kind.check()?;
+        if matches!(kind, GoalKind::Story { slot: 0 }) {
+            return Err("this goal is not filled in".into());
+        }
         if self.list.iter().any(|g| g.kind.same(&kind)) {
             return Err("this goal is already on the list".into());
         }

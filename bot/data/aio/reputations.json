@@ -39,7 +39,7 @@
      }
     },
     {
-     "name": "…And Called It Macaroni",
+     "name": "...And Called It Macaroni",
      "from": "Fablen's Quests",
      "rep": 300,
      "daily": false,
@@ -105,7 +105,7 @@
      "from": "Mysterious Visitor's Quests",
      "rep": 1000,
      "daily": false,
-     "memberOnly": false,
+     "memberOnly": true,
      "rare": false,
      "seasonal": false,
      "csvMember": {
@@ -761,7 +761,7 @@
      "from": "Faith's Quests",
      "rep": 300,
      "daily": false,
-     "memberOnly": false,
+     "memberOnly": true,
      "rare": false,
      "seasonal": false,
      "csvMember": {
@@ -774,7 +774,7 @@
      "from": "Faith's Quests",
      "rep": 500,
      "daily": false,
-     "memberOnly": false,
+     "memberOnly": true,
      "rare": false,
      "seasonal": false,
      "csvMember": {
@@ -787,7 +787,7 @@
      "from": "Faith's Quests",
      "rep": 850,
      "daily": false,
-     "memberOnly": false,
+     "memberOnly": true,
      "rare": false,
      "seasonal": false,
      "csvMember": {
@@ -800,7 +800,7 @@
      "from": "Faith's Quests",
      "rep": 1750,
      "daily": false,
-     "memberOnly": false,
+     "memberOnly": true,
      "rare": false,
      "seasonal": false,
      "csvMember": {
@@ -813,7 +813,7 @@
      "from": "Faith's Quests",
      "rep": 3500,
      "daily": false,
-     "memberOnly": false,
+     "memberOnly": true,
      "rare": false,
      "seasonal": false,
      "csvMember": {
@@ -826,7 +826,7 @@
      "from": "Faith's Quests",
      "rep": 2000,
      "daily": true,
-     "memberOnly": false,
+     "memberOnly": true,
      "rare": true,
      "seasonal": false,
      "csvMember": {
@@ -1798,7 +1798,7 @@
      }
     },
     {
-     "name": "But… Our Stuff!",
+     "name": "But... Our Stuff!",
      "from": "Ravinos Brightglade's Quests",
      "rep": 400,
      "daily": false,
@@ -2000,7 +2000,7 @@
      }
     },
     {
-     "name": "Unlocking the Guardian's Mouth:",
+     "name": "Unlocking the Guardian's Mouth",
      "from": "Spirit of Aven Greywhorl's Quests",
      "rep": 1500,
      "daily": false,
@@ -2010,7 +2010,7 @@
      "csvMember": null
     },
     {
-     "name": "Defeat the Guardian Spirit:",
+     "name": "Defeat the Guardian Spirit",
      "from": "Spirit of Aven Greywhorl's Quests",
      "rep": 1500,
      "daily": false,
@@ -2020,7 +2020,7 @@
      "csvMember": null
     },
     {
-     "name": "Strengthen the Bond (Farming Quest):",
+     "name": "Strengthen the Bond (Farming Quest)",
      "from": "Spirit of Aven Greywhorl's Quests",
      "rep": 300,
      "daily": false,
@@ -2948,7 +2948,7 @@
      }
     },
     {
-     "name": "Time is running out…",
+     "name": "Time is running out...",
      "from": "Kairos' Quests",
      "rep": 1000,
      "daily": false,
@@ -2958,7 +2958,7 @@
      "csvMember": null
     },
     {
-     "name": "Time never truly dies…",
+     "name": "Time never truly dies...",
      "from": "Kairos' Quests",
      "rep": 350,
      "daily": false,
@@ -4283,7 +4283,7 @@
      "from": "Michem's Quests",
      "rep": 500,
      "daily": false,
-     "memberOnly": false,
+     "memberOnly": true,
      "rare": false,
      "seasonal": false,
      "csvMember": {
@@ -4569,7 +4569,7 @@
      "from": "Vayle's Quests",
      "rep": 750,
      "daily": false,
-     "memberOnly": false,
+     "memberOnly": true,
      "rare": false,
      "seasonal": false,
      "csvMember": {
@@ -4709,7 +4709,7 @@
      "from": "Vayle's Quests",
      "rep": 500,
      "daily": false,
-     "memberOnly": false,
+     "memberOnly": true,
      "rare": false,
      "seasonal": false,
      "csvMember": {
@@ -5391,7 +5391,7 @@
    "memberOnly": null,
    "quests": [
     {
-     "name": "Help Professor Maedoc:",
+     "name": "Help Professor Maedoc",
      "from": "Maedoc's Quests",
      "rep": 1000,
      "daily": false,
@@ -5401,7 +5401,7 @@
      "csvMember": null
     },
     {
-     "name": "Fungal Networking:",
+     "name": "Fungal Networking",
      "from": "Maedoc's Quests",
      "rep": 1000,
      "daily": false,
@@ -5561,7 +5561,7 @@
      "csvMember": null
     },
     {
-     "name": "All That Glitters…",
+     "name": "All That Glitters...",
      "from": "Geopetal's Quests",
      "rep": 500,
      "daily": false,
@@ -6040,7 +6040,7 @@
    "memberOnly": null,
    "quests": [
     {
-     "name": "Help Professor Warlic:",
+     "name": "Help Professor Warlic",
      "from": "Warlic's Quests",
      "rep": 200,
      "daily": false,
@@ -6050,7 +6050,7 @@
      "csvMember": null
     },
     {
-     "name": "Elements of Research:",
+     "name": "Elements of Research",
      "from": "Warlic's Quests",
      "rep": 1000,
      "daily": false,
@@ -6060,7 +6060,7 @@
      "csvMember": null
     },
     {
-     "name": "Elemental Mastery: Study Session:",
+     "name": "Elemental Mastery: Study Session",
      "from": "Warlic's Quests",
      "rep": 3500,
      "daily": true,
@@ -6070,7 +6070,7 @@
      "csvMember": null
     },
     {
-     "name": "Fires of Progress:",
+     "name": "Fires of Progress",
      "from": "Warlic's Quests",
      "rep": 600,
      "daily": false,
@@ -6106,7 +6106,7 @@
    "memberOnly": null,
    "quests": [
     {
-     "name": "Protect the Plague Sufferers:",
+     "name": "Protect the Plague Sufferers",
      "from": "Asher Murkblade's Quests",
      "rep": 250,
      "daily": false,
@@ -6116,7 +6116,7 @@
      "csvMember": null
     },
     {
-     "name": "Ease the Ill:",
+     "name": "Ease the Ill",
      "from": "Asher Murkblade's Quests",
      "rep": 250,
      "daily": false,
@@ -6126,7 +6126,7 @@
      "csvMember": null
     },
     {
-     "name": "Defend Pyrewatch Peak:",
+     "name": "Defend Pyrewatch Peak",
      "from": "Asher Murkblade's Quests",
      "rep": 250,
      "daily": false,
@@ -6136,7 +6136,7 @@
      "csvMember": null
     },
     {
-     "name": "Signal Fire:",
+     "name": "Signal Fire",
      "from": "Asher Murkblade's Quests",
      "rep": 250,
      "daily": false,
@@ -6146,7 +6146,7 @@
      "csvMember": null
     },
     {
-     "name": "Spreading Like Wildfire:",
+     "name": "Spreading Like Wildfire",
      "from": "Asher Murkblade's Quests",
      "rep": 250,
      "daily": false,
@@ -6156,7 +6156,7 @@
      "csvMember": null
     },
     {
-     "name": "Hotheads:",
+     "name": "Hotheads",
      "from": "Calleus' Quest",
      "rep": 400,
      "daily": false,
@@ -6166,7 +6166,7 @@
      "csvMember": null
     },
     {
-     "name": "Fire, Fear, and Pet Food:",
+     "name": "Fire, Fear, and Pet Food",
      "from": "Cernuos' Quest",
      "rep": 300,
      "daily": false,
@@ -6176,7 +6176,7 @@
      "csvMember": null
     },
     {
-     "name": "Arm the Firestorm:",
+     "name": "Arm the Firestorm",
      "from": "Draden's Quests",
      "rep": 200,
      "daily": false,
@@ -6186,7 +6186,7 @@
      "csvMember": null
     },
     {
-     "name": "Nineveh and Pyre:",
+     "name": "Nineveh and Pyre",
      "from": "Fornax's Quests",
      "rep": 100,
      "daily": false,
@@ -6196,7 +6196,7 @@
      "csvMember": null
     },
     {
-     "name": "The Fire Within:",
+     "name": "The Fire Within",
      "from": "Fornax's Quests",
      "rep": 400,
      "daily": false,
@@ -6206,7 +6206,7 @@
      "csvMember": null
     },
     {
-     "name": "Round 1: Firestorm Scouts:",
+     "name": "Round 1: Firestorm Scouts",
      "from": "General Phyrz's Quests",
      "rep": 100,
      "daily": false,
@@ -6216,7 +6216,7 @@
      "csvMember": null
     },
     {
-     "name": "Round 2: Firestorm Soldiers:",
+     "name": "Round 2: Firestorm Soldiers",
      "from": "General Phyrz's Quests",
      "rep": 100,
      "daily": false,
@@ -6226,7 +6226,7 @@
      "csvMember": null
     },
     {
-     "name": "Round 3: Firestorm Pikemen:",
+     "name": "Round 3: Firestorm Pikemen",
      "from": "General Phyrz's Quests",
      "rep": 100,
      "daily": false,
@@ -6236,7 +6236,7 @@
      "csvMember": null
     },
     {
-     "name": "Round 4: Firestorm Knights:",
+     "name": "Round 4: Firestorm Knights",
      "from": "General Phyrz's Quests",
      "rep": 100,
      "daily": false,
@@ -6246,7 +6246,7 @@
      "csvMember": null
     },
     {
-     "name": "Round 5: Firestorm Corporals:",
+     "name": "Round 5: Firestorm Corporals",
      "from": "General Phyrz's Quests",
      "rep": 100,
      "daily": false,
@@ -6256,7 +6256,7 @@
      "csvMember": null
     },
     {
-     "name": "Round 6: Firestorm Tigers:",
+     "name": "Round 6: Firestorm Tigers",
      "from": "General Phyrz's Quests",
      "rep": 100,
      "daily": false,
@@ -6266,7 +6266,7 @@
      "csvMember": null
     },
     {
-     "name": "Round 7: Firestorm Cavalry:",
+     "name": "Round 7: Firestorm Cavalry",
      "from": "General Phyrz's Quests",
      "rep": 100,
      "daily": false,
@@ -6276,7 +6276,7 @@
      "csvMember": null
     },
     {
-     "name": "Round 8: Firestorm Majors:",
+     "name": "Round 8: Firestorm Majors",
      "from": "General Phyrz's Quests",
      "rep": 100,
      "daily": false,
@@ -6286,7 +6286,7 @@
      "csvMember": null
     },
     {
-     "name": "Round 9: Firestorm Blazebinders:",
+     "name": "Round 9: Firestorm Blazebinders",
      "from": "General Phyrz's Quests",
      "rep": 100,
      "daily": false,
@@ -6296,7 +6296,7 @@
      "csvMember": null
     },
     {
-     "name": "Round 10: Firestorm General:",
+     "name": "Round 10: Firestorm General",
      "from": "General Phyrz's Quests",
      "rep": 100,
      "daily": false,
@@ -6306,7 +6306,7 @@
      "csvMember": null
     },
     {
-     "name": "Bonus Round: Flamewing the Bright:",
+     "name": "Bonus Round: Flamewing the Bright",
      "from": "General Phyrz's Quests",
      "rep": 100,
      "daily": false,
@@ -6316,7 +6316,7 @@
      "csvMember": null
     },
     {
-     "name": "Final Round: Tyndarius Tigermaster:",
+     "name": "Final Round: Tyndarius Tigermaster",
      "from": "General Phyrz's Quests",
      "rep": 100,
      "daily": false,
@@ -6326,7 +6326,7 @@
      "csvMember": null
     },
     {
-     "name": "Kill the Firestorm Tigers:",
+     "name": "Kill the Firestorm Tigers",
      "from": "High Adept Caustus' Quests",
      "rep": 400,
      "daily": false,
@@ -6336,7 +6336,7 @@
      "csvMember": null
     },
     {
-     "name": "Slay the Blazebinders:",
+     "name": "Slay the Blazebinders",
      "from": "High Adept Caustus' Quests",
      "rep": 500,
      "daily": false,
@@ -6346,7 +6346,7 @@
      "csvMember": null
     },
     {
-     "name": "Take out the Firestorm Knights:",
+     "name": "Take out the Firestorm Knights",
      "from": "High Adept Caustus' Quests",
      "rep": 500,
      "daily": false,
@@ -6356,7 +6356,7 @@
      "csvMember": null
     },
     {
-     "name": "Heat of Battle:",
+     "name": "Heat of Battle",
      "from": "Kyron's Quests",
      "rep": 150,
      "daily": false,
@@ -6366,7 +6366,7 @@
      "csvMember": null
     },
     {
-     "name": "Light the Flame:",
+     "name": "Light the Flame",
      "from": "Kyron's Quests",
      "rep": 150,
      "daily": false,
@@ -6376,7 +6376,7 @@
      "csvMember": null
     },
     {
-     "name": "Heated Defense:",
+     "name": "Heated Defense",
      "from": "Kyron's Quests",
      "rep": 200,
      "daily": false,
@@ -6386,7 +6386,7 @@
      "csvMember": null
     },
     {
-     "name": "Shadows Burn:",
+     "name": "Shadows Burn",
      "from": "Kyron's Quests",
      "rep": 200,
      "daily": false,
@@ -6396,7 +6396,7 @@
      "csvMember": null
     },
     {
-     "name": "Fear the Firestorm:",
+     "name": "Fear the Firestorm",
      "from": "Kyron's Quests",
      "rep": 200,
      "daily": false,
@@ -6406,7 +6406,7 @@
      "csvMember": null
     },
     {
-     "name": "Kill It With Fire:",
+     "name": "Kill It With Fire",
      "from": "Kyron's Quests",
      "rep": 3000,
      "daily": true,
@@ -6416,7 +6416,7 @@
      "csvMember": null
     },
     {
-     "name": "Forged in Battle:",
+     "name": "Forged in Battle",
      "from": "Makhai's Quests",
      "rep": 1500,
      "daily": true,
@@ -6426,7 +6426,7 @@
      "csvMember": null
     },
     {
-     "name": "When There's Smoke…:",
+     "name": "When There's Smoke...",
      "from": "Makhai's Quests",
      "rep": 350,
      "daily": false,
@@ -6449,7 +6449,7 @@
      }
     },
     {
-     "name": "Feed a Fever:",
+     "name": "Feed a Fever",
      "from": "Pyralis' Quests",
      "rep": 250,
      "daily": false,
@@ -6459,7 +6459,7 @@
      "csvMember": null
     },
     {
-     "name": "Ward the Watchtower:",
+     "name": "Ward the Watchtower",
      "from": "Pyralis' Quests",
      "rep": 300,
      "daily": false,
@@ -6469,7 +6469,7 @@
      "csvMember": null
     },
     {
-     "name": "Defeat Phedra:",
+     "name": "Defeat Phedra",
      "from": "Pyralis' Quests",
      "rep": 300,
      "daily": false,
@@ -6479,7 +6479,7 @@
      "csvMember": null
     },
     {
-     "name": "Defeat Mega Tyndarius:",
+     "name": "Defeat Mega Tyndarius",
      "from": "Pyralis' Quests",
      "rep": 1500,
      "daily": false,
@@ -6489,7 +6489,7 @@
      "csvMember": null
     },
     {
-     "name": "The Onslaught Fights On:",
+     "name": "The Onslaught Fights On",
      "from": "Pyralis' Quests",
      "rep": 300,
      "daily": false,
@@ -6499,7 +6499,7 @@
      "csvMember": null
     },
     {
-     "name": "Defeat Ultra Tyndarius:",
+     "name": "Defeat Ultra Tyndarius",
      "from": "Pyralis' Quests",
      "rep": 5000,
      "daily": false,
@@ -6509,7 +6509,7 @@
      "csvMember": null
     },
     {
-     "name": "DragonSpire Medal:",
+     "name": "DragonSpire Medal",
      "from": "ShadowDragon War",
      "rep": 400,
      "daily": false,
@@ -6519,7 +6519,7 @@
      "csvMember": null
     },
     {
-     "name": "Mega DragonSpire Medal:",
+     "name": "Mega DragonSpire Medal",
      "from": "ShadowDragon War",
      "rep": 400,
      "daily": false,
@@ -6529,7 +6529,7 @@
      "csvMember": null
     },
     {
-     "name": "QueenSpire Medal:",
+     "name": "QueenSpire Medal",
      "from": "ShadowDragon War",
      "rep": 400,
      "daily": false,
@@ -6539,7 +6539,7 @@
      "csvMember": null
     },
     {
-     "name": "QueenSpire Mega Medal:",
+     "name": "QueenSpire Mega Medal",
      "from": "ShadowDragon War",
      "rep": 400,
      "daily": false,
@@ -6549,7 +6549,7 @@
      "csvMember": null
     },
     {
-     "name": "ShadowSpire Medal:",
+     "name": "ShadowSpire Medal",
      "from": "ShadowDragon War",
      "rep": 400,
      "daily": false,
@@ -6559,7 +6559,7 @@
      "csvMember": null
     },
     {
-     "name": "ShadowSpire Mega Medal:",
+     "name": "ShadowSpire Mega Medal",
      "from": "ShadowDragon War",
      "rep": 400,
      "daily": false,
@@ -6569,7 +6569,7 @@
      "csvMember": null
     },
     {
-     "name": "Stonecold Defense:",
+     "name": "Stonecold Defense",
      "from": "Shushan's Quests",
      "rep": 100,
      "daily": false,
@@ -6579,7 +6579,7 @@
      "csvMember": null
     },
     {
-     "name": "Preying for a Good Offense:",
+     "name": "Preying for a Good Offense",
      "from": "Shushan's Quests",
      "rep": 100,
      "daily": false,
@@ -6589,7 +6589,7 @@
      "csvMember": null
     },
     {
-     "name": "Disguise Fur a Good Cause:",
+     "name": "Disguise Fur a Good Cause",
      "from": "Shushan's Quests",
      "rep": 100,
      "daily": false,
@@ -6599,7 +6599,7 @@
      "csvMember": null
     },
     {
-     "name": "Recover the Remainder:",
+     "name": "Recover the Remainder",
      "from": "Shushan's Quests",
      "rep": 100,
      "daily": false,
@@ -6609,7 +6609,7 @@
      "csvMember": null
     },
     {
-     "name": "Rune Chances of a Backstab:",
+     "name": "Rune Chances of a Backstab",
      "from": "Shushan's Quests",
      "rep": 100,
      "daily": false,
@@ -6619,7 +6619,7 @@
      "csvMember": null
     },
     {
-     "name": "Clear out the Caverns:",
+     "name": "Clear out the Caverns",
      "from": "Shushan's Quests",
      "rep": 100,
      "daily": false,
@@ -6629,7 +6629,7 @@
      "csvMember": null
     },
     {
-     "name": "Strengthen the Survivors:",
+     "name": "Strengthen the Survivors",
      "from": "Shushan's Quests",
      "rep": 100,
      "daily": false,
@@ -6639,7 +6639,7 @@
      "csvMember": null
     },
     {
-     "name": "Bridge to Salvation:",
+     "name": "Bridge to Salvation",
      "from": "Shushan's Quests",
      "rep": 100,
      "daily": false,
@@ -6649,7 +6649,7 @@
      "csvMember": null
     },
     {
-     "name": "Growling Pains:",
+     "name": "Growling Pains",
      "from": "Shushan's Quests",
      "rep": 100,
      "daily": false,
@@ -6659,7 +6659,7 @@
      "csvMember": null
     },
     {
-     "name": "Defeat Cinderclaw:",
+     "name": "Defeat Cinderclaw",
      "from": "Shushan's Quests",
      "rep": 100,
      "daily": false,
@@ -6669,7 +6669,7 @@
      "csvMember": null
     },
     {
-     "name": "Plauged by Flames:",
+     "name": "Plauged by Flames",
      "from": "Skira's Quests",
      "rep": 200,
      "daily": false,
@@ -6679,7 +6679,7 @@
      "csvMember": null
     },
     {
-     "name": "AquaPyrrus: FireWater of Life:",
+     "name": "AquaPyrrus: FireWater of Life",
      "from": "Skira's Quests",
      "rep": 350,
      "daily": false,
@@ -6706,7 +6706,7 @@
    "memberOnly": null,
    "quests": [
     {
-     "name": "Gauze in 60 Seconds:",
+     "name": "Gauze in 60 Seconds",
      "from": "Future You's Quests",
      "rep": 200,
      "daily": false,
@@ -6716,7 +6716,7 @@
      "csvMember": null
     },
     {
-     "name": "A Jarring Solution:",
+     "name": "A Jarring Solution",
      "from": "Future You - Part 2!'s Quests",
      "rep": 200,
      "daily": false,
@@ -6726,7 +6726,7 @@
      "csvMember": null
     },
     {
-     "name": "Sphynxes are Riddled With Gems:",
+     "name": "Sphynxes are Riddled With Gems",
      "from": "Future You - Part 2!'s Quests",
      "rep": 500,
      "daily": false,
@@ -6736,7 +6736,7 @@
      "csvMember": null
     },
     {
-     "name": "Secrets and Whispers:",
+     "name": "Secrets and Whispers",
      "from": "Ptahmun's Quests",
      "rep": 200,
      "daily": false,
@@ -6746,7 +6746,7 @@
      "csvMember": null
     },
     {
-     "name": "The Venom is the Key:",
+     "name": "The Venom is the Key",
      "from": "Ptahmun's Quests",
      "rep": 200,
      "daily": false,
@@ -6756,7 +6756,7 @@
      "csvMember": null
     },
     {
-     "name": "Cross the Chasm:",
+     "name": "Cross the Chasm",
      "from": "Ptahmun's Quests",
      "rep": 200,
      "daily": false,
@@ -6766,7 +6766,7 @@
      "csvMember": null
     },
     {
-     "name": "Needs More Energy:",
+     "name": "Needs More Energy",
      "from": "Ptahmun's Quests",
      "rep": 200,
      "daily": false,
@@ -6776,7 +6776,7 @@
      "csvMember": null
     },
     {
-     "name": "Phase In:",
+     "name": "Phase In",
      "from": "Ptahmun's Quests",
      "rep": 200,
      "daily": false,
@@ -6786,7 +6786,7 @@
      "csvMember": null
     },
     {
-     "name": "Get More Crystal:",
+     "name": "Get More Crystal",
      "from": "Ptahmun's Quests",
      "rep": 200,
      "daily": false,
@@ -6796,7 +6796,7 @@
      "csvMember": null
     },
     {
-     "name": "Charge the Pedestal:",
+     "name": "Charge the Pedestal",
      "from": "Ptahmun's Quests",
      "rep": 200,
      "daily": false,
@@ -6806,7 +6806,7 @@
      "csvMember": null
     },
     {
-     "name": "Activate the Lever:",
+     "name": "Activate the Lever",
      "from": "Ptahmun's Quests",
      "rep": 200,
      "daily": false,
@@ -6816,7 +6816,7 @@
      "csvMember": null
     },
     {
-     "name": "Reveal the Paths:",
+     "name": "Reveal the Paths",
      "from": "Ptahmun's Quests",
      "rep": 200,
      "daily": false,
@@ -6826,7 +6826,7 @@
      "csvMember": null
     },
     {
-     "name": "Battle Serepthys:",
+     "name": "Battle Serepthys",
      "from": "Ptahmun's Quests",
      "rep": 500,
      "daily": false,
@@ -6836,9 +6836,9 @@
      "csvMember": null
     },
     {
-     "name": "Eye for an Eye of the Old Gods:",
+     "name": "Eye for an Eye of the Old Gods",
      "from": "Prophecy of the Black Hole Sun's Quests",
-     "rep": null,
+     "rep": 200,
      "daily": false,
      "memberOnly": false,
      "rare": false,
@@ -6846,9 +6846,9 @@
      "csvMember": null
     },
     {
-     "name": "Hounded by History:",
+     "name": "Hounded by History",
      "from": "Prophecy of the Black Hole Sun's Quests",
-     "rep": null,
+     "rep": 200,
      "daily": false,
      "memberOnly": false,
      "rare": false,
@@ -6856,9 +6856,9 @@
      "csvMember": null
     },
     {
-     "name": "Mummies vs Daddies:",
+     "name": "Mummies vs Daddies",
      "from": "Prophecy of the Black Hole Sun's Quests",
-     "rep": null,
+     "rep": 200,
      "daily": false,
      "memberOnly": false,
      "rare": false,
@@ -6866,9 +6866,9 @@
      "csvMember": null
     },
     {
-     "name": "Fighting in 4D:",
+     "name": "Fighting in 4D",
      "from": "Prophecy of the Black Hole Sun's Quests",
-     "rep": null,
+     "rep": 200,
      "daily": false,
      "memberOnly": false,
      "rare": false,
@@ -6876,7 +6876,7 @@
      "csvMember": null
     },
     {
-     "name": "The Black Plague:",
+     "name": "The Black Plague",
      "from": "Sekt's Quest",
      "rep": 300,
      "daily": false,
@@ -6886,7 +6886,7 @@
      "csvMember": null
     },
     {
-     "name": "Yo Mummy:",
+     "name": "Yo Mummy",
      "from": "Torn Scrap of Paper's Quest",
      "rep": 300,
      "daily": false,
@@ -7016,7 +7016,7 @@
      "csvMember": null
     },
     {
-     "name": "DragonSlayer Farming Quest:",
+     "name": "DragonSlayer Farming Quest",
      "from": "Galanoth's Quests",
      "rep": 300,
      "daily": false,
@@ -7228,7 +7228,7 @@
      }
     },
     {
-     "name": "Dragon Defender Farming Quest:",
+     "name": "Dragon Defender Farming Quest",
      "from": "Pyrik's Quests",
      "rep": 300,
      "daily": false,
@@ -7600,7 +7600,7 @@
      }
     },
     {
-     "name": "Souls For Dage:",
+     "name": "Souls For Dage",
      "from": "Issik the Vile's Quests",
      "rep": 500,
      "daily": false,
@@ -7610,7 +7610,7 @@
      "csvMember": null
     },
     {
-     "name": "Defeat Frostfang (Evil):",
+     "name": "Defeat Frostfang (Evil)",
      "from": "Issik the Vile's Quests",
      "rep": 1000,
      "daily": false,
@@ -7620,7 +7620,7 @@
      "csvMember": null
     },
     {
-     "name": "Defeat Ultra Frostfang (Evil):",
+     "name": "Defeat Ultra Frostfang (Evil)",
      "from": "Issik the Vile's Quests",
      "rep": 3000,
      "daily": false,
@@ -7630,7 +7630,7 @@
      "csvMember": null
     },
     {
-     "name": "Golems Really Frost Me Bad:",
+     "name": "Golems Really Frost Me Bad",
      "from": "Issik the Vile's Quests",
      "rep": 500,
      "daily": false,
@@ -7807,7 +7807,7 @@
      "from": "Tendurrr The Assistant's Quests",
      "rep": 300,
      "daily": false,
-     "memberOnly": false,
+     "memberOnly": true,
      "rare": false,
      "seasonal": false,
      "csvMember": {
@@ -7820,7 +7820,7 @@
      "from": "Tendurrr The Assistant's Quests",
      "rep": 500,
      "daily": false,
-     "memberOnly": false,
+     "memberOnly": true,
      "rare": false,
      "seasonal": false,
      "csvMember": {
@@ -7833,7 +7833,7 @@
      "from": "Tendurrr The Assistant's Quests",
      "rep": 500,
      "daily": false,
-     "memberOnly": false,
+     "memberOnly": true,
      "rare": false,
      "seasonal": false,
      "csvMember": {
@@ -7846,7 +7846,7 @@
      "from": "Tendurrr The Assistant's Quests",
      "rep": 500,
      "daily": false,
-     "memberOnly": false,
+     "memberOnly": true,
      "rare": false,
      "seasonal": false,
      "csvMember": {
@@ -7930,7 +7930,7 @@
    "memberOnly": null,
    "quests": [
     {
-     "name": "Future Sight:",
+     "name": "Future Sight",
      "from": "Fae Grove's Quest",
      "rep": 3500,
      "daily": false,
@@ -7940,7 +7940,7 @@
      "csvMember": null
     },
     {
-     "name": "Gain the Sight:",
+     "name": "Gain the Sight",
      "from": "Shamrock Fairy's Quests",
      "rep": 2000,
      "daily": false,
@@ -7950,7 +7950,7 @@
      "csvMember": null
     },
     {
-     "name": "The Dark Taint:",
+     "name": "The Dark Taint",
      "from": "Shamrock Fairy's Quests",
      "rep": 400,
      "daily": false,
@@ -7960,7 +7960,7 @@
      "csvMember": null
     },
     {
-     "name": "Gifts for the Queen:",
+     "name": "Gifts for the Queen",
      "from": "Shamrock Fairy's Quests",
      "rep": 1000,
      "daily": false,
@@ -7970,7 +7970,7 @@
      "csvMember": null
     },
     {
-     "name": "Oak for Luck and Joy:",
+     "name": "Oak for Luck and Joy",
      "from": "Shamrock Fairy's Quests",
      "rep": 2000,
      "daily": false,
@@ -8009,7 +8009,7 @@
      }
     },
     {
-     "name": "Stick:",
+     "name": "Stick",
      "from": "Fishing (Mini-Game) (reputation depends on fish caught):",
      "rep": 25,
      "daily": false,
@@ -8019,7 +8019,7 @@
      "csvMember": null
     },
     {
-     "name": "Gluppy:",
+     "name": "Gluppy",
      "from": "Fishing (Mini-Game) (reputation depends on fish caught):",
      "rep": 50,
      "daily": false,
@@ -8029,7 +8029,7 @@
      "csvMember": null
     },
     {
-     "name": "Rubber Fish:",
+     "name": "Rubber Fish",
      "from": "Fishing (Mini-Game) (reputation depends on fish caught):",
      "rep": 50,
      "daily": false,
@@ -8039,7 +8039,7 @@
      "csvMember": null
     },
     {
-     "name": "Redfin:",
+     "name": "Redfin",
      "from": "Fishing (Mini-Game) (reputation depends on fish caught):",
      "rep": 75,
      "daily": false,
@@ -8049,7 +8049,7 @@
      "csvMember": null
     },
     {
-     "name": "Blandfish:",
+     "name": "Blandfish",
      "from": "Fishing (Mini-Game) (reputation depends on fish caught):",
      "rep": 85,
      "daily": false,
@@ -8059,7 +8059,7 @@
      "csvMember": null
     },
     {
-     "name": "Blue Jester:",
+     "name": "Blue Jester",
      "from": "Fishing (Mini-Game) (reputation depends on fish caught):",
      "rep": 85,
      "daily": false,
@@ -8069,7 +8069,7 @@
      "csvMember": null
     },
     {
-     "name": "Gold Fish:",
+     "name": "Gold Fish",
      "from": "Fishing (Mini-Game) (reputation depends on fish caught):",
      "rep": 100,
      "daily": false,
@@ -8079,7 +8079,7 @@
      "csvMember": null
     },
     {
-     "name": "Onyx Trumpeter:",
+     "name": "Onyx Trumpeter",
      "from": "Fishing (Mini-Game) (reputation depends on fish caught):",
      "rep": 120,
      "daily": false,
@@ -8089,7 +8089,7 @@
      "csvMember": null
     },
     {
-     "name": "Willowfin:",
+     "name": "Willowfin",
      "from": "Fishing (Mini-Game) (reputation depends on fish caught):",
      "rep": 120,
      "daily": false,
@@ -8099,7 +8099,7 @@
      "csvMember": null
     },
     {
-     "name": "Wingfin:",
+     "name": "Wingfin",
      "from": "Fishing (Mini-Game) (reputation depends on fish caught):",
      "rep": 150,
      "daily": false,
@@ -8109,7 +8109,7 @@
      "csvMember": null
     },
     {
-     "name": "Black Angel:",
+     "name": "Black Angel",
      "from": "Fishing (Mini-Game) (reputation depends on fish caught):",
      "rep": 160,
      "daily": false,
@@ -8119,7 +8119,7 @@
      "csvMember": null
     },
     {
-     "name": "Mr. Fish:",
+     "name": "Mr. Fish",
      "from": "Fishing (Mini-Game) (reputation depends on fish caught):",
      "rep": 200,
      "daily": false,
@@ -8129,7 +8129,7 @@
      "csvMember": null
     },
     {
-     "name": "Rainbow Lakehorse:",
+     "name": "Rainbow Lakehorse",
      "from": "Fishing (Mini-Game) (reputation depends on fish caught):",
      "rep": 220,
      "daily": false,
@@ -8139,7 +8139,7 @@
      "csvMember": null
     },
     {
-     "name": "Sparklefin:",
+     "name": "Sparklefin",
      "from": "Fishing (Mini-Game) (reputation depends on fish caught):",
      "rep": 220,
      "daily": false,
@@ -8149,7 +8149,7 @@
      "csvMember": null
     },
     {
-     "name": "Undead Trout:",
+     "name": "Undead Trout",
      "from": "Fishing (Mini-Game) (reputation depends on fish caught):",
      "rep": 220,
      "daily": false,
@@ -8159,7 +8159,7 @@
      "csvMember": null
     },
     {
-     "name": "Holy Angelfish:",
+     "name": "Holy Angelfish",
      "from": "Fishing (Mini-Game) (reputation depends on fish caught):",
      "rep": 225,
      "daily": false,
@@ -8169,7 +8169,7 @@
      "csvMember": null
     },
     {
-     "name": "Phishing Fish:",
+     "name": "Phishing Fish",
      "from": "Fishing (Mini-Game) (reputation depends on fish caught):",
      "rep": 275,
      "daily": false,
@@ -8179,7 +8179,7 @@
      "csvMember": null
     },
     {
-     "name": "Rainbow Scooter:",
+     "name": "Rainbow Scooter",
      "from": "Fishing (Mini-Game) (reputation depends on fish caught):",
      "rep": 300,
      "daily": false,
@@ -8189,7 +8189,7 @@
      "csvMember": null
     },
     {
-     "name": "Ripley Fish:",
+     "name": "Ripley Fish",
      "from": "Fishing (Mini-Game) (reputation depends on fish caught):",
      "rep": 320,
      "daily": false,
@@ -8199,7 +8199,7 @@
      "csvMember": null
     },
     {
-     "name": "Thurmofin:",
+     "name": "Thurmofin",
      "from": "Fishing (Mini-Game) (reputation depends on fish caught):",
      "rep": 350,
      "daily": false,
@@ -8209,7 +8209,7 @@
      "csvMember": null
     },
     {
-     "name": "Hagfish:",
+     "name": "Hagfish",
      "from": "Fishing (Mini-Game) (reputation depends on fish caught):",
      "rep": 400,
      "daily": false,
@@ -8219,7 +8219,7 @@
      "csvMember": null
     },
     {
-     "name": "Somean Lionfish:",
+     "name": "Somean Lionfish",
      "from": "Fishing (Mini-Game) (reputation depends on fish caught):",
      "rep": 1000,
      "daily": false,
@@ -8229,7 +8229,7 @@
      "csvMember": null
     },
     {
-     "name": "Pillfin:",
+     "name": "Pillfin",
      "from": "Fishing (Mini-Game) (reputation depends on fish caught):",
      "rep": 5000,
      "daily": false,
@@ -9176,7 +9176,7 @@
      }
     },
     {
-     "name": "A Different Way:",
+     "name": "A Different Way",
      "from": "Yorumi & Eienyuki's Quests",
      "rep": 500,
      "daily": false,
@@ -9186,7 +9186,7 @@
      "csvMember": null
     },
     {
-     "name": "Defeat Frostfang (Good):",
+     "name": "Defeat Frostfang (Good)",
      "from": "Yorumi & Eienyuki's Quests",
      "rep": 1000,
      "daily": false,
@@ -9196,7 +9196,7 @@
      "csvMember": null
     },
     {
-     "name": "Defeat Ultra Frostfang (Good):",
+     "name": "Defeat Ultra Frostfang (Good)",
      "from": "Yorumi & Eienyuki's Quests",
      "rep": 3000,
      "daily": false,
@@ -9206,7 +9206,7 @@
      "csvMember": null
     },
     {
-     "name": "Golems Really Frost Me Good:",
+     "name": "Golems Really Frost Me Good",
      "from": "Yorumi & Eienyuki's Quests",
      "rep": 500,
      "daily": false,
@@ -9875,7 +9875,7 @@
    "memberOnly": null,
    "quests": [
     {
-     "name": "Studying the Bard:",
+     "name": "Studying the Bard",
      "from": "Arlen's Quests",
      "rep": 500,
      "daily": false,
@@ -9885,7 +9885,7 @@
      "csvMember": null
     },
     {
-     "name": "Studying the Berserker:",
+     "name": "Studying the Berserker",
      "from": "Arlen's Quests",
      "rep": 500,
      "daily": false,
@@ -9895,7 +9895,7 @@
      "csvMember": null
     },
     {
-     "name": "Studying the Blood Ancient:",
+     "name": "Studying the Blood Ancient",
      "from": "Arlen's Quests",
      "rep": 500,
      "daily": false,
@@ -9905,7 +9905,7 @@
      "csvMember": null
     },
     {
-     "name": "Studying the Blood Titan:",
+     "name": "Studying the Blood Titan",
      "from": "Arlen's Quests",
      "rep": 500,
      "daily": false,
@@ -9915,7 +9915,7 @@
      "csvMember": null
     },
     {
-     "name": "Studying the DragonSlayer:",
+     "name": "Studying the DragonSlayer",
      "from": "Arlen's Quests",
      "rep": 500,
      "daily": false,
@@ -9925,7 +9925,7 @@
      "csvMember": null
     },
     {
-     "name": "Studying the Healer:",
+     "name": "Studying the Healer",
      "from": "Arlen's Quests",
      "rep": 500,
      "daily": false,
@@ -9935,7 +9935,7 @@
      "csvMember": null
     },
     {
-     "name": "Studying the Legendary Hero:",
+     "name": "Studying the Legendary Hero",
      "from": "Arlen's Quests",
      "rep": 500,
      "daily": false,
@@ -9945,7 +9945,7 @@
      "csvMember": null
     },
     {
-     "name": "Studying the Mage:",
+     "name": "Studying the Mage",
      "from": "Arlen's Quests",
      "rep": 500,
      "daily": false,
@@ -9955,7 +9955,7 @@
      "csvMember": null
     },
     {
-     "name": "Studying the Ninja:",
+     "name": "Studying the Ninja",
      "from": "Arlen's Quests",
      "rep": 500,
      "daily": false,
@@ -9965,7 +9965,7 @@
      "csvMember": null
     },
     {
-     "name": "Studying the Ranger:",
+     "name": "Studying the Ranger",
      "from": "Arlen's Quests",
      "rep": 500,
      "daily": false,
@@ -9975,7 +9975,7 @@
      "csvMember": null
     },
     {
-     "name": "Studying the Rogue:",
+     "name": "Studying the Rogue",
      "from": "Arlen's Quests",
      "rep": 500,
      "daily": false,
@@ -9985,7 +9985,7 @@
      "csvMember": null
     },
     {
-     "name": "Studying the Oracle:",
+     "name": "Studying the Oracle",
      "from": "Arlen's Quests",
      "rep": 500,
      "daily": false,
@@ -9995,7 +9995,7 @@
      "csvMember": null
     },
     {
-     "name": "Studying the Thief of Hours:",
+     "name": "Studying the Thief of Hours",
      "from": "Arlen's Quests",
      "rep": 500,
      "daily": false,
@@ -10005,7 +10005,7 @@
      "csvMember": null
     },
     {
-     "name": "Studying the Warrior:",
+     "name": "Studying the Warrior",
      "from": "Arlen's Quests",
      "rep": 500,
      "daily": false,
@@ -10015,47 +10015,47 @@
      "csvMember": null
     },
     {
-     "name": "Rosetta Stones:",
+     "name": "Rosetta Stones",
      "from": "Elder Ironwood's Quests",
      "rep": 200,
      "daily": false,
-     "memberOnly": false,
+     "memberOnly": true,
      "rare": false,
      "seasonal": false,
      "csvMember": null
     },
     {
-     "name": "Cull the Foot Soldiers:",
+     "name": "Cull the Foot Soldiers",
      "from": "Elder Ironwood's Quests",
      "rep": 200,
      "daily": false,
-     "memberOnly": false,
+     "memberOnly": true,
      "rare": false,
      "seasonal": false,
      "csvMember": null
     },
     {
-     "name": "Bad Vibes:",
+     "name": "Bad Vibes",
      "from": "Elder Ironwood's Quests",
      "rep": 200,
      "daily": false,
-     "memberOnly": false,
+     "memberOnly": true,
      "rare": false,
      "seasonal": false,
      "csvMember": null
     },
     {
-     "name": "Quite the Problem:",
+     "name": "Quite the Problem",
      "from": "Elder Ironwood's Quests",
      "rep": 500,
      "daily": false,
-     "memberOnly": false,
+     "memberOnly": true,
      "rare": false,
      "seasonal": false,
      "csvMember": null
     },
     {
-     "name": "Monster 1: Zardman Grunt:",
+     "name": "Monster 1: Zardman Grunt",
      "from": "Maya's Quests",
      "rep": 50,
      "daily": false,
@@ -10065,7 +10065,7 @@
      "csvMember": null
     },
     {
-     "name": "Monster 2: Skeletal Soldier:",
+     "name": "Monster 2: Skeletal Soldier",
      "from": "Maya's Quests",
      "rep": 50,
      "daily": false,
@@ -10075,7 +10075,7 @@
      "csvMember": null
     },
     {
-     "name": "Monster 3: Skeletal Viking:",
+     "name": "Monster 3: Skeletal Viking",
      "from": "Maya's Quests",
      "rep": 50,
      "daily": false,
@@ -10085,7 +10085,7 @@
      "csvMember": null
     },
     {
-     "name": "Monster 4: Skeletal Warrior:",
+     "name": "Monster 4: Skeletal Warrior",
      "from": "Maya's Quests",
      "rep": 50,
      "daily": false,
@@ -10095,7 +10095,7 @@
      "csvMember": null
     },
     {
-     "name": "Monster 5: Skeletal Ice Mage:",
+     "name": "Monster 5: Skeletal Ice Mage",
      "from": "Maya's Quests",
      "rep": 50,
      "daily": false,
@@ -10105,7 +10105,7 @@
      "csvMember": null
     },
     {
-     "name": "Monster 6: Horc Warrior:",
+     "name": "Monster 6: Horc Warrior",
      "from": "Maya's Quests",
      "rep": 50,
      "daily": false,
@@ -10115,7 +10115,7 @@
      "csvMember": null
     },
     {
-     "name": "Boss 1: Boss Zardman:",
+     "name": "Boss 1: Boss Zardman",
      "from": "Maya's Quests",
      "rep": 150,
      "daily": false,
@@ -10125,7 +10125,7 @@
      "csvMember": null
     },
     {
-     "name": "Boss 2: Big Jack Sprat:",
+     "name": "Boss 2: Big Jack Sprat",
      "from": "Maya's Quests",
      "rep": 150,
      "daily": false,
@@ -10135,7 +10135,7 @@
      "csvMember": null
     },
     {
-     "name": "Boss 3: General Porkon:",
+     "name": "Boss 3: General Porkon",
      "from": "Maya's Quests",
      "rep": 150,
      "daily": false,
@@ -10145,7 +10145,7 @@
      "csvMember": null
     },
     {
-     "name": "Strength:",
+     "name": "Strength",
      "from": "Maya's Quests",
      "rep": 200,
      "daily": false,
@@ -10155,7 +10155,7 @@
      "csvMember": null
     },
     {
-     "name": "Persistence:",
+     "name": "Persistence",
      "from": "Maya's Quests",
      "rep": 300,
      "daily": false,
@@ -10165,7 +10165,7 @@
      "csvMember": null
     },
     {
-     "name": "Cleverness:",
+     "name": "Cleverness",
      "from": "Maya's Quests",
      "rep": 400,
      "daily": false,
@@ -10175,7 +10175,7 @@
      "csvMember": null
     },
     {
-     "name": "Read the Design Notes!:",
+     "name": "Read the Design Notes!",
      "from": "Twilly's Quests",
      "rep": 150,
      "daily": true,
@@ -10185,7 +10185,7 @@
      "csvMember": null
     },
     {
-     "name": "Read the Design Notes!:",
+     "name": "Read the Design Notes!",
      "from": "Valencia's Quests",
      "rep": 150,
      "daily": true,
@@ -10772,7 +10772,7 @@
      }
     },
     {
-     "name": "Defeat Extriki:",
+     "name": "Defeat Extriki",
      "from": "Lord Brentan's Quests",
      "rep": 150,
      "daily": false,
@@ -11131,7 +11131,7 @@
      }
     },
     {
-     "name": "Find my Stuff:",
+     "name": "Find my Stuff",
      "from": "Melodia's Quests",
      "rep": 200,
      "daily": false,
@@ -11141,7 +11141,7 @@
      "csvMember": null
     },
     {
-     "name": "Sorry, Skudly:",
+     "name": "Sorry, Skudly",
      "from": "Mysterious Dungeon's Quests",
      "rep": 400,
      "daily": false,
@@ -11151,7 +11151,7 @@
      "csvMember": null
     },
     {
-     "name": "Skudly, Staaaahp!:",
+     "name": "Skudly, Staaaahp!",
      "from": "Mysterious Dungeon's Quests",
      "rep": 400,
      "daily": false,
@@ -11161,7 +11161,7 @@
      "csvMember": null
     },
     {
-     "name": "Not So Mysterious After All:",
+     "name": "Not So Mysterious After All",
      "from": "Mysterious Dungeon's Quests",
      "rep": 400,
      "daily": false,
@@ -11171,7 +11171,7 @@
      "csvMember": null
     },
     {
-     "name": "Shut Up And Listen, Vaden!:",
+     "name": "Shut Up And Listen, Vaden!",
      "from": "Mysterious Dungeon's Quests",
      "rep": 400,
      "daily": false,
@@ -11181,7 +11181,7 @@
      "csvMember": null
     },
     {
-     "name": "Shut Up And Listen, Xeight!:",
+     "name": "Shut Up And Listen, Xeight!",
      "from": "Mysterious Dungeon's Quests",
      "rep": 400,
      "daily": false,
@@ -11191,7 +11191,7 @@
      "csvMember": null
     },
     {
-     "name": "Shut Up And Listen, Ziri!:",
+     "name": "Shut Up And Listen, Ziri!",
      "from": "Mysterious Dungeon's Quests",
      "rep": 400,
      "daily": false,
@@ -11201,7 +11201,7 @@
      "csvMember": null
     },
     {
-     "name": "Shut Up And Listen, Pax!:",
+     "name": "Shut Up And Listen, Pax!",
      "from": "Mysterious Dungeon's Quests",
      "rep": 400,
      "daily": false,
@@ -11211,7 +11211,7 @@
      "csvMember": null
     },
     {
-     "name": "Shut Up And Listen, Sekt!:",
+     "name": "Shut Up And Listen, Sekt!",
      "from": "Mysterious Dungeon's Quests",
      "rep": 400,
      "daily": false,
@@ -11221,7 +11221,7 @@
      "csvMember": null
     },
     {
-     "name": "Shut Up And Listen, Groglurk!:",
+     "name": "Shut Up And Listen, Groglurk!",
      "from": "Mysterious Dungeon's Quests",
      "rep": 400,
      "daily": false,
@@ -11231,7 +11231,7 @@
      "csvMember": null
     },
     {
-     "name": "Always Know Where Your Towel Is!:",
+     "name": "Always Know Where Your Towel Is!",
      "from": "Sudsy's Quest",
      "rep": 200,
      "daily": false,
@@ -12156,11 +12156,11 @@
      }
     },
     {
-     "name": "Impress the Arachnomancer:",
+     "name": "Impress the Arachnomancer",
      "from": "Iktomi's Quest",
      "rep": 800,
      "daily": false,
-     "memberOnly": false,
+     "memberOnly": true,
      "rare": false,
      "seasonal": false,
      "csvMember": null
@@ -13127,7 +13127,7 @@
      "from": "Captain Stratos' Quests",
      "rep": 150,
      "daily": false,
-     "memberOnly": false,
+     "memberOnly": true,
      "rare": false,
      "seasonal": false,
      "csvMember": {
@@ -13140,7 +13140,7 @@
      "from": "Captain Stratos' Quests",
      "rep": 20,
      "daily": false,
-     "memberOnly": false,
+     "memberOnly": true,
      "rare": false,
      "seasonal": false,
      "csvMember": {
@@ -13163,7 +13163,7 @@
      "from": "Exos' Quests",
      "rep": 200,
      "daily": false,
-     "memberOnly": false,
+     "memberOnly": true,
      "rare": false,
      "seasonal": false,
      "csvMember": {
@@ -13176,7 +13176,7 @@
      "from": "Exos' Quests",
      "rep": 200,
      "daily": false,
-     "memberOnly": false,
+     "memberOnly": true,
      "rare": false,
      "seasonal": false,
      "csvMember": {
@@ -13189,7 +13189,7 @@
      "from": "Wells' Quests",
      "rep": 500,
      "daily": false,
-     "memberOnly": false,
+     "memberOnly": true,
      "rare": false,
      "seasonal": false,
      "csvMember": {
@@ -13202,7 +13202,7 @@
      "from": "Wells' Quests",
      "rep": 300,
      "daily": false,
-     "memberOnly": false,
+     "memberOnly": true,
      "rare": false,
      "seasonal": false,
      "csvMember": {
@@ -13215,7 +13215,7 @@
      "from": "Fairfax's Quests",
      "rep": 500,
      "daily": false,
-     "memberOnly": false,
+     "memberOnly": true,
      "rare": false,
      "seasonal": false,
      "csvMember": {
@@ -13228,7 +13228,7 @@
      "from": "Fairfax's Quests",
      "rep": 500,
      "daily": false,
-     "memberOnly": false,
+     "memberOnly": true,
      "rare": false,
      "seasonal": false,
      "csvMember": {
@@ -13241,7 +13241,7 @@
      "from": "Fairfax's Quests",
      "rep": 200,
      "daily": false,
-     "memberOnly": false,
+     "memberOnly": true,
      "rare": false,
      "seasonal": false,
      "csvMember": {
@@ -13254,7 +13254,7 @@
      "from": "Alexia's Quests",
      "rep": 200,
      "daily": false,
-     "memberOnly": false,
+     "memberOnly": true,
      "rare": false,
      "seasonal": false,
      "csvMember": {
@@ -13267,7 +13267,7 @@
      "from": "Alexia's Quests",
      "rep": 200,
      "daily": false,
-     "memberOnly": false,
+     "memberOnly": true,
      "rare": false,
      "seasonal": false,
      "csvMember": {
@@ -13280,7 +13280,7 @@
      "from": "Alexia's Quests",
      "rep": 200,
      "daily": false,
-     "memberOnly": false,
+     "memberOnly": true,
      "rare": false,
      "seasonal": false,
      "csvMember": null
@@ -13290,7 +13290,7 @@
      "from": "Barnestable's Quests",
      "rep": 200,
      "daily": false,
-     "memberOnly": false,
+     "memberOnly": true,
      "rare": false,
      "seasonal": false,
      "csvMember": {
@@ -13303,7 +13303,7 @@
      "from": "Barnestable's Quests",
      "rep": 200,
      "daily": false,
-     "memberOnly": false,
+     "memberOnly": true,
      "rare": false,
      "seasonal": false,
      "csvMember": {
@@ -13316,7 +13316,7 @@
      "from": "Invidia's Quests",
      "rep": 150,
      "daily": false,
-     "memberOnly": false,
+     "memberOnly": true,
      "rare": false,
      "seasonal": false,
      "csvMember": {
@@ -13329,7 +13329,7 @@
      "from": "Invidia's Quests",
      "rep": 20,
      "daily": false,
-     "memberOnly": false,
+     "memberOnly": true,
      "rare": false,
      "seasonal": false,
      "csvMember": {
@@ -13342,7 +13342,7 @@
      "from": "Invidia's Quests",
      "rep": 850,
      "daily": false,
-     "memberOnly": false,
+     "memberOnly": true,
      "rare": false,
      "seasonal": false,
      "csvMember": {
@@ -13355,7 +13355,7 @@
      "from": "Invidia's Quests",
      "rep": 1000,
      "daily": true,
-     "memberOnly": false,
+     "memberOnly": true,
      "rare": false,
      "seasonal": false,
      "csvMember": {
@@ -13368,7 +13368,7 @@
      "from": "Invidia's Quests",
      "rep": 1000,
      "daily": false,
-     "memberOnly": false,
+     "memberOnly": true,
      "rare": false,
      "seasonal": false,
      "csvMember": {
@@ -13381,7 +13381,7 @@
      "from": "Invidia's Quests",
      "rep": 2000,
      "daily": false,
-     "memberOnly": false,
+     "memberOnly": true,
      "rare": false,
      "seasonal": false,
      "csvMember": {
@@ -13394,7 +13394,7 @@
      "from": "Portal (NPC) 2's Quests",
      "rep": 20,
      "daily": false,
-     "memberOnly": false,
+     "memberOnly": true,
      "rare": false,
      "seasonal": false,
      "csvMember": {
@@ -13407,7 +13407,7 @@
      "from": "Nightmare Child's Quests",
      "rep": 100,
      "daily": false,
-     "memberOnly": false,
+     "memberOnly": true,
      "rare": false,
      "seasonal": false,
      "csvMember": {
@@ -13430,7 +13430,7 @@
      "from": "Nightmare Child's Quests",
      "rep": 200,
      "daily": false,
-     "memberOnly": false,
+     "memberOnly": true,
      "rare": false,
      "seasonal": false,
      "csvMember": {
@@ -15480,7 +15480,7 @@
      }
     },
     {
-     "name": "Dancin' Hair-do's… and Hair-dont's",
+     "name": "Dancin' Hair-do's... and Hair-dont's",
      "from": "Samba's Quests",
      "rep": 1000,
      "daily": false,
@@ -16214,7 +16214,7 @@
      }
     },
     {
-     "name": "Shadow Medals:",
+     "name": "Shadow Medals",
      "from": "Ai No Miko's Quests",
      "rep": 500,
      "daily": false,
@@ -16224,7 +16224,7 @@
      "csvMember": null
     },
     {
-     "name": "We Need Supplies:",
+     "name": "We Need Supplies",
      "from": "Ai No Miko's Quests",
      "rep": 1000,
      "daily": false,
@@ -16234,7 +16234,7 @@
      "csvMember": null
     },
     {
-     "name": "Arrows for Archers:",
+     "name": "Arrows for Archers",
      "from": "Ai No Miko's Quests",
      "rep": 1000,
      "daily": false,
@@ -16244,7 +16244,7 @@
      "csvMember": null
     },
     {
-     "name": "Fix the Arrows:",
+     "name": "Fix the Arrows",
      "from": "Ai No Miko's Quests",
      "rep": 1000,
      "daily": false,
@@ -16254,7 +16254,7 @@
      "csvMember": null
     },
     {
-     "name": "Empowered Shadow Medallions:",
+     "name": "Empowered Shadow Medallions",
      "from": "Ai No Miko's Quests",
      "rep": 1000,
      "daily": false,
@@ -16264,7 +16264,7 @@
      "csvMember": null
     },
     {
-     "name": "Fight the Shadows:",
+     "name": "Fight the Shadows",
      "from": "Ai No Miko's Quests",
      "rep": 1000,
      "daily": false,
@@ -16274,7 +16274,7 @@
      "csvMember": null
     },
     {
-     "name": "Bamboo for Tea:",
+     "name": "Bamboo for Tea",
      "from": "Ai No Miko's Quests",
      "rep": 1000,
      "daily": false,
@@ -16284,7 +16284,7 @@
      "csvMember": null
     },
     {
-     "name": "Defeat the Beast:",
+     "name": "Defeat the Beast",
      "from": "Ai No Miko's Quests",
      "rep": 1000,
      "daily": false,
@@ -16294,7 +16294,7 @@
      "csvMember": null
     },
     {
-     "name": "Get the Medallions:",
+     "name": "Get the Medallions",
      "from": "Ai No Miko's Quests",
      "rep": 1000,
      "daily": false,
@@ -16304,7 +16304,7 @@
      "csvMember": null
     },
     {
-     "name": "Tea for Me:",
+     "name": "Tea for Me",
      "from": "Ai No Miko's Quests",
      "rep": 1000,
      "daily": false,
@@ -16444,7 +16444,7 @@
      }
     },
     {
-     "name": "Potion Pandamonium:",
+     "name": "Potion Pandamonium",
      "from": "Ai No Miko's Quests",
      "rep": 750,
      "daily": false,
@@ -16575,7 +16575,7 @@
      "from": "Kage's Quest",
      "rep": 200,
      "daily": false,
-     "memberOnly": false,
+     "memberOnly": true,
      "rare": false,
      "seasonal": false,
      "csvMember": {
@@ -16584,7 +16584,7 @@
      }
     },
     {
-     "name": "Food for the Utoroshi:",
+     "name": "Food for the Utoroshi",
      "from": "Kame's Quests",
      "rep": 500,
      "daily": false,
@@ -16594,7 +16594,7 @@
      "csvMember": null
     },
     {
-     "name": "Expell the Tsukumogami:",
+     "name": "Expell the Tsukumogami",
      "from": "Kame's Quests",
      "rep": 1000,
      "daily": false,
@@ -16604,7 +16604,7 @@
      "csvMember": null
     },
     {
-     "name": "Convince the Kodama:",
+     "name": "Convince the Kodama",
      "from": "Kame's Quests",
      "rep": 1000,
      "daily": false,
@@ -16614,7 +16614,7 @@
      "csvMember": null
     },
     {
-     "name": "Refill the Barrels:",
+     "name": "Refill the Barrels",
      "from": "Kame's Quests",
      "rep": 1000,
      "daily": false,
@@ -16624,7 +16624,7 @@
      "csvMember": null
     },
     {
-     "name": "Battle for the Shinrin Do:",
+     "name": "Battle for the Shinrin Do",
      "from": "Kame's Quests",
      "rep": 1000,
      "daily": false,
@@ -16636,7 +16636,7 @@
     {
      "name": "Arm the Militia",
      "from": "Koro's Quests",
-     "rep": null,
+     "rep": 1000,
      "daily": false,
      "memberOnly": false,
      "rare": false,
@@ -16673,7 +16673,7 @@
      }
     },
     {
-     "name": "Yokai Membership Dues:",
+     "name": "Yokai Membership Dues",
      "from": "Malorie's Quests",
      "rep": 15000,
      "daily": false,
@@ -16687,7 +16687,7 @@
      "from": "Mitsu Bishi's Quest",
      "rep": 3000,
      "daily": true,
-     "memberOnly": false,
+     "memberOnly": true,
      "rare": false,
      "seasonal": false,
      "csvMember": {
@@ -16722,7 +16722,7 @@
      }
     },
     {
-     "name": "Wartime Kaidan:",
+     "name": "Wartime Kaidan",
      "from": "Shi Wa Lam's Quests",
      "rep": 500,
      "daily": false,
@@ -16732,7 +16732,7 @@
      "csvMember": null
     },
     {
-     "name": "Act of Loyalty:",
+     "name": "Act of Loyalty",
      "from": "Shi Wa Lam's Quests",
      "rep": 500,
      "daily": false,
@@ -16742,7 +16742,7 @@
      "csvMember": null
     },
     {
-     "name": "Natural Betrayal:",
+     "name": "Natural Betrayal",
      "from": "Shi Wa Lam's Quests",
      "rep": 500,
      "daily": false,
@@ -16752,7 +16752,7 @@
      "csvMember": null
     },
     {
-     "name": "Coming Conflict:",
+     "name": "Coming Conflict",
      "from": "Shi Wa Lam's Quests",
      "rep": 500,
      "daily": false,
@@ -16762,7 +16762,7 @@
      "csvMember": null
     },
     {
-     "name": "Chi Tu:",
+     "name": "Chi Tu",
      "from": "Shi Wa Lam's Quests",
      "rep": 1000,
      "daily": false,

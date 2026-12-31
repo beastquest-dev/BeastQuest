@@ -1,11 +1,13 @@
 //! The AIO Beast window: its numbers, the lock while running, the keyboard, and small sizes.
 
-use super::look::{ClassChoice, view};
+use super::look::{ClassChoice, STALE, view};
 use super::*;
 use crate::shell::snapshots::{self, drawn_text};
 use egui_kittest::{Harness, kittest::{NodeT, Queryable}};
 use grimlite_bot::aio::facts::{ClassFact, CsvFacts, Facts, QuestFact, Time};
-use grimlite_bot::aio::goals::Goal;
+use grimlite_bot::aio::goals::{Goal, GoalBook};
+use grimlite_bot::aio::scan::OwnedReputation;
+use grimlite_bot::engine::spend::SpendBook;
 use grimlite_bot::aio::plan::Target;
 use grimlite_bot::aio::run::Skipped;
 use grimlite_bot::aio::{Reading, scan::Scan};
@@ -52,6 +54,39 @@ impl Facts for Timed {
             Target::Level { .. } => Time { takes: Some(90), saves: Some(30) },
             Target::Gold { .. } => Time { takes: Some(45), saves: None },
             _ => Time::default(),
+        }
+    }
+}
+
+/// Gold is timed and leveling is not, as with the times a run measures.
+struct GoldOnly(Timed);
+
+impl Facts for GoldOnly {
+    fn quests(&self) -> &[QuestFact] {
+        self.0.quests()
+    }
+    fn quest(&self, id: i32) -> Option<&QuestFact> {
+        self.0.quest(id)
+    }
+    fn classes(&self) -> &[ClassFact] {
+        self.0.classes()
+    }
+    fn class(&self, name: &str) -> Option<&ClassFact> {
+        self.0.class(name)
+    }
+    fn reputations(&self) -> &[i32] {
+        self.0.reputations()
+    }
+    fn stories(&self) -> &BTreeMap<i32, Vec<i32>> {
+        self.0.stories()
+    }
+    fn gold_cap(&self) -> i64 {
+        self.0.gold_cap()
+    }
+    fn time(&self, target: &Target) -> Time {
+        match target {
+            Target::Level { .. } => Time::default(),
+            other => self.0.time(other),
         }
     }
 }
@@ -735,4 +770,203 @@ fn logged_out_shows_only_how_to_begin() {
     assert!(text(&h).contains("Log in to set your goals and see the plan."));
     assert!(h.query_by_label("Start").is_none());
     bot.shutdown();
+}
+
+/// Polls the window until this holds.
+fn poll_until(w: &mut AioWindow, what: &str, done: impl Fn(&AioWindow) -> bool) {
+    let end = Instant::now() + Duration::from_secs(60);
+    while !done(w) {
+        assert!(Instant::now() < end, "never happened: {what}");
+        w.poll(&Context::default());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn has_level(goals: &Goals, level: u32) -> bool {
+    goals.list().iter().any(|g| g.kind == GoalKind::Level { level })
+}
+
+fn progress_of(minutes: Option<u32>, saves: Option<u32>) -> Progress {
+    Progress { share: Some(0.5), minutes, saves, ..Progress::default() }
+}
+
+#[test]
+fn fastest_order_turns_on_with_measured_minutes_and_puts_the_quickest_first() {
+    let _home = snapshots::lock();
+    let mut w = window(&[LEVEL, GoalKind::AllStories, GOLD], &facts());
+    let bot = w.bot.clone();
+    assert!(!w.can_order(), "nothing is timed");
+    // As a run measures them: minutes left, and nothing on time saved.
+    w.view = Some(View {
+        progress: vec![
+            (LEVEL, progress_of(Some(90), None)),
+            (GoalKind::AllStories, progress_of(None, None)),
+            (GOLD, progress_of(Some(45), None)),
+        ],
+        ..View::default()
+    });
+    assert!(w.can_order());
+    let mut h = harness(w, snapshots::NORMAL);
+    assert!(!h.get_by_label("Fastest order").accesskit_node().is_disabled());
+    h.get_by_label("Fastest order").click();
+    h.run_steps(3);
+    let goals = &h.state().book.as_ref().unwrap().goals;
+    assert_eq!(kinds(goals), [GOLD, LEVEL, GoalKind::AllStories]);
+    assert!(!goals.own_order());
+    bot.shutdown();
+}
+
+#[test]
+fn a_change_made_on_goals_a_command_since_changed_is_not_saved_over_them() {
+    let folder = tempfile_dir("stale");
+    let bot = Bot::new();
+    log_in(&bot, "Testhero");
+    let folders = Folders { goals: folder.clone(), lists: folder.join("none") };
+    let ctx = Context::default();
+    let mut w = AioWindow::with_folders(bot.clone(), folders);
+    poll_until(&mut w, "the goals are read", |w| w.book.is_some() && !w.looking);
+    assert!(w.can_edit());
+
+    // A command saves a goal while the window still has the goals from before.
+    let key = SpendBook::shared().account_key("testhero").unwrap();
+    let mut book = GoalBook::open(&folder, &key, "1");
+    book.goals.add(GoalKind::Level { level: 66 }).unwrap();
+    book.save().unwrap();
+    let mut stale = w.book.as_ref().unwrap().goals.clone();
+    stale.add(GoalKind::Level { level: 77 }).unwrap();
+    w.seq += 1;
+    w.saving = Some(w.seq);
+    let by_command = changes_by_command().wrapping_add(1);
+    w.send(&ctx, Ask::Edit { login: "testhero".into(), seq: w.seq, goals: stale, by_command });
+    poll_until(&mut w, "the change is answered", |w| w.saving.is_none());
+
+    assert_eq!(w.not_saved.as_deref(), Some(STALE));
+    assert!(!w.can_start());
+    let shown = &w.book.as_ref().unwrap().goals;
+    assert!(has_level(shown, 66) && !has_level(shown, 77), "the saved goals are shown again");
+    let saved = GoalBook::open(&folder, &key, "2");
+    assert!(has_level(&saved.goals, 66) && !has_level(&saved.goals, 77), "the command's goal is kept");
+    bot.shutdown();
+    let _ = std::fs::remove_dir_all(folder);
+}
+
+#[test]
+fn the_window_does_not_edit_goals_a_command_changed_until_it_reads_them() {
+    let _home = snapshots::lock();
+    let mut w = window(&[LEVEL], &facts());
+    assert!(w.can_edit());
+    w.by_command = w.by_command.wrapping_sub(1);
+    assert!(!w.can_edit());
+    w.by_command = changes_by_command();
+    w.opening = true;
+    assert!(!w.can_edit(), "not while the goals are read again");
+    w.bot.shutdown();
+}
+
+#[test]
+fn scan_again_after_a_failed_save_reads_the_goals_and_clears_the_warning() {
+    let folder = tempfile_dir("unsaved");
+    let bot = Bot::new();
+    log_in(&bot, "Testhero");
+    let folders = Folders { goals: folder.clone(), lists: folder.join("none") };
+    let mut w = AioWindow::with_folders(bot.clone(), folders);
+    poll_until(&mut w, "the goals are read", |w| w.book.is_some() && !w.looking);
+    w.book.as_mut().unwrap().goals.add(GoalKind::Level { level: 99 }).unwrap();
+    w.not_saved = Some("the disk is full".into());
+    assert!(!w.can_start());
+    w.act(&Context::default(), Action::Scan);
+    assert!(w.reread && w.opening);
+    poll_until(&mut w, "the goals are read again", |w| !w.reread);
+    assert_eq!(w.not_saved, None);
+    assert!(!has_level(&w.book.as_ref().unwrap().goals, 99), "the unsaved goal is gone");
+    bot.shutdown();
+    let _ = std::fs::remove_dir_all(folder);
+}
+
+#[test]
+fn a_move_seen_during_a_scan_reads_the_character_again_after_it() {
+    let mut w = window(&[LEVEL], &facts());
+    let ctx = Context::default();
+    w.run = AioSnapshot { seq: 5, ..running() };
+    w.looking = true;
+    let now = w.bot.aio.snapshot();
+    w.follow(&ctx, now);
+    assert!(w.relook && w.looker.is_none(), "no second scan while one is out");
+    w.take(Answer {
+        login: "testhero".into(),
+        seq: w.seq,
+        looked: true,
+        opened: None,
+        not_saved: None,
+        view: None,
+    });
+    assert!(!w.looking);
+    w.poll(&ctx);
+    assert!(!w.relook && w.looking, "read again for the move");
+    w.bot.shutdown();
+}
+
+#[test]
+fn time_left_says_when_leveling_or_blocked_steps_are_left_out() {
+    let view = |minutes, leveling, blocked| View { minutes: Some(minutes), leveling, blocked, steps: 3, ..View::default() };
+    assert_eq!(time_left(&view(40, false, false)), "About 40 min left");
+    assert_eq!(time_left(&view(40, false, true)), "About 40 min for what can be done now");
+    assert_eq!(time_left(&view(130, true, false)), "At least 2 h 10 min left. Leveling is not timed yet");
+    assert_eq!(
+        time_left(&view(40, true, true)),
+        "At least 40 min for what can be done now. Leveling is not timed yet"
+    );
+    assert_eq!(time_left(&view(0, true, false)), "Time left: not known. Leveling is not timed yet");
+
+    // A level goal no longer hides the time of the gold goal beside it.
+    let goals = goals(&[GOLD, LEVEL]);
+    let v = view_of(&goals, &GoldOnly(Timed(facts())));
+    assert_eq!((v.minutes, v.leveling, v.blocked), (Some(45), true, false));
+    assert_eq!(time_left(&v), "At least 45 min left. Leveling is not timed yet");
+    assert_eq!(v.of(0, &GOLD).unwrap().minutes, Some(45));
+    assert_eq!(v.of(1, &LEVEL).unwrap().minutes, None, "a level goal has no time of its own");
+}
+
+fn view_of(goals: &Goals, facts: &dyn Facts) -> View {
+    view(&scan(), goals, facts, None)
+}
+
+#[test]
+fn a_goal_that_can_not_be_done_now_is_left_out_of_the_time_and_says_so() {
+    let moon = GoalKind::Class { name: "Moon Rogue".into() };
+    let goals = goals(&[GOLD, moon.clone()]);
+    // Every class is read, so a members class is known to be out of reach for a free player.
+    let mut scan = scan();
+    scan.all_classes = Reading::Known(());
+    let v = view(&scan, &goals, &Timed(facts()), None);
+    assert!(v.blocked, "{v:?}");
+    assert_eq!(v.minutes, Some(45));
+    assert_eq!(time_left(&v), "About 45 min for what can be done now");
+    assert_eq!(v.of(1, &moon).unwrap().minutes, None, "{v:?}");
+}
+
+#[test]
+fn rank_progress_starts_at_none_of_the_way() {
+    let rep = GoalKind::Reputation { id: 2 };
+    let goals = goals(&[rep.clone()]);
+    let at = |rank| {
+        let mut scan = scan();
+        scan.reputations = Reading::Known(vec![OwnedReputation { id: Some(2), name: "Test Town".into(), rank }]);
+        scan.all_reputations = Reading::Known(());
+        view(&scan, &goals, &facts(), None).of(0, &rep).cloned().unwrap()
+    };
+    let first = at(1);
+    assert_eq!(first.label(), "0%", "{first:?}");
+    assert!(first.detail.contains("Rank 1 of 10"), "{first:?}");
+    assert_eq!(at(4).label(), "33%");
+}
+
+#[test]
+fn a_time_from_the_expected_rate_says_so() {
+    let mut run = running();
+    run.time_left_secs = Some(720);
+    let shown = run_text(&run);
+    assert!(shown.contains("Rate: not known yet\nTime left: about 12 min to the next level, expected\n"), "{shown}");
+    run.rate_per_min = Some(1_500);
+    assert!(run_text(&run).contains("Time left: about 12 min to the next level\n"));
 }

@@ -478,7 +478,6 @@ impl<W: World> Player<'_, W> {
         let mut unfinished = Duration::ZERO;
         let mut fight = Fight::default();
         let places = places(chain);
-        let mut deaths_looked = 0;
         let (mut deaths_seen, mut deaths_in_a_row) = (0, 0);
         let (mut passes_seen, mut passes_still, mut line_seen) = (0, 0, None);
         self.publish_reputation(climb, farm, last, meter);
@@ -511,9 +510,8 @@ impl<W: World> Player<'_, W> {
 
             let mut too_strong = None;
             let gained_any = me.level != body.level || me.xp > body.xp || me.gold > body.gold;
-            let died = u64::from(deaths.saturating_sub(deaths_looked));
+            let died = u64::from(deaths.saturating_sub(deaths_seen));
             let round = Round { level: me.level, gained: gained_any, died };
-            deaths_looked = deaths;
             self.world.sight(&me.login, &mut |room, memory| {
                 let (mut changed, why) = fight.look(memory, room, round, &chain.name, &places);
                 too_strong = why;
@@ -609,7 +607,12 @@ impl<W: World> Player<'_, W> {
 
     fn publish_reputation(&mut self, climb: &Climb<'_>, farm: &str, at: Standing, meter: &PointMeter) {
         let rate = meter.rate();
-        let speed = rate.filter(|rate| *rate > 0).or(climb.expected);
+        // The estimate stands in only until there is a measured rate. A farm measured at no points
+        // has no time left to show beside it.
+        let speed = match rate {
+            Some(measured) => Some(measured).filter(|rate| *rate > 0),
+            None => climb.expected,
+        };
         let left = at.points.map(|points| rank_starts_at(climb.target) - points);
         self.shown.time_left_secs = match (speed, left) {
             (Some(rate), Some(left)) if rate > 0 => u64::try_from(left.max(0) * 60 / rate).ok(),
@@ -656,7 +659,16 @@ mod tests {
 
     /// Every chain the shipped table gives a member of level 100 who is one rank short.
     fn shipped_chains(id: i32) -> Result<Vec<QuestChain>, String> {
-        let facts = WikiFacts::new(CsvFacts::default()).unwrap();
+        // Each farm's quest is in the lists, outside any story: a quest the lists lack is never
+        // taken as open.
+        let mut quests = String::from("quest_id,name,member,level,once,slot,value,faction_id,faction_rep,requirements,rewards\n");
+        for reputation in &FarmBook::shipped().reputations {
+            for quest in reputation.farms.iter().filter_map(|f| f.quest) {
+                quests.push_str(&format!("{quest},Quest {quest},false,1,false,-1,0,,0,,\n"));
+            }
+        }
+        let csv = CsvFacts::from_text(&quests, "name,type,member,ac\n").unwrap();
+        let facts = WikiFacts::new(csv).unwrap();
         let mut me = Scan::nothing("not read");
         me.level = Reading::Known(100);
         me.member = Reading::Known(true);

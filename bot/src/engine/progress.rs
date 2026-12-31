@@ -234,6 +234,9 @@ pub struct ProgressSnapshot {
     /// Why the run stopped early, in plain words.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub failure: Option<String>,
+    /// The failure is a refusal (a right taken back, a use not allowed), not a failed step.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub denied: bool,
     /// A timeout seen in a plain `.gbot` run, which keeps going.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
@@ -505,6 +508,16 @@ impl ProgressTracker {
             g.warned_seq = Some(g.snap.seq);
             Tick::Warned(g.snap.clone())
         }
+    }
+
+    /// Ends the run because something it needed was refused. Shown as a failure, but no step of
+    /// the run failed.
+    pub fn deny(&self, reason: String) -> ProgressSnapshot {
+        self.fail(reason);
+        let mut g = self.inner.lock();
+        g.snap.denied = true;
+        bump(&mut g.snap);
+        g.snap.clone()
     }
 
     /// Ends the run with a failure found by a check after a step.

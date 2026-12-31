@@ -433,7 +433,7 @@
    "checked": "20261223",
    "season": "",
    "months": [],
-   "closed": ""
+   "closed": "a rare story the wiki marks as no longer available"
   },
   "156": {
    "name": "ChaosWeaver Queen",
@@ -537,8 +537,10 @@
    "name": "Cornycopia: Poor Unfortunate Soul",
    "page": "http://aqwwiki.wikidot.com/oishii-s-quests",
    "checked": "20261223",
-   "season": "",
-   "months": [],
+   "season": "Thanksgiving",
+   "months": [
+    11
+   ],
    "closed": ""
   },
   "229": {
@@ -612,8 +614,10 @@
    "name": "Northlands",
    "page": "http://aqwwiki.wikidot.com/adak-amaroq-s-quests",
    "checked": "20261223",
-   "season": "",
-   "months": [],
+   "season": "Frostval",
+   "months": [
+    12
+   ],
    "closed": ""
   },
   "290": {
@@ -781,14 +785,16 @@
    "checked": "20261223",
    "season": "",
    "months": [],
-   "closed": ""
+   "closed": "a rare story the wiki marks as no longer available"
   },
   "624": {
    "name": "Cornycopia: Magical Ladies",
    "page": "http://aqwwiki.wikidot.com/oishii-s-quests",
    "checked": "20261223",
-   "season": "",
-   "months": [],
+   "season": "Thanksgiving",
+   "months": [
+    11
+   ],
    "closed": ""
   },
   "634": {
@@ -845,7 +851,7 @@
    "checked": "20261223",
    "season": "",
    "months": [],
-   "closed": ""
+   "closed": "a rare story the wiki marks as no longer available"
   }
  }
 }

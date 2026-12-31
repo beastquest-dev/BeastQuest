@@ -460,3 +460,60 @@ fn ranking_a_class_shows_its_points_its_rate_and_the_time_left() {
     assert_eq!((step.points_now, later.rate_per_min), (Some(20_000), Some(6_000)));
     assert_eq!(later.time_left_secs, Some((302_500 - 64_100) / 100));
 }
+
+/// W2 P1-1: a failed attempt that sent no ACs gives its reservation back; one that may have keeps it.
+#[test]
+fn a_class_attempt_that_spent_no_acs_gives_its_reservation_back() {
+    let options = Options { ac_limit: 100, ..Default::default() };
+    let chain = routes(&BUY.replace("gold", "ac"), 100, &options).unwrap().remove(0);
+    let line = chain.steps[0].action.as_ref().unwrap().describe();
+    let run = |spent: Option<u64>| {
+        play(false, vec![chain.clone()])
+            .with(|g| {
+                let c = g.classes.as_mut().unwrap();
+                c.state.options = Options { approved_purchases: [line.clone()].into(), ..options.clone() };
+                c.fail = 1;
+                c.acs_spent = spent;
+            })
+            .play()
+    };
+    let free = run(Some(0));
+    assert_eq!(free.starts.len(), 2, "the retry gets the ACs back");
+    assert_eq!(free.last().done.len(), 1);
+    for kept in [Some(100), None] {
+        assert_eq!(run(kept).starts.len(), 1, "{kept:?}");
+    }
+}
+
+/// W2 P2-4: the gold a class step is about to spend is not taken by a gear trip first.
+#[test]
+fn no_gear_trip_comes_before_a_class_step() {
+    let game = play(false, routes(BUY, 100, &Default::default()).unwrap())
+        .with(|g| {
+            g.me = Some(Me { gold: 100_000, ..hero(18) });
+            g.worn = Some(wear::worn(1));
+            g.shop = Ok(wear::shop());
+        })
+        .play();
+    assert!(game.trips.is_empty() && game.bought.is_empty(), "{:?}", game.trips);
+    assert_eq!(game.starts.len(), 1);
+    assert_eq!(game.last().done.len(), 1);
+}
+
+/// W1 P2-3: an outfit that can't go back on yet never hides why the run ended.
+#[test]
+fn a_pending_outfit_never_hides_why_the_run_ended() {
+    let lost = play(true, vec![])
+        .with(|g| g.classes.as_mut().unwrap().restore_fails = true)
+        .at(2, |g| {
+            g.me = None;
+            g.end_run(RunOutcome::Disconnected, "The connection was lost.", false);
+        })
+        .play();
+    assert_eq!(lost.last().state, AioState::Paused);
+    assert_eq!(lost.last().pause_cause, Some(PauseCause::LoggedOut));
+    assert!(lost.notes.iter().any(|n| n.contains("pending")), "{:?}", lost.notes);
+    let done = play(true, vec![]).with(|g| g.classes.as_mut().unwrap().restore_fails = true).play();
+    assert_eq!(done.last().state, AioState::Stopped);
+    assert!(done.last().why.contains("pending"), "{}", done.last().why);
+}

@@ -385,7 +385,7 @@ impl Planner<'_> {
                 let new_steps = self.out.steps.len() - steps;
                 self.out.steps.truncate(steps);
                 self.out.done.truncate(done);
-                let acs = match route.ac_price {
+                let acs: u8 = match route.ac_price {
                     Some(0) => 0,
                     None => 1,
                     Some(_) => 2,
@@ -401,25 +401,7 @@ impl Planner<'_> {
         // Keep the original quest-only explanation when there are no wiki listings.
         if self.facts.ways(name).is_empty() { return None; }
         let at = (0..tried.len()).min_by_key(|i| tried[*i])?;
-        let best = tried[at];
-        let others = || (0..tried.len()).filter(|i| *i != at).map(|i| tried[i]);
-        let rivals = || others().filter(|o| o.0 == best.0);
-        let count = tried.len();
-        let reason = if count == 1 {
-            "the only way known".to_string()
-        } else if best.0 == Can::No {
-            format!("the closest of {count} ways, none of which can be done now")
-        } else if best.0 == Can::Maybe {
-            format!("the closest of {count} ways, none of which is certain")
-        } else if rivals().next().is_none() {
-            format!("the only one of {count} ways this character can do now")
-        } else if best.1 == 0 && rivals().all(|o| o.1 > 0) {
-            "because it costs no ACs".to_string()
-        } else if rivals().filter(|o| o.1 == best.1).all(|o| o.2 > best.2) {
-            "because it needs the fewest things first".to_string()
-        } else {
-            format!("one of {count} ways, and no other is easier")
-        };
+        let reason = pick_reason(&tried, at);
         let route = routes.into_iter().nth(at)?;
         Some((route, reason))
     }
@@ -492,6 +474,12 @@ impl Planner<'_> {
         };
         if way.ac_price.is_none() && way.missing.is_empty() {
             found.unsure.push("its price is not known".into());
+        }
+        if way.kind == "quest" {
+            // Only a quest number from the game's lists can be run; the wiki names none.
+            found
+                .unsure
+                .push("the number of this quest is not known, so it can't be run".into());
         }
         let limits = Limits {
             ac_price: way.ac_price,
@@ -634,20 +622,24 @@ impl Planner<'_> {
                 .push("how to get this class is not known".into());
             return;
         };
-        if quest.member && class.member != Some(true) && self.scan.member != Reading::Known(true) {
-            // It may also be sold somewhere, so this alone does not rule it out.
-            found
-                .unsure
-                .push("the only quest known for it is members only".into());
+        if quest.member && class.member != Some(true) {
+            // Other ways to get it are routes of their own, so this one is judged alone.
+            self.members_only("the only quest known for it is members only", found);
         }
         // CSV carries the quest ID, while the corresponding wiki rows carry
-        // restrictions. Never discard those when collapsing duplicate sources.
-        for way in self.facts.ways(&class.name).iter().filter(|w| w.by_quest) {
-            if way.rare { found.blocked.push("this class quest is no longer offered".into()); }
-            if way.member == Some(true) { self.members_only("this class quest is members only", found); }
-            let choice = way.required_choice(self.facts);
-            self.check_limits(&Limits { choice, ..Default::default() }, found);
+        // restrictions. Never discard those when collapsing duplicate sources, but a
+        // restriction holds only when every row has it: one live row keeps the quest open.
+        let by_quest: Vec<&Way> = self.facts.ways(&class.name).iter().filter(|w| w.by_quest).collect();
+        if !by_quest.is_empty() {
+            if by_quest.iter().all(|w| w.rare) {
+                found.blocked.push("this class quest is no longer offered".into());
+            }
+            if by_quest.iter().all(|w| w.member == Some(true)) {
+                self.members_only("this class quest is members only", found);
+            }
         }
+        let choice = super::facts::quest_choice(self.facts, &class.name);
+        self.check_limits(&Limits { choice, ..Default::default() }, found);
         self.need_for_quest(quest, found);
         for item in &quest.requirements {
             let choice = super::facts::ingredient_choice(self.facts, &item.name);
@@ -858,6 +850,43 @@ pub(super) fn needed_first(which: &str, needs: &[String]) -> Option<String> {
         2 => format!("it needs these first, {which}: {first}"),
         n => format!("it needs these first, {which}: {first} and {} more", n - 2),
     })
+}
+
+/// Why the way at `at` was picked over the others. Each score is (can, AC tier, new steps,
+/// items), and the pick has the lowest.
+fn pick_reason(tried: &[(Can, u8, usize, usize)], at: usize) -> String {
+    let best = tried[at];
+    let others = || (0..tried.len()).filter(|i| *i != at).map(|i| tried[i]);
+    let rivals = || others().filter(|o| o.0 == best.0);
+    let count = tried.len();
+    if count == 1 {
+        "the only way known".to_string()
+    } else if best.0 == Can::No {
+        format!("the closest of {count} ways, none of which can be done now")
+    } else if best.0 == Can::Maybe {
+        format!("the closest of {count} ways, none of which is certain")
+    } else if rivals().next().is_none() {
+        format!("the only one of {count} ways this character can do now")
+    } else if best.1 == 0 && rivals().all(|o| o.1 > 0) {
+        "because it costs no ACs".to_string()
+    } else if rivals().all(|o| o.1 > best.1) {
+        "because every other way costs ACs".to_string()
+    } else if rivals().filter(|o| o.1 == best.1).all(|o| o.2 > best.2) {
+        "because it needs the fewest things first".to_string()
+    } else {
+        format!("one of {count} ways, and no other is easier")
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn the_pick_reason_names_the_ac_tier_when_that_decides() {
+    let tried = [(Can::Yes, 1, 3, 0), (Can::Yes, 2, 1, 0), (Can::Yes, 2, 0, 0)];
+    assert_eq!(pick_reason(&tried, 0), "because every other way costs ACs");
+    let tried = [(Can::Yes, 2, 1, 0), (Can::Yes, 2, 3, 0)];
+    assert_eq!(pick_reason(&tried, 0), "because it needs the fewest things first");
+    let tried = [(Can::Yes, 0, 5, 0), (Can::Yes, 2, 1, 0)];
+    assert_eq!(pick_reason(&tried, 0), "because it costs no ACs");
 }
 
 #[cfg(test)]

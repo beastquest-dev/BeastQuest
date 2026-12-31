@@ -4,7 +4,7 @@
 use super::facts::{ClassFact, CsvFacts, Facts, Limits, QuestFact, Time, Way};
 use super::goals::BigChoice;
 use super::plan::Target;
-use crate::gbot::{name_key, same_name};
+use crate::gbot::{name_key as game_key, same_name};
 use crate::script_library::data::ItemCount;
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -286,7 +286,7 @@ impl WikiFacts {
             let id = self
                 .names
                 .iter()
-                .find(|(_, (name, _))| same_name(name, &rank.name));
+                .find(|(_, (name, _))| same_name(name, rep_name(&rank.name)));
             match id {
                 Some((id, _)) => needs.push(Target::Reputation {
                     id: *id,
@@ -302,7 +302,7 @@ impl WikiFacts {
             let mut steps = self
                 .quests
                 .iter()
-                .filter(|q| q.once && q.slot > 0 && same_name(&q.name, quest));
+                .filter(|q| q.slot > 0 && (q.once || q.value > 0) && name_key(&q.name) == name_key(quest));
             match (steps.next(), steps.next()) {
                 (Some(step), None) => needs.push(Target::Story {
                     slot: step.slot,
@@ -369,7 +369,8 @@ impl WikiFacts {
     }
 
     /// The wiki has no reputation ids, so a reputation takes the id that most of its quests
-    /// have in the CSV. With no clear majority it stays without a name.
+    /// have in the CSV. With no clear majority it stays without a name, and so does an id that
+    /// two reputations vote for: neither gets its name or its member flags.
     fn join_reputations(&mut self, reputations: &[WikiReputation]) {
         // By name: comparing every wiki quest with every game quest took most of a start.
         let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
@@ -377,7 +378,7 @@ impl WikiFacts {
             by_name.entry(name_key(&quest.name)).or_default().push(at);
         }
         let named = |name: &str| by_name.get(&name_key(name)).map_or(&[][..], Vec::as_slice);
-        let mut taken = HashSet::new();
+        let mut won: Vec<(i32, &WikiReputation)> = Vec::new();
         for reputation in reputations {
             let mut votes: BTreeMap<i32, usize> = BTreeMap::new();
             let mut total = 0;
@@ -389,18 +390,23 @@ impl WikiFacts {
                     total += 1;
                 }
             }
-            let Some((id, _)) = votes.into_iter().find(|(_, n)| n * 2 > total) else {
-                continue;
-            };
-            if !taken.insert(id) {
-                self.names.remove(&id);
+            if let Some((id, _)) = votes.into_iter().find(|(_, n)| n * 2 > total) {
+                won.push((id, reputation));
+            }
+        }
+        let mut times: HashMap<i32, usize> = HashMap::new();
+        for (id, _) in &won {
+            *times.entry(*id).or_default() += 1;
+        }
+        for (id, reputation) in won {
+            if times[&id] > 1 {
                 continue;
             }
             let page = Page {
                 url: reputation.url.clone(),
                 read: reputation.read.clone(),
             };
-            self.names.insert(id, (reputation.name.clone(), page));
+            self.names.insert(id, (rep_name(&reputation.name).to_string(), page));
             for quest in &reputation.quests {
                 let Some(member) = quest.member_only else {
                     continue;
@@ -415,7 +421,9 @@ impl WikiFacts {
                         wiki_member: member,
                         csv_member: fact.member,
                     });
-                    fact.member = member;
+                    // The wiki can add membership but never takes it away: a quest the game
+                    // marks members only stays so, whatever a wiki page left out.
+                    fact.member |= member;
                 }
             }
         }
@@ -482,6 +490,21 @@ fn base_name(name: &str) -> &str {
 
 fn key(name: &str) -> String {
     base_name(name).to_lowercase()
+}
+
+/// The wiki calls a reputation "DoomWood Faction" on its own page and "DoomWood" where a class
+/// asks for a rank, so the word is left off both.
+fn rep_name(name: &str) -> &str {
+    let name = name.trim();
+    name.strip_suffix(" Faction").map_or(name, str::trim_end)
+}
+
+/// A name to look quests and items up by, as [`game_key`] with the wiki's spelling made the
+/// game's: an ellipsis character is "..." and the ":" the wiki puts after many quest names is
+/// left off.
+pub(super) fn name_key(name: &str) -> String {
+    let name = name.replace('\u{2026}', "...");
+    game_key(name.trim().trim_end_matches(':').trim_end())
 }
 
 /// `Some(true)` when it holds for every version, `Some(false)` when it fails for one.
@@ -614,7 +637,8 @@ mod tests {
     fn the_wiki_wins_and_both_values_are_listed() {
         let facts = facts();
         assert_eq!(facts.class("Made Class").unwrap().member, Some(true));
-        assert!(!facts.quest(1).unwrap().member);
+        // The wiki can't make a members only quest free; the clash is still listed.
+        assert!(facts.quest(1).unwrap().member);
         let both: Vec<_> = facts
             .disagreements()
             .iter()
@@ -675,6 +699,74 @@ mod tests {
     }
 
     #[test]
+    fn the_wiki_never_makes_a_members_only_quest_free_and_class_ranks_find_their_reputation() {
+        // Real DoomWood quest names. The shipped reputations.json now agrees with the game that
+        // "Dark Spirit Orbs" is members only; the inline table below keeps the old wiki `false`.
+        let quests = "quest_id,name,member,level,once,slot,value,faction_id,faction_rep,requirements,rewards\n\
+            2001,De(ad)ception,false,1,false,-1,0,21,0,,\n\
+            2002,A New Recruit,false,1,false,-1,0,21,0,,\n\
+            2003,Essential Essences,false,1,false,-1,0,21,0,,\n\
+            2004,Bust Some Dust,false,1,false,-1,0,21,0,,\n\
+            2037,Dark Spirit Orbs,true,1,false,-1,0,21,0,,\n";
+        let reputations = r#"{"reputations":[{"name":"DoomWood Faction","url":"r","read":"d","quests":[
+            {"name":"De(ad)ception","memberOnly":false},{"name":"A New Recruit","memberOnly":false},
+            {"name":"Essential Essences","memberOnly":false},{"name":"Bust Some Dust","memberOnly":false},
+            {"name":"Dark Spirit Orbs","memberOnly":false}]}]}"#;
+        let csv = CsvFacts::from_text(quests, ITEMS).unwrap();
+        let facts = WikiFacts::from_text(csv, r#"{"classes":[]}"#, reputations).unwrap();
+        assert!(facts.quest(2037).unwrap().member);
+        assert!(facts.disagreements().iter().any(|d| d.what == "Dark Spirit Orbs"));
+        let csv = CsvFacts::from_text(quests, ITEMS).unwrap();
+        let facts = WikiFacts::new(csv).unwrap();
+        assert!(facts.quest(2037).unwrap().member);
+        assert!(!facts.disagreements().iter().any(|d| d.what == "Dark Spirit Orbs"));
+        assert_eq!(facts.reputation_name(21), Some("DoomWood"));
+        let ways = facts.ways("UndeadSlayer");
+        let rank = Target::Reputation { id: 21, rank: 10 };
+        assert!(ways.iter().any(|w| w.needs.contains(&rank)), "{ways:?}");
+        assert!(!ways.iter().flat_map(|w| &w.missing).any(|m| m.contains("can't be read")), "{ways:?}");
+    }
+
+    #[test]
+    fn a_story_step_counts_as_a_need_whether_or_not_it_is_one_time() {
+        let quests = "quest_id,name,member,level,once,slot,value,faction_id,faction_rep,requirements,rewards\n\
+            92,Hit Job,false,1,false,5,3,,0,,\n";
+        let classes = r#"{"classes":[{"name":"Sneak","url":"u","read":"d","needs":{"story":"Hit Job:"},
+            "sources":[{"kind":"shop","from":"Sneak Shop","listing":{"gold":100}}]}]}"#;
+        let csv = CsvFacts::from_text(quests, ITEMS).unwrap();
+        let facts = WikiFacts::from_text(csv, classes, r#"{"reputations":[]}"#).unwrap();
+        let [way] = facts.ways("Sneak") else {
+            panic!("{:?}", facts.ways("Sneak"));
+        };
+        assert!(way.needs.contains(&Target::Story { slot: 5, step: 3 }), "{way:?}");
+        assert!(way.missing.is_empty(), "{way:?}");
+    }
+
+    #[test]
+    fn a_wiki_name_key_drops_the_trailing_colon_and_reads_the_ellipsis() {
+        assert_eq!(name_key("Rosetta Stones:"), name_key("rosetta stones"));
+        assert_eq!(name_key("Mr Ded\u{2026} Dead"), name_key("Mr Ded... Dead"));
+        assert_eq!(name_key("Legionnaire\u{2019}s Anima"), name_key("Legionnaire's Anima"));
+        assert_eq!(rep_name("DoomWood Faction"), "DoomWood");
+        assert_eq!(rep_name("Yokai"), "Yokai");
+    }
+
+    #[test]
+    fn a_reputation_id_two_reputations_claim_gets_no_name_and_no_member_change() {
+        let quests = "quest_id,name,member,level,once,slot,value,faction_id,faction_rep,requirements,rewards\n\
+            1,Sweep,true,1,false,-1,0,7,0,,\n\
+            2,Mop,false,1,false,-1,0,7,0,,\n";
+        let reputations = r#"{"reputations":[
+            {"name":"First","url":"r1","read":"d","quests":[{"name":"Sweep","memberOnly":true},{"name":"Mop","memberOnly":true}]},
+            {"name":"Second","url":"r2","read":"d","quests":[{"name":"Mop","memberOnly":null}]}]}"#;
+        let csv = CsvFacts::from_text(quests, ITEMS).unwrap();
+        let facts = WikiFacts::from_text(csv, r#"{"classes":[]}"#, reputations).unwrap();
+        assert_eq!(facts.reputation_name(7), None);
+        assert!(!facts.quest(2).unwrap().member);
+        assert!(facts.disagreements().is_empty());
+    }
+
+    #[test]
     fn the_shipped_tables_load() {
         let csv = CsvFacts::from_text(QUESTS, ITEMS).unwrap();
         let facts = WikiFacts::new(csv).unwrap();
@@ -690,11 +782,11 @@ mod tests {
 }
 
 #[cfg(test)]
-mod unsourced {
+mod limits_source {
     use super::*;
 
     #[test]
-    fn the_unsourced_limits_match_the_planner_and_name_no_source() {
+    fn the_limits_match_the_planner_and_name_their_source() {
         let data: serde_json::Value =
             serde_json::from_str(include_str!("../../data/aio/limits.json")).unwrap();
         for (rank, points) in data["rankPoints"]["value"]
@@ -712,6 +804,13 @@ mod unsourced {
             data["goldCap"]["value"].as_i64(),
             Some(CsvFacts::default().gold_cap())
         );
-        assert!(data["rankPoints"]["source"].is_null() && data["goldCap"]["source"].is_null());
+        assert_eq!(
+            data["rankPoints"]["source"].as_str(),
+            Some("https://aqwwiki.wikidot.com/exp-class-points-rep")
+        );
+        assert_eq!(
+            data["goldCap"]["source"].as_str(),
+            Some("https://aqwwiki.wikidot.com/december-2020")
+        );
     }
 }

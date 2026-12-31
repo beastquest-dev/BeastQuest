@@ -119,6 +119,13 @@ impl FlashHost for Game {
                         i.item_id.to_string() == words[1] && i.shop_item_id.to_string() == words[2]
                     }).unwrap();
                     self.give(&row.name, first.parse().unwrap());
+                    // A fresh class comes with 0 class points, which the game sends as its quantity.
+                    if row.category == "Class"
+                        && let Some(class) = self.state.inventory.write().iter_mut().find(|i| i.name == row.name)
+                    {
+                        class.qty = 0;
+                        class.category = "Class".into();
+                    }
                 }
                 true
             }
@@ -952,4 +959,40 @@ fn round1_account_permit_and_allowance_are_live_at_send() {
         assert_eq!(grant.acs_left(), if change == 2 { 99 } else { 100 });
         assert!(r.ledger().contains(r#""sent":false"#));
     }
+}
+
+fn class(name: &str) -> SimpleItem {
+    SimpleItem { name: name.into(), qty: 0, category: "Class".into(), ..Default::default() }
+}
+
+fn buy_class() -> ChainAction {
+    ChainAction::Buy { shop: 5, item: "Fighter".into(), count: 1, ac: false, price: Some(100) }
+}
+
+/// W2 P1-2: a class is owned when it is there, though its quantity (class points) is 0.
+#[test]
+fn a_class_with_no_class_points_is_owned() {
+    assert!(crate::aio::classes::owns(&[class("Fighter")], "fighter"));
+    assert!(!crate::aio::classes::owns(&[item("Fighter", 1)], "Fighter"), "only a class");
+
+    let mut rig = Rig::new();
+    rig.sells(|i| {
+        i.name = "Fighter".into();
+        i.category = "Class".into();
+    });
+    rig.act(&buy_class());
+    assert_eq!(rig.game.sent(), ["buyItemQtyById 1 77 99"]);
+    assert!(rig.log().contains("Got 1 Fighter."), "{}", rig.log());
+    assert!(rig.running.load(Ordering::Acquire), "the purchase is confirmed and the run goes on");
+    assert!(rig.ledger().contains(r#""verified":true"#), "{}", rig.ledger());
+    rig.act(&buy_class());
+    assert_eq!(rig.game.sent().len(), 1, "not bought twice");
+    assert!(rig.log().contains("Already have 1 Fighter"), "{}", rig.log());
+
+    // A merge may use it up.
+    let mut merge = Rig::new();
+    merge.bot.state.inventory.write().push(class("Fighter"));
+    let eats = vec![Part { item: "Fighter".into(), count: 1 }];
+    merge.act(&ChainAction::Merge { shop: 5, item: "Potion".into(), count: 1, eats, ac: false, price: None });
+    assert_eq!(merge.game.sent(), ["buyItemQtyById 1 77 99"], "{}", merge.log());
 }

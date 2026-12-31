@@ -349,6 +349,12 @@ fn hunt(data: &RefData, item: &str, count: u32, quest: i32) -> Result<ChainStep,
     Ok(step)
 }
 
+/// Whether `items` hold the class `name`. A class's quantity is its class points, which are 0 for
+/// a fresh class, so a class is owned when it is there at all.
+pub(crate) fn owns(items: &[SimpleItem], name: &str) -> bool {
+    items.iter().any(|i| i.category.eq_ignore_ascii_case("Class") && same_name(&i.name, name))
+}
+
 #[derive(Default, Clone)]
 pub(super) struct Bags {
     pub bag: Vec<SimpleItem>,
@@ -368,10 +374,8 @@ impl Bags {
         options: &Options,
     ) -> Result<(), String> {
         let qty = |items: &[SimpleItem]| {
-            items
-                .iter()
-                .find(|i| same_name(&i.name, name))
-                .map_or(0, |i| i.qty.max(0) as u32)
+            let qty = items.iter().find(|i| same_name(&i.name, name)).map_or(0, |i| i.qty.max(0) as u32);
+            qty.max(u32::from(owns(items, name)))
         };
         if self.bag.iter().any(|i| i.equipped && same_name(&i.name, name)) {
             return Err(format!("Take off {name} before using it as an ingredient."));
@@ -508,11 +512,7 @@ pub(super) fn routes(
             // A fresh options read can differ from the scan used to plan.
             let required = match source {
                 Source::Listing(w) => w.required_choice(facts),
-                Source::Quest(id) => facts
-                    .ways(name)
-                    .iter()
-                    .filter(|w| w.by_quest)
-                    .find_map(|w| w.required_choice(facts))
+                Source::Quest(id) => super::facts::quest_choice(facts, name)
                     .or_else(|| {
                         data.quest(*id)?
                             .requirements

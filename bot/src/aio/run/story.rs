@@ -316,7 +316,7 @@ struct Gated<'a> {
     book: &'a StoryBook,
     shelf: LibraryShelf<'a>,
     refused: Option<&'static str>,
-    allowed: Option<ScriptsState>,
+    allowed: Result<ScriptsState, String>,
 }
 
 impl Shelf for Gated<'_> {
@@ -337,13 +337,15 @@ impl Shelf for Gated<'_> {
 /// The key of a script the player approved as it is on the disk now.
 fn approved(
     book: &StoryBook,
-    allowed: Option<&ScriptsState>,
+    allowed: Result<&ScriptsState, &String>,
     file: &str,
 ) -> Result<String, String> {
     let approval = skua::cs_approval(&book.path(file), &book.root)?;
     match allowed.map(|state| check_cs(state, &approval.record())) {
-        Some(CsCheck::Approved { .. }) => Ok(approval.key),
-        _ => Err(format!("approve {file} in the Scripts window first")),
+        Ok(CsCheck::Approved { .. }) => Ok(approval.key),
+        // The list of approved scripts could not be read, which approving again won't fix.
+        Err(why) => Err(format!("cannot check {file}: {why}")),
+        Ok(_) => Err(format!("approve {file} in the Scripts window first")),
     }
 }
 
@@ -431,7 +433,7 @@ impl BotWorld {
                 options: &options,
             },
             refused: self.caller.no_scripts(),
-            allowed: ScriptsState::load(&bot.scripts_state_path()).ok(),
+            allowed: ScriptsState::load(&bot.scripts_state_path()),
         };
         Some(story_ways(slot, &seen.story_step(slot), &seen, &self.facts, &book.data, &shelf))
     }
@@ -443,7 +445,7 @@ impl BotWorld {
         if self.busy(&bot) {
             return Err(stop(OTHER_SCRIPT));
         }
-        let allowed = ScriptsState::load(&bot.scripts_state_path()).ok();
+        let allowed = ScriptsState::load(&bot.scripts_state_path());
         let sha256 = approved(book, allowed.as_ref(), file).map_err(NotStarted::Skip)?;
         let start = start_of(book.path(file), sha256);
         let before = last_run(&bot);

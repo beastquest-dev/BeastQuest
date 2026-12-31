@@ -110,6 +110,10 @@ struct Classes {
     fail: usize,
     stalled: bool,
     restores: usize,
+    /// ACs each class run sent, as the ledger says. `None`: not known.
+    acs_spent: Option<u64>,
+    /// The outfit can't be put back yet.
+    restore_fails: bool,
 }
 
 struct Game {
@@ -398,7 +402,7 @@ impl World for Fake {
         self.game.borrow().me.clone()
     }
 
-    fn look(&self) -> Option<Plan> {
+    fn look(&self) -> Option<Result<Plan, String>> {
         let game = self.game.borrow();
         let me = game.me.as_ref()?;
         let mut plan = Plan::default();
@@ -434,7 +438,7 @@ impl World for Fake {
             scan.reputation_points.insert(REP, game.rep.points);
         }
         TimeBook::of_login(&me.login).unwrap().fill(&mut plan, &scan);
-        Some(plan)
+        Some(Ok(plan))
     }
 
     fn standing(&self, reputation: i32) -> Option<Standing> {
@@ -495,8 +499,15 @@ impl World for Fake {
         Ok(())
     }
 
+    fn class_acs_spent(&self) -> Option<u64> {
+        self.game.borrow().classes.as_ref().and_then(|c| c.acs_spent)
+    }
+
     fn restore(&self, login: &str, items: &[String], _: &str) -> Result<(), String> {
         let mut g = self.game.borrow_mut();
+        if g.classes.as_ref().unwrap().restore_fails {
+            return Err("Your outfit is pending.".into());
+        }
         assert_eq!(g.me.as_ref().unwrap().login, login);
         assert!(g.at.is_none());
         let c = g.classes.as_mut().unwrap();
@@ -960,7 +971,7 @@ fn a_time_that_was_measured_is_used_the_next_time() {
     let start = |login: &'static str| {
         climb(900, 3, &[("slimes", 1, 100)]).with(|g| g.me.as_mut().unwrap().login = login.into())
     };
-    let takes = |login| start(login).look().unwrap().steps[0].time.takes;
+    let takes = |login| start(login).look().unwrap().unwrap().steps[0].time.takes;
     assert_eq!(takes("timed"), None);
     // Stop before the rank is reached: the time played still counts.
     let game = start("timed").at(180, |g| g.stop = Some("You pressed Stop.".into())).play();
@@ -1157,6 +1168,19 @@ fn the_time_left_needs_more_than_a_guess() {
     let (rate, left) = early(&game);
     assert_eq!(rate, None, "an estimate is not shown as measured");
     assert_eq!(left, Some(900 * 60 / 333));
+
+    // W4 P2-9: a farm measured at no points shows no time left beside that rate.
+    let stalled = race(2, &[("one", 100, 1, 24)])
+        .with(|g| {
+            let monsters = vec![monster("Slime", 3, 300)];
+            g.memory.saw(&Room { map: "one".into(), monsters, ..Room::default() });
+            g.memory.hit(5, 3, Duration::from_secs(120), 3000);
+            g.rep.no_turn_ins = true;
+        })
+        .play();
+    let zero: Vec<_> = stalled.shown.iter().filter(|s| s.rate_per_min == Some(0)).collect();
+    assert!(!zero.is_empty(), "the stall is measured");
+    assert!(zero.iter().all(|s| s.time_left_secs.is_none()));
 }
 
 fn story(slot: i32, step: i32) -> Target {
@@ -1645,6 +1669,41 @@ fn a_shop_without_the_next_sword_is_not_visited_again_before_it_has_one() {
     assert_eq!(swords[..2], [18, 20], "{:?}", game.notes);
     assert_eq!(noted(&game, "sells nothing for the sword before level 20."), 1, "{:?}", game.notes);
     assert_eq!(game.bought[0].listing.level, 20);
+}
+
+/// W2 P2-5: a piece too dear for now waits for its own gold, not the other pieces.
+#[test]
+fn a_piece_waiting_for_gold_does_not_hold_back_the_others() {
+    let game = geared(&[level(20)], 100_000)
+        .with(|g| {
+            let mut shop = wear::shop();
+            for item in shop.iter_mut().filter(|i| i.name.contains("Weapon")) {
+                item.cost *= 1000;
+            }
+            g.shop = Ok(shop);
+        })
+        // A new helm, before the next level.
+        .at(3, |g| g.worn.as_mut().unwrap().pieces.helm.as_mut().unwrap().level = 1)
+        .play();
+    assert!(game.bought.iter().all(|o| o.want.slot != Slot::Weapon));
+    assert!(game.trips.iter().any(|t| t.1 > 18), "{:?} {:?}", game.trips, game.notes);
+    assert!(game.bought.iter().filter(|o| o.want.slot == Slot::Helm).count() >= 2, "{:?}", game.notes);
+    assert_eq!(game.last().state, AioState::Finished);
+}
+
+/// W1 P2-5: a refusal ends the plan; a failed step of the chain tries another spot.
+#[test]
+fn a_refused_run_stops_the_plan_and_a_failed_step_tries_another_spot() {
+    let refused = fake(5, &[level(9)], &[("low", 10, 5)])
+        .at(50, |g| g.end_run(RunOutcome::StoppedByRule, "Step 2 needs Shop.", false))
+        .play();
+    assert_eq!(refused.last().state, AioState::Stopped);
+    assert_eq!(refused.last().why, "Step 2 needs Shop.");
+    assert_eq!(refused.starts, ["low"]);
+    let failed = fake(5, &[level(9)], &[("low", 10, 5)])
+        .at(50, |g| g.end_run(RunOutcome::StoppedByRule, "Step 2: the map did not load.", true))
+        .play();
+    assert_eq!(failed.starts[..2], ["low", "low-b"]);
 }
 
 #[path = "class_tests.rs"]

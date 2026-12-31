@@ -30,6 +30,14 @@ pub(crate) struct Progress {
     pub items: Vec<i32>,
 }
 
+/// An outfit a rank run took off: the class and gear to put back on, and the class it trained.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Outfit {
+    pub login: String,
+    pub items: Vec<String>,
+    pub training: String,
+}
+
 impl StateNow {
     fn reached(&self, rank: bool) -> bool {
         self.rank.is_some_and(|r| !rank || r >= 10)
@@ -43,6 +51,10 @@ impl<W: World> Player<'_, W> {
             Target::ClassRank { name } => (name.as_str(), true),
             _ => unreachable!(),
         };
+        // An outfit an earlier plan left pending goes back on before this one is read.
+        if let Err(why) = self.world.finish_outfit() {
+            return Ok(Some(why));
+        }
         let since = self.world.now();
         let mut reason = "No class route is open.".to_string();
         let mut avoid = HashSet::new();
@@ -138,20 +150,31 @@ impl<W: World> Player<'_, W> {
             });
             self.show();
             self.check_stop()?;
+            if ranking {
+                self.world.lend_outfit(&self.login, &state.worn, name);
+            }
             self.world.start_class(chain, *cost).map_err(Halt::stopped)?;
             let result = self.watch_class(name, ranking, since, chain);
             let left = self.leave();
-            if ranking {
-                self.world
-                    .restore(&self.login, &state.worn, name)
-                    .map_err(Halt::stopped)?;
+            if ranking && let Err(why) = self.world.restore(&self.login, &state.worn, name) {
+                // A run that already ended badly keeps its own reason; the outfit stays pending.
+                if result.is_err() || left.is_err() {
+                    self.world.note(&why);
+                } else {
+                    return Err(Halt::stopped(why));
+                }
             }
             left?;
-            match result? {
+            let leg = result?;
+            // ACs reserved for a route that bought nothing are free again.
+            if !matches!(leg, Leg::Reached) && *cost > 0 && self.world.class_acs_spent() == Some(0) {
+                self.reserved = self.reserved.saturating_sub(*cost);
+            }
+            match leg {
                 Leg::Reached => return Ok(None),
                 Leg::Beyond(why) => return Ok(Some(self.wait_for_level(&step.title, &me, Some(chain), &why))),
                 Leg::Stuck(why) => reason = why,
-                Leg::Move => {}
+                Leg::Move => unreachable!("a class run never moves to another spot"),
             }
             self.world.note(&reason);
         }
@@ -293,7 +316,7 @@ impl BotWorld {
         let free = crate::engine::world::inventory_space(&bot.state).map(|s| s.free());
         let bank_free = crate::engine::world::bank_space(&bot.state).map(|s| s.free());
         Ok(StateNow {
-            options: Self::goals(&self.login).ok_or("Cannot read class options.")?.options,
+            options: Self::goals(&self.login)?.options,
             bags: Bags {
                 bag,
                 bank,
@@ -328,11 +351,12 @@ impl BotWorld {
             .bot
             .upgrade()
             .ok_or("The tab closed before gear could be restored.")?;
+        let latest = bot.runner.runs().current().map(|r| r.run_id.clone()).or_else(|| last_run(&bot));
         let pending = PendingOutfit {
             login: login.into(),
             training: training.into(),
             items: items.to_vec(),
-            run: self.run_id.lock().clone(),
+            run: latest,
             shared: self.shared.clone(),
             start: self.shared.starts.load(Ordering::Acquire),
             refused: AtomicU32::new(0),
@@ -341,7 +365,8 @@ impl BotWorld {
         // Stop need not wait, and the worker never owns the tab.
         let from = Instant::now();
         while from.elapsed() < OUTFIT_WAIT {
-            if pending.attempt(&bot)? {
+            if pending.attempt(&bot).inspect_err(|why| if !why.starts_with(ANOTHER_RUN) { pending.forget() })? {
+                pending.forget();
                 bot.logs.push_script("AIO Beast put your class and gear back on.");
                 return Ok(());
             }
@@ -351,21 +376,37 @@ impl BotWorld {
             std::thread::sleep(Duration::from_millis(100));
         }
         let waiting = "Your outfit is pending. AIO Beast will put it back when this character is alive and idle here.";
+        *self.shared.outfit.lock() =
+            Some(Outfit { login: login.into(), items: items.to_vec(), training: training.into() });
         bot.logs.push_script(waiting);
         let weak = Arc::downgrade(&bot);
+        self.shared.outfit_threads.fetch_add(1, Ordering::AcqRel);
+        let shared = self.shared.clone();
         std::thread::Builder::new()
             .name("aio-outfit".into())
             .spawn(move || {
+                let _counted = OutfitThread(pending.shared.clone());
                 loop {
                     std::thread::sleep(Duration::from_millis(250));
                     let Some(bot) = weak.upgrade() else { return };
                     if bot.is_shut_down() {
                         return;
                     }
-                    let message = match pending.attempt(&bot) {
+                    pending.shared.restoring.store(true, Ordering::Release);
+                    let tried = pending.attempt(&bot);
+                    pending.shared.restoring.store(false, Ordering::Release);
+                    let message = match tried {
                         Ok(false) => continue,
-                        Ok(true) => "AIO Beast put your class and gear back on.".to_string(),
-                        Err(why) => why,
+                        Ok(true) => {
+                            pending.forget();
+                            "AIO Beast put your class and gear back on.".to_string()
+                        }
+                        // The next Start on this character puts it back.
+                        Err(why) if why.starts_with(ANOTHER_RUN) => why,
+                        Err(why) => {
+                            pending.forget();
+                            why
+                        }
                     };
                     bot.logs.push_script(message.clone());
                     let mut shown = pending.shared.snapshot.lock();
@@ -376,8 +417,51 @@ impl BotWorld {
                     return;
                 }
             })
-            .map_err(|e| format!("Could not wait to restore your gear: {e}"))?;
+            .map_err(|e| {
+                shared.outfit_threads.fetch_sub(1, Ordering::AcqRel);
+                format!("Could not wait to restore your gear: {e}")
+            })?;
         Err(waiting.into())
+    }
+
+    /// Puts back the outfit an earlier plan left pending for this character, if there is one.
+    pub(super) fn pending_outfit(&self) -> Result<(), String> {
+        let Some(o) = self.shared.outfit.lock().clone().filter(|o| o.login == self.login) else {
+            return Ok(());
+        };
+        // An earlier plan's thread gives up within a moment; one of this plan's is still waiting.
+        let from = Instant::now();
+        while self.shared.outfit_threads.load(Ordering::Acquire) > 0 {
+            if from.elapsed() >= Duration::from_secs(1) {
+                return Err(format!("Your outfit is pending: {}.", o.items.join(", ")));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        self.put_back(&o.login, &o.items, &o.training)
+    }
+
+    /// The ACs in hand, while this plan's character is logged in.
+    pub(super) fn coins(&self) -> Option<i64> {
+        let bot = self.bot.upgrade()?;
+        (login_of(&bot).as_ref() == Some(&self.login)).then(|| bot.read_player(|p| p.coins))
+    }
+
+    /// ACs the last class run sent: its lines in today's spend ledger, or the ACs that went from
+    /// the purse when that is more. `None` when either can't be read.
+    pub(super) fn acs_spent(&self) -> Option<u64> {
+        use crate::engine::spend::{LineState, SpendBook};
+        let id = self.run_id.lock().clone()?;
+        let book = SpendBook::shared();
+        let lines = book.today_lines(&book.account_key(&self.login).ok()?).ok()?;
+        let sent: u64 = lines
+            .iter()
+            .filter(|l| l.run.as_deref() == Some(id.as_str()))
+            .filter(|l| !(l.state == LineState::Failed && l.sent == Some(false)))
+            .filter_map(|l| l.ac)
+            .sum();
+        let before = self.class_coins.lock().take()?;
+        let went = u64::try_from(before - self.coins()?).unwrap_or(0);
+        Some(sent.max(went))
     }
 
     pub(super) fn read_bank_for_classes(&self, login: &str, goals: &Goals) -> bool {
@@ -403,6 +487,18 @@ const OUTFIT_TRIES: u32 = 5;
 /// How long a run waits for the character to be idle before it gives up on the outfit.
 const OUTFIT_WAIT: Duration = Duration::from_secs(60);
 
+/// Counts an outfit thread until it ends, however it ends.
+struct OutfitThread(Arc<Shared>);
+
+impl Drop for OutfitThread {
+    fn drop(&mut self) {
+        self.0.outfit_threads.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// How a pending outfit's message starts when another run took over.
+const ANOTHER_RUN: &str = "Another run started.";
+
 struct PendingOutfit {
     login: String,
     training: String,
@@ -419,7 +515,10 @@ impl PendingOutfit {
         let current = bot.runner.runs().current();
         let latest = current.as_ref().map(|r| r.run_id.clone()).or_else(|| last_run(bot));
         if latest != self.run || self.start != self.shared.starts.load(Ordering::Acquire) || cs_running(bot) {
-            return Err("Another run started. AIO Beast left your outfit alone.".into());
+            return Err(format!(
+                "{ANOTHER_RUN} AIO Beast left your outfit alone. To put it back on: {}.",
+                self.items.join(", ")
+            ));
         }
         if bot.is_shut_down() || current.is_some() || bot.runner.is_running() {
             return Ok(false);
@@ -447,6 +546,14 @@ impl PendingOutfit {
             return Err("You changed your outfit. AIO Beast left it alone.".into());
         }
         Ok(true)
+    }
+
+    /// Done with this outfit: it is back on, or the player changed it.
+    fn forget(&self) {
+        let mut outfit = self.shared.outfit.lock();
+        if outfit.as_ref().is_some_and(|o| o.login == self.login && o.items == self.items) {
+            *outfit = None;
+        }
     }
 
     /// False keeps this outfit pending, without any deadline.
@@ -522,6 +629,7 @@ mod restore_tests {
             began: Instant::now(),
             run_id: Mutex::new(None),
             times: Kept::default(),
+            class_coins: Mutex::new(None),
         }
     }
 
@@ -556,6 +664,59 @@ mod restore_tests {
         assert!(bot.logs.script_lines().iter().any(|s| s.contains("back on")));
         assert!(host.2.load(Ordering::Acquire));
         bot.shutdown();
+    }
+
+    /// Keeps the config of the run the plan starts, and starts nothing.
+    struct Probe(Arc<Mutex<Option<crate::gbot::BotConfig>>>);
+    impl Caller for Probe {
+        fn start(&self, bot: &Arc<Bot>, _: Rights) -> Result<(), String> {
+            *self.0.lock() = Some(bot.runner.config());
+            Err("probe".into())
+        }
+        fn start_class(&self, bot: &Arc<Bot>, held: Rights, _: Option<&classes::ClassStart>) -> Result<(), String> {
+            self.start(bot, held)
+        }
+        fn script(&self, _: &Arc<Bot>, _: &SkuaStart, _: &dyn Fn() -> bool) -> Result<(), String> {
+            Err("probe".into())
+        }
+        fn no_scripts(&self) -> Option<&'static str> {
+            None
+        }
+        fn may_enhance(&self) -> bool {
+            false
+        }
+    }
+
+    /// W1 P1-1: a farm, reputation or story chain logs in again after a disconnect, as a class run does.
+    #[test]
+    fn every_run_the_plan_starts_logs_in_again() {
+        let bot = Bot::new();
+        let seen = Arc::new(Mutex::new(None));
+        let world = BotWorld { caller: Box::new(Probe(seen.clone())), ..world(&bot) };
+        let mut line = crate::script_library::chain::ChainStep::new(100, "somewhere");
+        line.monsters = vec!["*".into()];
+        let mut chain = QuestChain::new("AIO Beast: farm");
+        chain.farm = Some(crate::script_library::chain::FarmSection { steps: vec![line], passes: 0 });
+        assert!(!chain.compile().unwrap().config.auto_relogin, "a chain alone does not");
+        assert_eq!(world.start_chain(&chain).unwrap_err(), "probe");
+        let config = seen.lock().take().expect("the run was started");
+        assert!(config.auto_relogin);
+        assert_eq!(config.rest_below, REST_BELOW);
+        bot.shutdown();
+    }
+
+    /// W1 P2-5: a right taken back or a refused use stops the plan; a failed step tries another way.
+    #[test]
+    fn a_refusal_is_not_a_failed_step() {
+        let progress = crate::engine::progress::ProgressTracker::default();
+        progress.fail("Step 3: the map did not load.".into());
+        assert!(step_failed(&progress.snapshot()));
+        progress.deny("Step 3 needs Shop.".into());
+        assert!(!step_failed(&progress.snapshot()));
+        assert!(matches!(
+            ended(RunOutcome::StoppedByRule, "Step 3 needs Shop.".into(), step_failed(&progress.snapshot())),
+            RunNow::Ended { step_failed: false, .. }
+        ));
     }
 
     #[test]
@@ -730,7 +891,8 @@ mod restore_tests {
         assert!(pending.attempt(&bot).unwrap_err().contains("changed your outfit"));
         bot.state.inventory.write().clear();
         pending.shared.starts.fetch_add(1, Ordering::AcqRel);
-        assert!(pending.attempt(&bot).unwrap_err().contains("Another run"));
+        let why = pending.attempt(&bot).unwrap_err();
+        assert!(why.contains("Another run") && why.contains("Starter, Blade"), "{why}");
         assert!(!host.2.load(Ordering::Acquire));
         bot.shutdown();
     }

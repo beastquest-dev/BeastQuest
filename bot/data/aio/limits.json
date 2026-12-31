@@ -1,5 +1,4 @@
 {
-  "note": "Not sourced: no AQW Wiki page read states these. To be checked in the live game.",
-  "rankPoints": { "value": [0, 900, 3600, 10000, 22500, 44100, 78400, 129600, 202500, 302500], "source": null },
-  "goldCap": { "value": 100000000, "source": null }
+  "rankPoints": { "value": [0, 900, 3600, 10000, 22500, 44100, 78400, 129600, 202500, 302500], "source": "https://aqwwiki.wikidot.com/exp-class-points-rep" },
+  "goldCap": { "value": 100000000, "source": "https://aqwwiki.wikidot.com/december-2020" }
 }

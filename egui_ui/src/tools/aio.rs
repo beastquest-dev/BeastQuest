@@ -27,8 +27,7 @@ const RETRY: Duration = Duration::from_secs(2);
 const MAX_AC_LIMIT: i64 = 1_000_000;
 const PLAYS: &str = "It plays levels, gold, reputations, classes and stories. It buys gear enhancements and class steps with gold, and spends ACs only on what you tick, up to your limit. It never sells, trades or deletes.";
 const NOT_KNOWN: &str = "not known yet";
-const NO_ORDER: &str =
-    "Fastest order needs measured times, and none of these goals has been timed yet.";
+const NO_ORDER: &str = "Fastest order needs measured times, and none of these goals has one yet. Gold and reputation goals are timed as they are played.";
 const NO_STRONGEST: &str = "Strongest is off: there is no data yet on which classes are strongest.";
 
 #[derive(Clone, Debug)]
@@ -166,6 +165,13 @@ pub struct AioWindow {
     by_command: u64,
     /// The newest change that is not in the file yet. Start waits for it.
     saving: Option<u64>,
+    /// The goals are being read from the file again, so a change now could undo a newer one.
+    opening: bool,
+    /// Scan again was pressed after a change was not saved: the goals read from the file then
+    /// replace it, and the warning goes.
+    reread: bool,
+    /// The run moved while a scan was out, so the character is read again once it is back.
+    relook: bool,
     adding: Adding,
     picker: Option<Picker>,
     /// The goal whose up (true) or down button gets the keyboard back after a move.
@@ -196,6 +202,9 @@ impl AioWindow {
             run: AioSnapshot::default(),
             by_command: changes_by_command(),
             saving: None,
+            opening: false,
+            reread: false,
+            relook: false,
             adding: Adding::default(),
             picker: None,
             refocus: None,
@@ -233,13 +242,21 @@ impl AioWindow {
         }
         let moved = moment(&now) != moment(&self.run);
         self.run = now;
-        if moved && !self.looking {
+        if moved && self.looking {
+            // The scan out now may be from before the move.
+            self.relook = true;
+        } else if moved {
             self.look(ctx, false);
         }
     }
 
+    /// A change is made to the goals the file has, so not while they are being read again or
+    /// after a command changed them.
     fn can_edit(&self) -> bool {
-        !self.running() && self.book.as_ref().is_some_and(|b| !b.read_only)
+        !self.running()
+            && !self.opening
+            && changes_by_command() == self.by_command
+            && self.book.as_ref().is_some_and(|b| !b.read_only)
     }
 
     fn send(&mut self, ctx: &Context, ask: Ask) {
@@ -260,6 +277,8 @@ impl AioWindow {
     fn lost(&mut self) {
         self.looker = None;
         self.looking = false;
+        self.opening = false;
+        self.relook = false;
         self.saving = None;
         self.problem = Some("The scan stopped working. Press Scan again.".into());
     }
@@ -269,8 +288,9 @@ impl AioWindow {
         self.looking = true;
         self.retry_at = None;
         let by_command = changes_by_command();
-        let open = self.book.is_none() || by_command != self.by_command;
+        let open = self.book.is_none() || by_command != self.by_command || self.reread;
         self.by_command = by_command;
+        self.opening |= open;
         self.send(ctx, Ask::Look { login, seq: self.seq, bank, open });
     }
 
@@ -286,6 +306,9 @@ impl AioWindow {
             self.problem = None;
             self.not_saved = None;
             self.looking = false;
+            self.opening = false;
+            self.reread = false;
+            self.relook = false;
             self.saving = None;
             self.adding = Adding::default();
             if !self.run.active {
@@ -304,6 +327,10 @@ impl AioWindow {
                 Err(()) => self.lost(),
             }
         }
+        if self.relook && !self.looking {
+            self.relook = false;
+            self.look(ctx, false);
+        }
         self.follow(ctx, self.bot.aio.snapshot());
         if let Some(at) = self.retry_at {
             let now = Instant::now();
@@ -321,6 +348,7 @@ impl AioWindow {
         }
         if answer.looked {
             self.looking = false;
+            self.opening &= answer.opened.is_none();
         } else {
             self.not_saved = answer.not_saved;
             self.saving = self.saving.filter(|seq| *seq > answer.seq);
@@ -330,6 +358,11 @@ impl AioWindow {
             && (self.book.is_none() || answer.seq == self.seq)
         {
             self.book = Some(opened);
+            if answer.looked && self.reread {
+                // The goals shown are the saved ones again.
+                self.reread = false;
+                self.not_saved = None;
+            }
         }
         match answer.view {
             Some((view, choices)) => {
@@ -364,7 +397,8 @@ impl AioWindow {
         book.goals = goals.clone();
         self.seq += 1;
         self.saving = Some(self.seq);
-        self.send(ctx, Ask::Edit { login, seq: self.seq, goals });
+        let by_command = self.by_command;
+        self.send(ctx, Ask::Edit { login, seq: self.seq, goals, by_command });
     }
 
     fn act(&mut self, ctx: &Context, action: Action) {
@@ -392,10 +426,20 @@ impl AioWindow {
             Action::ClosePicker => self.picker = None,
             Action::Scan => {
                 self.problem = None;
+                self.reread |= self.not_saved.is_some();
                 self.look(ctx, true);
             }
             Action::StartOrStop => self.start_or_stop(ctx),
         }
+    }
+
+    /// Fastest order needs a measured time for at least one goal.
+    fn can_order(&self) -> bool {
+        self.view.as_ref().is_some_and(|v| {
+            self.goals().iter().enumerate().any(|(i, g)| {
+                v.of(i, &g.kind).is_some_and(|p| p.minutes.is_some() || p.saves.is_some())
+            })
+        })
     }
 
     fn goals(&self) -> &[grimlite_bot::aio::goals::Goal] {
@@ -509,16 +553,12 @@ impl AioWindow {
     fn goals_card(&mut self, ui: &mut Ui, narrow: bool, out: &mut Vec<Action>) {
         let can_edit = self.can_edit();
         theme::card(ui, "Goals", |ui| {
-            let timed = self.view.as_ref().is_some_and(|v| {
-                self.goals().iter().enumerate().any(|(i, g)| {
-                    v.of(i, &g.kind).is_some_and(|p| p.saves.is_some())
-                })
-            });
+            let timed = self.can_order();
             ui.horizontal_wrapped(|ui| {
                 muted(ui, if self.running() { "Stop to change your goals" } else { "Top goes first" });
                 let size = [0.0, theme::control_height(ui)];
                 if theme::secondary_button_enabled(ui, can_edit && timed, "Fastest order", size)
-                    .on_hover_text("Puts the goals that save the most time on the rest first")
+                    .on_hover_text("Puts the goals with the least measured time left first")
                     .on_disabled_hover_text(NO_ORDER)
                     .clicked()
                 {
@@ -916,11 +956,13 @@ fn run_lines(run: &AioSnapshot) -> Vec<(&'static str, String)> {
             run.rate_per_min
                 .map_or_else(|| NOT_KNOWN.into(), |n| format!("{} {unit} a minute", commas(n))),
         ));
+        // Before a rate is measured, a time left comes from the rate expected.
+        let expected = if run.rate_per_min.is_none() { ", expected" } else { "" };
         lines.push((
             "Time left",
             run.time_left_secs.map_or_else(
                 || NOT_KNOWN.into(),
-                |s| format!("about {} {until}", minutes_text(s.div_ceil(60))),
+                |s| format!("about {} {until}{expected}", minutes_text(s.div_ceil(60))),
             ),
         ));
     }
@@ -970,14 +1012,21 @@ fn apply(goals: &mut Goals, change: Change, view: Option<&View>) -> Result<(), S
         Change::Options(options) => goals.options = options,
         Change::FastestOrder => {
             let Some(view) = view else { return Ok(()) };
-            let mut order: Vec<(GoalKind, Option<u32>)> = goals
+            // Time saved on the rest first where it is known, then the least time left. A goal
+            // with neither keeps its place after the timed ones.
+            let mut order: Vec<(GoalKind, Option<u32>, Option<u32>)> = goals
                 .list()
                 .iter()
                 .enumerate()
-                .map(|(i, g)| (g.kind.clone(), view.of(i, &g.kind).and_then(|p| p.saves)))
+                .map(|(i, g)| {
+                    let p = view.of(i, &g.kind);
+                    (g.kind.clone(), p.and_then(|p| p.saves), p.and_then(|p| p.minutes))
+                })
                 .collect();
-            order.sort_by_key(|(_, saves)| std::cmp::Reverse(*saves));
-            for (to, (kind, _)) in order.iter().enumerate() {
+            order.sort_by_key(|(_, saves, minutes)| {
+                (std::cmp::Reverse(*saves), minutes.is_none(), *minutes)
+            });
+            for (to, (kind, ..)) in order.iter().enumerate() {
                 if let Some(from) = goals.list().iter().position(|g| g.kind == *kind)
                     && from != to
                 {
@@ -1084,12 +1133,23 @@ fn pick_one<T: Clone + PartialEq>(
 }
 
 fn time_left(view: &View) -> String {
-    match view.minutes {
-        None => "Time left: not measured yet".into(),
-        Some(_) if view.steps == 0 => "Time left: nothing can be done right now".into(),
-        Some(m) if m < 60 => format!("About {m} min left"),
-        Some(m) => format!("About {} h {} min left", commas(i64::from(m / 60)), m % 60),
-    }
+    const LEVELING: &str = "Leveling is not timed yet";
+    let m = match view.minutes {
+        None => return "Time left: not measured yet".into(),
+        Some(_) if view.steps == 0 => return "Time left: nothing can be done right now".into(),
+        Some(0) if view.leveling => return format!("Time left: not known. {LEVELING}"),
+        Some(m) => m,
+    };
+    let time = if m < 60 {
+        format!("{m} min")
+    } else {
+        format!("{} h {} min", commas(i64::from(m / 60)), m % 60)
+    };
+    // Leveling left out makes it a floor; blocked steps are not in it at all.
+    let start = if view.leveling { "At least" } else { "About" };
+    let what = if view.blocked { "for what can be done now" } else { "left" };
+    let end = if view.leveling { format!(". {LEVELING}") } else { String::new() };
+    format!("{start} {time} {what}{end}")
 }
 
 /// One goal in the list.

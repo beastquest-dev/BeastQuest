@@ -1174,6 +1174,23 @@ fn an_old_or_damaged_file_is_kept_as_a_copy() {
     }
 }
 
+/// 1.2.2 listed slot 0 as a story, so a goals file may hold one. It still loads with every other
+/// goal, and only a new slot 0 goal is refused.
+#[test]
+fn a_saved_slot_0_story_goal_does_not_set_the_goals_aside() {
+    let (dir, key) = folder("slot0");
+    let path = GoalBook::open(&dir, &key, "a").path().to_path_buf();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let text = r#"{"format":"beastquest-aio-goals","version":1,"list":[{"goal":"level","level":5},{"goal":"story","slot":0}]}"#;
+    std::fs::write(&path, text).unwrap();
+    let book = GoalBook::open(&dir, &key, "a");
+    assert_eq!(book.goals.list().len(), 2, "{:?}", book.note);
+    assert!(book.note.is_none() && !book.read_only);
+    book.save().unwrap();
+    assert!(Goals::default().add(GoalKind::Story { slot: 0 }).is_err());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[test]
 fn a_newer_file_is_read_but_never_changed() {
     let (dir, key) = folder("new");
@@ -1370,6 +1387,73 @@ fn what_no_page_says_stays_not_known() {
     };
     let out = plan_ways(&rich(false), vec![gone], 1);
     assert!(blocked(&out, "Get the class Bard").contains("no longer offered"));
+}
+
+#[test]
+fn a_wiki_quest_way_with_no_quest_number_is_never_ready() {
+    let quest = Way {
+        kind: "quest".into(),
+        by_quest: true,
+        ..way("a quest at Hall")
+    };
+    let out = plan_ways(&rich(false), vec![quest], 1);
+    assert!(unsure(&out, "Get the class Bard").contains("can't be run"));
+}
+
+/// Mage's quest with the wiki rows given: a rare and a live one, as for Dark Caster.
+fn plan_quest_rows(scan: &Scan, rows: Vec<Way>) -> Plan {
+    let mut facts = facts();
+    facts.ways.insert("Mage".into(), rows);
+    plan(scan, &goals(&[class_goal("Mage")]), &facts)
+}
+
+#[test]
+fn one_rare_or_members_quest_row_does_not_close_a_live_class_quest() {
+    let row = |how: &str| Way { kind: "quest".into(), by_quest: true, ..way(how) };
+    let gone = Way { rare: true, member: Some(true), ..row("a quest at Dage's House") };
+    let legion = Way { choice: Some(BigChoice::JoinLegion), ..row("a quest at Legion Camp") };
+    let live = row("a quest at Shadowfall");
+    let out = plan_quest_rows(&rich(false), vec![gone.clone(), legion.clone(), live]);
+    assert_eq!(step(&out, "Get the class Mage").state, State::Ready);
+    let out = plan_quest_rows(&rich(false), vec![gone.clone(), Way { rare: true, ..legion }]);
+    let why = blocked(&out, "Get the class Mage");
+    assert!(why.contains("no longer offered") && !why.contains("members only"), "{why}");
+    let out = plan_quest_rows(&rich(false), vec![gone]);
+    assert!(blocked(&out, "Get the class Mage").contains("members only"));
+}
+
+#[test]
+fn a_known_free_account_is_blocked_from_a_members_only_class_quest() {
+    let mut facts = facts();
+    facts.quests.push(QuestFact {
+        id: 40,
+        name: "Quest 40".into(),
+        level: 1,
+        member: true,
+        slot: -1,
+        ..QuestFact::default()
+    });
+    facts.classes.push(ClassFact {
+        name: "Rogue".into(),
+        member: Some(false),
+        quests: vec![40],
+        ..ClassFact::default()
+    });
+    let wanted = goals(&[class_goal("Rogue")]);
+    let free = plan(&character(50, false, 1), &wanted, &facts);
+    assert!(blocked(&free, "Get the class Rogue").contains("the only quest known for it is members only"));
+    let mut who = character(50, false, 1);
+    who.member = Reading::unknown("x");
+    assert!(unsure(&plan(&who, &wanted, &facts), "Get the class Rogue").contains("is not known"));
+    assert_eq!(step(&plan(&character(50, true, 1), &wanted, &facts), "Get the class Rogue").state, State::Ready);
+}
+
+#[test]
+fn slot_0_is_no_story() {
+    let quests = format!("{QUESTS}1,Zero,false,1,true,0,1,,0,0,0,,\n2,One,false,1,true,5,1,,0,0,0,,\n");
+    let facts = CsvFacts::from_text(&quests, ITEMS).unwrap();
+    assert_eq!(facts.stories().keys().copied().collect::<Vec<_>>(), [5]);
+    assert!(Goals::default().add(GoalKind::Story { slot: 0 }).is_err());
 }
 
 #[test]

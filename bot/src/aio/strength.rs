@@ -21,10 +21,10 @@ const BOSS_HP: i64 = 200;
 /// Damage counts only against monsters up to this far above the character. Higher ones shrug
 /// off most hits, which says nothing about the others.
 const MEASURE_ABOVE: i64 = 10;
-/// Seconds of fighting before the measure is trusted.
-const DAMAGE_NEEDS: u64 = 20;
-/// Older damage and farm times are halved past this, so new gear shows soon.
-const DAMAGE_KEEPS: u64 = 600;
+/// Milliseconds of fighting before the measure is trusted.
+const DAMAGE_NEEDS: u64 = 20_000;
+/// Older damage times (in milliseconds) are halved past this, so new gear shows soon.
+const DAMAGE_KEEPS: u64 = 600_000;
 const FARM_KEEPS: u64 = 4 * 3600;
 const MAX_SEEN: usize = 300;
 const MAX_FARMS: usize = 100;
@@ -110,6 +110,8 @@ pub fn places(chain: &QuestChain) -> Vec<Place<'_>> {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Sum {
+    /// Seconds, except in [`Memory`]'s damage, where it is milliseconds: a hit comes every second
+    /// or so, and whole seconds would drop most of each one's time.
     pub seconds: u64,
     pub total: u64,
 }
@@ -180,8 +182,9 @@ impl Rate {
 pub struct Memory {
     #[serde(default)]
     monsters: Vec<Seen>,
-    /// By character level.
-    #[serde(default)]
+    /// By character level, over milliseconds. The older file kept whole seconds under another
+    /// name, which is left behind and measured again.
+    #[serde(default, rename = "damage_ms")]
     damage: BTreeMap<u32, Sum>,
     /// By farm, under the name of its quest chain.
     #[serde(default)]
@@ -492,7 +495,8 @@ impl Memory {
             return;
         }
         let damage = u64::try_from(damage).unwrap_or(0);
-        self.damage.entry(level).or_default().add(passed.as_secs(), damage, DAMAGE_KEEPS);
+        let millis = u64::try_from(passed.as_millis()).unwrap_or(u64::MAX);
+        self.damage.entry(level).or_default().add(millis, damage, DAMAGE_KEEPS);
         self.bound();
     }
 
@@ -506,8 +510,10 @@ impl Memory {
         self.damage
             .range(..=level)
             .rev()
-            .find(|(_, sum)| sum.seconds >= DAMAGE_NEEDS && sum.total >= sum.seconds)
-            .map(|(at, sum)| (*at, sum.total / sum.seconds))
+            .find(|(_, sum)| {
+                sum.seconds >= DAMAGE_NEEDS && sum.total.saturating_mul(1000) >= sum.seconds
+            })
+            .map(|(at, sum)| (*at, sum.total.saturating_mul(1000) / sum.seconds))
     }
 
     pub fn farm_paid(&mut self, farm: &str, level: u32, played: Duration, points: i64) {
@@ -589,8 +595,10 @@ impl Memory {
         if self.beyond_at(name, places, level, own_hp, None).is_some() {
             return (level + 1..=TOP_LEVEL).find(|l| self.beyond_at(name, places, *l, own_hp, None).is_none());
         }
+        // Only a death at one of these places says anything about them.
+        let here = |d: &&Death| places.iter().any(|(map, monsters)| base(map) == d.map && accepts(monsters, &d.name));
         let boss = own_hp > 0
-            && self.deaths.last().is_some_and(|d| {
+            && self.deaths.iter().rev().find(here).is_some_and(|d| {
                 d.level == level && i64::from(d.max_hp) / i64::from(own_hp) > BOSS_HP
             });
         (level < TOP_LEVEL && !boss).then(|| (level + TRY_AGAIN).min(TOP_LEVEL))
@@ -811,6 +819,32 @@ mod tests {
         slow.hit(15, 15, Duration::from_secs(60), 600);
         let ogre = room(&[(1, "Ogre", 16, 30_000)]);
         assert!(slow.beyond(&chain("*"), 15, 2000, Some(&ogre)).is_some());
+    }
+
+    #[test]
+    fn damage_time_keeps_the_part_of_a_second() {
+        let mut memory = Memory::default();
+        for _ in 0..20 {
+            memory.hit(15, 15, Duration::from_millis(1900), 100);
+        }
+        // 2,000 HP over 38 s, not over 20 whole seconds.
+        assert_eq!(memory.damage_per_sec(15), Some(52));
+        let mut quick = Memory::default();
+        for _ in 0..40 {
+            quick.hit(15, 15, Duration::from_millis(500), 50);
+        }
+        assert_eq!(quick.damage_per_sec(15), Some(100));
+    }
+
+    #[test]
+    fn a_boss_death_elsewhere_does_not_rule_out_waiting_for_a_level() {
+        let mut memory = Memory::default();
+        memory.died("lair-1234", "Boss", 50, 90_000_000, 15);
+        let any = ["*".to_owned()];
+        let lair = [("lair", any.as_slice())];
+        let field = [("field", any.as_slice())];
+        assert_eq!(memory.opens_at("farm", &lair, 15, 2000), None);
+        assert_eq!(memory.opens_at("farm", &field, 15, 2000), Some(18));
     }
 
     #[test]
