@@ -1191,7 +1191,7 @@ impl GrimliteUi {
 
     /// Loads an asynchronously picked Maid `.json` config (used by Android SAF picker).
     pub fn apply_picked_maid_json(&mut self, path: &std::path::Path) {
-        self.tools.maid.load_json_from_path(path);
+        self.tools.maid.load_imported_json_from_path(path);
     }
 
     /// Installs and loads an asynchronously picked `.lua` plugin (used by Android SAF picker).
@@ -1242,7 +1242,7 @@ impl GrimliteUi {
             });
 
         if is_maid_json {
-            self.tools.maid.load_json_from_path(path);
+            self.tools.maid.load_imported_json_from_path(path);
             self.tools.maid.open = true;
         } else {
             self.bot_manager.load_gbot_from_path(path);

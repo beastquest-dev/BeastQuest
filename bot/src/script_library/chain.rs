@@ -555,8 +555,18 @@ fn check_line(s: &ChainStep, section: &str, n: usize) -> Result<(), String> {
     if s.map.contains(char::is_whitespace) {
         return Err(format!("{at}: a map name has no spaces (\"{}\").", s.map.trim()));
     }
+    if s.map.contains('%') || s.map.chars().any(char::is_control) {
+        return Err(format!("{at}: a map name cannot contain '%' or control characters."));
+    }
     if s.cell.trim().is_empty() || s.pad.trim().is_empty() {
         return Err(format!("{at}: the cell and pad cannot be empty."));
+    }
+    if s.cell.contains('%')
+        || s.cell.chars().any(char::is_control)
+        || s.pad.contains('%')
+        || s.pad.chars().any(char::is_control)
+    {
+        return Err(format!("{at}: cell and pad cannot contain '%' or control characters."));
     }
     if s.monsters.iter().any(|m| m.trim().is_empty()) {
         return Err(format!("{at}: a monster name is empty."));

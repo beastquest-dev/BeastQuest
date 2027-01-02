@@ -1371,7 +1371,7 @@ fn gate_use_offenders(files: &[(String, String)]) -> Vec<String> {
             let program = args.trim();
             let ok = match rel.as_str() {
                 "bot/src/privacy.rs" => program == "opener",
-                "app/src/mugetsu.rs" => ["\"explorer.exe\"", "exe"].contains(&program),
+                "app/src/mugetsu.rs" => ["explorer", "exe"].contains(&program),
                 // The C# helper, run and compile step: only ever `/usr/bin/sandbox-exec` with
                 // BeastQuest's own profile, which denies every network operation (TCP, UDP,
                 // loopback and Unix sockets) and every other program; the launcher tests
@@ -2909,6 +2909,22 @@ fn a_password_does_not_vouch_for_a_proxy_on_this_mac() {
     assert!(super::gate::route_trust(&safe, Some(&url), &other).unwrap_err().contains("another user"));
     let remote = Url::parse("socks5h://me:secret@203.0.113.7:1080").unwrap();
     assert_eq!(super::gate::route_trust(&safe, Some(&remote), &other), Ok(RouteTrust::ProxyLogin));
+    // Non-loopback local interface IP with credentials must still check the listener owner.
+    let lan_ip: IpAddr = "192.168.1.42".parse().unwrap();
+    let lan_url = Url::parse("socks5h://me:secret@192.168.1.42:1080").unwrap();
+    assert!(
+        super::gate::route_trust_checked(&safe, Some(&lan_url), &other, &[lan_ip], None)
+            .unwrap_err()
+            .contains("another user")
+    );
+    // Hostname with credentials that resolved to loopback must still check the listener owner.
+    let named = Url::parse("socks5h://me:secret@mybox.local:1080").unwrap();
+    let pinned_loopback: SocketAddr = "127.0.1.1:1080".parse().unwrap();
+    assert!(
+        super::gate::route_trust_checked(&safe, Some(&named), &other, &[], Some(pinned_loopback))
+            .unwrap_err()
+            .contains("another user")
+    );
 }
 
 #[test]

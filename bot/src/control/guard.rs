@@ -50,7 +50,8 @@ pub(crate) fn js_string_to_number(text: &str) -> Option<f64> {
         return Some(sign * value);
     }
     // Decimal: digits, an optional fraction and an optional exponent, nothing else.
-    let bytes = unsigned.as_bytes();
+    let folded = fold_unicode_digits(unsigned);
+    let bytes = folded.as_bytes();
     let mut i = 0;
     let int_digits = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
     i += int_digits;
@@ -77,7 +78,7 @@ pub(crate) fn js_string_to_number(text: &str) -> Option<f64> {
     if i != bytes.len() {
         return None;
     }
-    unsigned.parse::<f64>().ok().map(|v| sign * v)
+    folded.parse::<f64>().ok().map(|v| sign * v)
 }
 
 /// ECMAScript `ToInt32`, what AS3 `int(number)` does: drop the fraction, wrap modulo 2^32.
@@ -162,6 +163,11 @@ fn not_plain(name: &str, index: usize) -> String {
 /// shop or trade function gets only plain whole numbers in range, and a reflection call into
 /// shop code is compared after that same coercion.
 pub fn check_flash_call(name: &str, args: &[FlashArg]) -> Result<(), String> {
+    if matches!(name, "joinMap" | "moveToCell") {
+        if args.iter().any(|a| matches!(a, FlashArg::String(s) if has_packet_delimiter(s))) {
+            return Err(format!("{BLOCKED_PREFIX}{name} cannot contain '%' or control characters."));
+        }
+    }
     if name == "sellItemQty" {
         return match args {
             [FlashArg::String(item), FlashArg::Number(n)]
@@ -204,6 +210,31 @@ fn find_ascii_ci(hay: &[u8], needle: &[u8]) -> Option<usize> {
     }
     hay.windows(needle.len())
         .position(|w| w.eq_ignore_ascii_case(needle))
+}
+
+/// Maps common Unicode decimal digits (Arabic-Indic, Extended Arabic-Indic, Fullwidth, etc.)
+/// to ASCII `'0'..='9'` so numeric guards see the same value a Unicode-aware server parser may.
+fn fold_unicode_digit(c: char) -> char {
+    match c as u32 {
+        0x0660..=0x0669 => char::from(b'0' + (c as u32 - 0x0660) as u8),
+        0x06F0..=0x06F9 => char::from(b'0' + (c as u32 - 0x06F0) as u8),
+        0xFF10..=0xFF19 => char::from(b'0' + (c as u32 - 0xFF10) as u8),
+        0x0966..=0x096F => char::from(b'0' + (c as u32 - 0x0966) as u8),
+        _ => c,
+    }
+}
+
+fn fold_unicode_digits(s: &str) -> String {
+    if s.is_ascii() {
+        return s.to_owned();
+    }
+    s.chars().map(fold_unicode_digit).collect()
+}
+
+/// Checks whether a string argument contains a delimiter or control character that could split
+/// an outgoing game packet (`%` or any control char).
+fn has_packet_delimiter(s: &str) -> bool {
+    s.contains('%') || s.chars().any(char::is_control)
 }
 
 /// A field of a game message read the way the receiving side may read it: `None` when it
@@ -354,7 +385,8 @@ fn check_one_message(trimmed: &str) -> Result<(), String> {
             None => Ok(()),
         }
     };
-    for ch in trimmed.chars().chain(std::iter::once(' ')) {
+    for raw_ch in trimmed.chars().chain(std::iter::once(' ')) {
+        let ch = fold_unicode_digit(raw_ch);
         let numeric = ch.is_ascii_digit() || matches!(ch, '.' | '-' | '+' | 'e' | 'E');
         if numeric && (ch.is_ascii_digit() || !token.is_empty() || matches!(ch, '-' | '+' | '.')) {
             token.push(ch);
@@ -586,5 +618,15 @@ mod tests {
         assert!(check_packet(b"%xt%zm%loadShop%24387%400%").is_ok());
         assert!(check_packet(b"%xt%zm%moveToCell%399%Enter%Spawn%").is_ok());
         assert!(check_packet(b"%xt%zm%getDrop%399%399%").is_ok());
+    }
+
+    #[test]
+    fn unicode_digits_and_join_delimiters_are_blocked() {
+        assert!(check_packet("%xt%zm%loadShop%1%٣٩٩%".as_bytes()).is_err());
+        assert!(check_packet("%xt%zm%loadShop%1%３９９%".as_bytes()).is_err());
+        assert!(check_packet(r#"{"t":"xt","b":{"o":{"cmd":"loadShop","shopId":３９９}}}"#.as_bytes()).is_err());
+        assert!(check_flash_call("joinMap", &[FlashArg::from("battleon%extra")]).is_err());
+        assert!(check_flash_call("moveToCell", &[FlashArg::from("Enter\0evil"), FlashArg::from("Spawn")]).is_err());
+        assert!(check_flash_call("joinMap", &[FlashArg::from("battleon-1")]).is_ok());
     }
 }

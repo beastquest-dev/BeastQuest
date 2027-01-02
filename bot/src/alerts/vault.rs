@@ -13,13 +13,32 @@ pub trait Vault: Send + Sync {
 /// What the owner calls this system's store.
 pub const STORE: &str = if cfg!(target_os = "linux") { "Keyring" } else { "Keychain" };
 
-/// This system's store.
+/// This system's store for Discord alerts.
 pub fn system_vault() -> Box<dyn Vault> {
+    named_vault(
+        "BeastQuest Discord alerts",
+        "webhook",
+        "discord-alerts",
+    )
+}
+
+/// This system's store for the saved-accounts master key (macOS Keychain or Linux Secret Service).
+pub fn accounts_key_vault() -> Box<dyn Vault> {
+    named_vault(
+        "BeastQuest Saved Accounts",
+        "master-key",
+        "saved-accounts-key",
+    )
+}
+
+/// A named secret in this system's store.
+pub fn named_vault(service: &'static str, account: &'static str, purpose: &'static str) -> Box<dyn Vault> {
+    let _ = (service, account, purpose);
     // A unit test must never touch the owner's Keychain or keyring.
     #[cfg(all(target_os = "macos", not(test)))]
-    return Box::new(Keychain);
+    return Box::new(Keychain { service, account });
     #[cfg(all(target_os = "linux", not(test)))]
-    return Box::new(keyring::Keyring);
+    return Box::new(keyring::Keyring { label: service, purpose });
     #[cfg(not(all(any(target_os = "macos", target_os = "linux"), not(test))))]
     Box::new(Session)
 }
@@ -47,15 +66,16 @@ impl Vault for Session {
 mod keyring;
 
 #[cfg(all(target_os = "macos", not(test)))]
-struct Keychain;
+struct Keychain {
+    service: &'static str,
+    account: &'static str,
+}
 
 #[cfg(all(target_os = "macos", not(test)))]
 mod keychain {
     use security_framework::base::Error;
     use security_framework::passwords::{delete_generic_password, get_generic_password, set_generic_password};
 
-    const SERVICE: &str = "BeastQuest Discord alerts";
-    const ACCOUNT: &str = "webhook";
     /// `errSecItemNotFound`.
     const NOT_THERE: i32 = -25300;
 
@@ -70,7 +90,7 @@ mod keychain {
         }
 
         fn read(&self) -> Result<Option<String>, String> {
-            match get_generic_password(SERVICE, ACCOUNT) {
+            match get_generic_password(self.service, self.account) {
                 Ok(bytes) => Ok(String::from_utf8(bytes).ok()),
                 Err(e) if e.code() == NOT_THERE => Ok(None),
                 Err(e) => Err(why(e)),
@@ -78,11 +98,11 @@ mod keychain {
         }
 
         fn write(&self, secret: &str) -> Result<(), String> {
-            set_generic_password(SERVICE, ACCOUNT, secret.as_bytes()).map_err(why)
+            set_generic_password(self.service, self.account, secret.as_bytes()).map_err(why)
         }
 
         fn delete(&self) -> Result<(), String> {
-            match delete_generic_password(SERVICE, ACCOUNT) {
+            match delete_generic_password(self.service, self.account) {
                 Err(e) if e.code() != NOT_THERE => Err(why(e)),
                 _ => Ok(()),
             }

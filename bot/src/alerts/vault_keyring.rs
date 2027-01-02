@@ -10,8 +10,10 @@ use parking_lot::Mutex;
 use secret_service::blocking::{Collection, SecretService};
 use secret_service::{EncryptionType, Error};
 
+#[cfg(test)]
 const LABEL: &str = "BeastQuest Discord alerts";
 /// How the entry is found again.
+#[cfg(test)]
 const ATTRIBUTES: [(&str, &str); 2] = [("application", "BeastQuest"), ("purpose", "discord-alerts")];
 /// How long the owner waits for an answer.
 const DEADLINE: Duration = Duration::from_secs(5);
@@ -103,8 +105,9 @@ fn ask_to_unlock() {
 }
 
 /// Removes our entries from the keyring.
-fn clear(service: &SecretService<'_>) -> Result<(), String> {
-    let found = service.search_items(HashMap::from(ATTRIBUTES)).map_err(why)?;
+fn clear(service: &SecretService<'_>, purpose: &'static str) -> Result<(), String> {
+    let attrs = HashMap::from([("application", "BeastQuest"), ("purpose", purpose)]);
+    let found = service.search_items(attrs).map_err(why)?;
     if !found.locked.is_empty() {
         ask_to_unlock();
         return Err(LOCKED.into());
@@ -112,7 +115,10 @@ fn clear(service: &SecretService<'_>) -> Result<(), String> {
     found.unlocked.iter().try_for_each(|item| item.delete()).map_err(why)
 }
 
-pub struct Keyring;
+pub struct Keyring {
+    pub label: &'static str,
+    pub purpose: &'static str,
+}
 
 impl super::Vault for Keyring {
     fn lasts(&self) -> bool {
@@ -121,19 +127,23 @@ impl super::Vault for Keyring {
 
     /// Never opens a window: this runs when the app starts.
     fn read(&self) -> Result<Option<String>, String> {
-        within(DEADLINE, &TURN, |_| {
+        let purpose = self.purpose;
+        within(DEADLINE, &TURN, move |_| {
             let service = connect()?;
-            let found = service.search_items(HashMap::from(ATTRIBUTES)).map_err(why)?;
+            let attrs = HashMap::from([("application", "BeastQuest"), ("purpose", purpose)]);
+            let found = service.search_items(attrs).map_err(why)?;
             match found.unlocked.first() {
                 Some(item) => Ok(String::from_utf8(item.get_secret().map_err(why)?).ok()),
                 None if found.locked.is_empty() => Ok(None),
-                None => Err("it is locked. Unlock it in your password app, then add the webhook again".into()),
+                None => Err("it is locked. Unlock it in your password app, then try again".into()),
             }
         })
     }
 
     fn write(&self, secret: &str) -> Result<(), String> {
         let secret = secret.to_string();
+        let label = self.label;
+        let purpose = self.purpose;
         within(DEADLINE, &TURN, move |wait| {
             let service = connect()?;
             let keyring: Collection<'_> = service.get_default_collection().map_err(why)?;
@@ -144,11 +154,12 @@ impl super::Vault for Keyring {
             if wait.over() {
                 return Err(NO_ANSWER.into());
             }
+            let attrs = HashMap::from([("application", "BeastQuest"), ("purpose", purpose)]);
             let made =
-                keyring.create_item(LABEL, HashMap::from(ATTRIBUTES), secret.as_bytes(), true, "text/plain").map_err(why);
+                keyring.create_item(label, attrs, secret.as_bytes(), true, "text/plain").map_err(why);
             // The owner was already told it is not saved, so it must not be there at the next launch.
             if !wait.claim(FINISHED) {
-                let _ = clear(&service);
+                let _ = clear(&service, purpose);
                 return Err(NO_ANSWER.into());
             }
             made.map(|_| ())
@@ -156,7 +167,8 @@ impl super::Vault for Keyring {
     }
 
     fn delete(&self) -> Result<(), String> {
-        within(DEADLINE, &TURN, |_| clear(&connect()?))
+        let purpose = self.purpose;
+        within(DEADLINE, &TURN, move |_| clear(&connect()?, purpose))
     }
 }
 
@@ -190,22 +202,23 @@ mod tests {
     fn the_real_keyring() {
         let started = Instant::now();
         let secret = "a made-up secret";
+        let kr = Keyring { label: LABEL, purpose: ATTRIBUTES[1].1 };
         match std::env::var("BQ_KEYRING_CASE").as_deref() {
             Ok("missing") => {
-                assert_eq!(Keyring.read(), Err(NO_KEYRING.into()));
-                assert_eq!(Keyring.write(secret), Err(NO_KEYRING.into()));
+                assert_eq!(kr.read(), Err(NO_KEYRING.into()));
+                assert_eq!(kr.write(secret), Err(NO_KEYRING.into()));
             }
             Ok("locked") => {
-                assert_eq!(Keyring.write(secret), Err(LOCKED.into()));
+                assert_eq!(kr.write(secret), Err(LOCKED.into()));
             }
             Ok("open") => {
-                assert_eq!(Keyring.read(), Ok(None));
-                Keyring.write("an older one").unwrap();
-                Keyring.write(secret).unwrap();
-                assert_eq!(Keyring.read(), Ok(Some(secret.into())));
-                Keyring.delete().unwrap();
-                assert_eq!(Keyring.read(), Ok(None));
-                Keyring.delete().unwrap();
+                assert_eq!(kr.read(), Ok(None));
+                kr.write("an older one").unwrap();
+                kr.write(secret).unwrap();
+                assert_eq!(kr.read(), Ok(Some(secret.into())));
+                kr.delete().unwrap();
+                assert_eq!(kr.read(), Ok(None));
+                kr.delete().unwrap();
             }
             other => panic!("BQ_KEYRING_CASE is {other:?}"),
         }

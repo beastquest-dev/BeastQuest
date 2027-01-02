@@ -72,6 +72,28 @@ impl MaidWindow {
         }
     }
 
+    pub fn load_imported_json_from_path(&mut self, path: &std::path::Path) {
+        match self.bot.maid.load_imported_json_file(path) {
+            Ok((name, Some(suggested))) => {
+                self.bot.logs.push_debug(format!(
+                    "[Follower] Imported `{name}` (leader unchanged; suggested target `{suggested}` not applied)"
+                ));
+                self.status_msg = Some((
+                    format!("Imported {name}. Set Who to follow before starting (file suggested {suggested})."),
+                    false,
+                ));
+            }
+            Ok((name, None)) => {
+                self.bot.logs.push_debug(format!("[Follower] Imported `{name}`"));
+                self.status_msg = Some((format!("Imported {name}"), false));
+            }
+            Err(e) => {
+                self.bot.logs.push_debug(format!("[Follower] Import failed: {e}"));
+                self.status_msg = Some((e, true));
+            }
+        }
+    }
+
     pub fn notify_json_saved(&mut self, name: &str) {
         self.bot.logs.push_debug(format!("[Follower] Saved `{name}`"));
         self.status_msg = Some((format!("Saved {name}"), false));

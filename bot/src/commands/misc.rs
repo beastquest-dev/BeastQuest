@@ -724,15 +724,37 @@ pub(crate) fn randomize_room_numbers(text: &str, mut rng: impl FnMut() -> u32) -
     out
 }
 
+/// Only relative `.swf` map paths under the game's maps folder are allowed.
+fn is_safe_map_swf(path: &str) -> bool {
+    if path.is_empty()
+        || path.contains("://")
+        || path.starts_with('/')
+        || path.starts_with('\\')
+        || path.contains("..")
+    {
+        return false;
+    }
+    let lower = path.to_ascii_lowercase();
+    if !lower.ends_with(".swf") || lower.len() <= 4 {
+        return false;
+    }
+    path.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'/' | b'.'))
+}
+
 /// Loads a map file by path (`CmdLoadMap` and `CmdLoadMapSwf`).
 fn load_map_swf(ctx: &CommandContext<'_>, raw: &str) {
     let file = ctx.resolve(raw);
     let trimmed = file.trim();
-    if !trimmed.is_empty() {
+    if is_safe_map_swf(trimmed) {
         let _ = ctx
             .flash
             .call_game_function("world.loadMap", &[FlashArg::from(trimmed)]);
         ctx.sleep(1000);
+    } else if !trimmed.is_empty() {
+        ctx.bot
+            .logs
+            .push_script(format!("Refused unsafe map path: {trimmed}"));
     }
 }
 

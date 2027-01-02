@@ -9,7 +9,7 @@ resolver = "2"
 authors = ["BeastQuest contributors"]
 edition = "2024"
 license = "GPL-3.0-or-later"
-version = "1.2.3"
+version = "1.2.4"
 
 # Versions kept in sync with `ruffle/Cargo.toml` so our crates share egui, wgpu, tokio, etc.
 [workspace.dependencies]

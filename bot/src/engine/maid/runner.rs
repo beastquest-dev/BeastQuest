@@ -191,6 +191,27 @@ impl MaidEngine {
         Ok(name)
     }
 
+    /// Loads an externally imported/shared Maid JSON without naming its `Target` as the trusted
+    /// party leader. Returns the loaded filename and any suggested `Target` name for the owner
+    /// to confirm explicitly.
+    pub fn load_imported_json_file(&self, path: &Path) -> Result<(String, Option<String>), String> {
+        let raw = std::fs::read_to_string(path).map_err(|e| format!("read error: {e}"))?;
+        let mut cfg = MaidConfig::from_json(&raw)?;
+        let suggested = {
+            let trimmed = cfg.target.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        };
+        cfg.target.clear();
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("maid.json")
+            .to_string();
+        self.set_config(cfg);
+        *self.loaded_config_name.write() = name.clone();
+        Ok((name, suggested))
+    }
+
     pub fn save_json_file(&self, path: &Path) -> Result<String, String> {
         let cfg = self.config_for_file();
         let json = cfg.to_json_pretty()?;

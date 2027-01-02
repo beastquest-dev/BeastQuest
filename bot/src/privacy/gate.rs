@@ -255,10 +255,15 @@ fn has_proxy_login(proxy: &Url) -> bool {
     !proxy.username().is_empty() && proxy.password().is_some_and(|p| !p.is_empty())
 }
 
-/// Whether the proxy address is this Mac's own loopback.
-fn on_this_mac(proxy: &Url) -> bool {
+/// Whether `ip` belongs to this machine (loopback, unspecified, or one of its own interfaces).
+fn is_local_ip(ip: IpAddr, interfaces: &[IpAddr]) -> bool {
+    ip.is_loopback() || ip.is_unspecified() || interfaces.contains(&ip)
+}
+
+/// Whether the proxy address is this machine's own address.
+fn on_this_mac(proxy: &Url, interfaces: &[IpAddr]) -> bool {
     let host = proxy.host_str().unwrap_or("").trim_start_matches('[').trim_end_matches(']');
-    host.eq_ignore_ascii_case("localhost") || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+    host.eq_ignore_ascii_case("localhost") || host.parse::<IpAddr>().is_ok_and(|ip| is_local_ip(ip, interfaces))
 }
 
 /// The addresses the proxy's listener can be looked up at without a name lookup: its address,
@@ -278,7 +283,7 @@ fn proxy_listen_addrs(proxy: &Url) -> Result<Vec<SocketAddr>, String> {
     }
     Err(format!(
         "the proxy is set by the name {host}, and BeastQuest does not look names up to find who runs a proxy. Set it \
-         by its address (for example 127.0.0.1:{port}) or give it a username and password"
+         by its address (for example 127.0.0.1:{port})"
     ))
 }
 
@@ -298,7 +303,18 @@ fn listener_refusal(addr: SocketAddr, owner: &ListenerOwner) -> Option<String> {
 }
 
 /// The decision behind [`Gate::unattended_route`], from the gate's status and proxy.
+#[cfg(test)]
 pub(super) fn route_trust(status: &GateStatus, proxy: Option<&Url>, lookup: &ListenerLookup) -> Result<RouteTrust, RouteRefusal> {
+    route_trust_checked(status, proxy, lookup, &[], None)
+}
+
+pub(super) fn route_trust_checked(
+    status: &GateStatus,
+    proxy: Option<&Url>,
+    lookup: &ListenerLookup,
+    interfaces: &[IpAddr],
+    pinned: Option<SocketAddr>,
+) -> Result<RouteTrust, RouteRefusal> {
     match status.phase {
         Phase::Direct => return Ok(RouteTrust::NoRoute),
         Phase::Safe => {}
@@ -321,18 +337,25 @@ pub(super) fn route_trust(status: &GateStatus, proxy: Option<&Url>, lookup: &Lis
     let Some(proxy) = proxy else {
         return Err(refuse("no proxy is set".into()));
     };
-    // A password says who we are to the proxy, never who the proxy is, so a proxy on this Mac
-    // needs its listener checked with or without one.
-    if has_proxy_login(proxy) && !on_this_mac(proxy) {
+    let pinned_local = pinned.is_some_and(|addr| is_local_ip(addr.ip(), interfaces));
+    // A password says who we are to the proxy, never who the proxy is, so a proxy on this machine
+    // (including a non-loopback interface IP or a hostname that resolved locally) needs its
+    // listener checked with or without one.
+    if has_proxy_login(proxy) && !on_this_mac(proxy, interfaces) && !pinned_local {
         return Ok(RouteTrust::ProxyLogin);
     }
     let localhost = proxy.host_str().is_some_and(|h| h.eq_ignore_ascii_case("localhost"));
+    let addrs = if pinned_local {
+        vec![pinned.expect("checked is_some_and")]
+    } else {
+        proxy_listen_addrs(proxy).map_err(refuse)?
+    };
     let mut same_user = false;
-    for addr in proxy_listen_addrs(proxy).map_err(refuse)? {
+    for addr in addrs {
         match lookup(addr) {
             ListenerOwner::SameUser => same_user = true,
             // `localhost` names two addresses; one with nothing on it is never connected to.
-            ListenerOwner::NoListener if localhost => {}
+            ListenerOwner::NoListener if localhost && !pinned_local => {}
             owner => return Err(refuse(listener_refusal(addr, &owner).unwrap_or_default())),
         }
     }
@@ -347,10 +370,11 @@ pub(super) fn route_trust(status: &GateStatus, proxy: Option<&Url>, lookup: &Lis
 }
 
 /// The relay's check of each resolved proxy address while a login nobody watches holds it.
-fn route_check(proxy: &Url, lookup: ListenerLookup) -> RouteCheck {
-    let login = has_proxy_login(proxy) && !on_this_mac(proxy);
+fn route_check(proxy: &Url, lookup: ListenerLookup, interfaces: Arc<dyn Fn() -> Vec<IpAddr> + Send + Sync>) -> RouteCheck {
+    let login = has_proxy_login(proxy);
     Arc::new(move |addr| {
-        if login {
+        let local = is_local_ip(addr.ip(), &interfaces());
+        if login && !local {
             return Ok(());
         }
         match listener_refusal(addr, &lookup(addr)) {
@@ -433,6 +457,8 @@ pub struct Gate {
     reload_wanted: AtomicBool,
     /// One check at a time.
     checking: Mutex<()>,
+    /// The resolved upstream address pinned by the most recent check.
+    pinned: Mutex<Option<SocketAddr>>,
     wake: Arc<Wake>,
 }
 
@@ -483,7 +509,9 @@ impl Gate {
             fresh_for: Some(config.fresh_for),
             on_upstream_failure: Some(event(&wake)),
             on_stale: Some(event(&wake)),
-            route_check: upstream.as_ref().map(|url| route_check(url, config.listener_owner.clone())),
+            route_check: upstream
+                .as_ref()
+                .map(|url| route_check(url, config.listener_owner.clone(), config.interfaces.clone())),
         };
         let (relay, status) = match Relay::start(relay_upstream, mode, options) {
             Ok(relay) => (Some(relay), status),
@@ -513,6 +541,7 @@ impl Gate {
             proxy_was_ours: AtomicBool::new(false),
             reload_wanted: AtomicBool::new(false),
             checking: Mutex::new(()),
+            pinned: Mutex::new(None),
             wake,
         }
     }
@@ -607,7 +636,13 @@ impl Gate {
     /// SOCKS5 username and password on the proxy. `Err` is the plain reason it is not, for the
     /// login to show. See the module notes.
     pub fn unattended_route(&self) -> Result<RouteTrust, RouteRefusal> {
-        route_trust(&self.status(), self.upstream.as_ref(), &self.listener_owner)
+        route_trust_checked(
+            &self.status(),
+            self.upstream.as_ref(),
+            &self.listener_owner,
+            &(self.interfaces)(),
+            *self.pinned.lock().unwrap_or_else(|e| e.into_inner()),
+        )
     }
 
     /// [`Gate::unattended_route`], and a hold for the login's length: while the returned value
@@ -695,9 +730,11 @@ impl Gate {
             },
             (verdict, _) => verdict,
         };
+        *self.pinned.lock().unwrap_or_else(|e| e.into_inner()) = pinned;
+        let ifaces = (self.interfaces)();
         let route = pinned.map(|addr| Route {
             addr,
-            owner: addr.ip().is_loopback().then(|| self.route_owner(addr)),
+            owner: is_local_ip(addr.ip(), &ifaces).then(|| self.route_owner(addr)),
         });
         self.apply(relay, &verdict, homes.unwrap_or_default(), own, started, route);
         Some(verdict)

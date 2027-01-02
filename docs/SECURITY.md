@@ -76,7 +76,7 @@ When you log in, you type your username and password into the game's own login f
 Two features can keep a password on your Mac. Both are off unless you use them.
 
 - The game's own "Save" boxes on the login form. The game keeps what you tick in its saved data under `~/Library/Application Support/BeastQuest/SharedObjects`.
-- BeastQuest's Accounts window ("save account"). Saved logins go in `~/Library/Caches/BeastQuest/saved_accounts.json`, scrambled with a random key kept beside it in `.accounts.key`. Both files are readable only by your macOS user. Be clear about what that means: anyone or any program that can read your user's files can read the key and unscramble the passwords. It keeps them out of plain sight. It is not a vault. If that matters to you, do not save accounts. Also, a "clean caches" tool may delete that folder.
+- BeastQuest's Accounts window ("save account"). Saved logins are encrypted in `saved_accounts.json`. On macOS and Linux, starting in v1.2.4, BeastQuest stores the master key in the OS Keychain (macOS) or Secret Service keyring (Linux) and migrates any older `.accounts.key` file off disk once stored. If no OS keyring is available (or on Windows/Android builds without a native vault yet), it falls back to `.accounts.key` beside the list with owner-only file permissions (`0600` on Unix). Android backups are disabled (`android:allowBackup="false"`). Be clear about the fallback: any program running as your OS user that can read your user files (or unlock your session keyring) can still access saved logins. If that matters to you, do not save accounts. Also, on macOS a "clean caches" tool may delete `~/Library/Caches/BeastQuest`.
 
 Nothing in BeastQuest reads the password back out of the game. Every call into the game, whether from the app itself, a `.gbot` step, a Lua plugin, AI Control or the C# script helper, passes one check first (`bot/src/control/bridge.rs`). A read through the login form, the text box being typed in, the game's code lookup (its application domain) or any name holding a password, token or login is refused before it reaches the game, and the text of any password field in an answer is emptied. The app's own login step only fills the form in. So the Accounts window's "Import from Form" copies the name only; type the password yourself. Tests: one for each kind of caller in `bot/src/control/bridge_tests.rs`.
 
@@ -226,6 +226,15 @@ Then run the audit on your copy, as in "Check it yourself" above, and compare it
 ```bash
 diff <(bun scripts/audit-release.ts /Applications/BeastQuest.app) BeastQuest.app.audit.txt
 ```
+
+## v1.2.4 security hardening
+
+A source-level security review of BeastQuest v1.2.3 found **0 critical and 0 high issues**, and 17 medium issues that were fixed in v1.2.4:
+
+- **Build and supply chain:** Every GitHub Actions step in `.github/workflows/build.yml` is pinned to a full commit SHA, Bun is pinned to `1.4.5`, write permissions are scoped to the `release` job only, `--locked` is enforced on every Cargo command across all platforms, `.rpm` and `.sha256` files are included in release checksums and attestations, `.github/workflows/pages.yml` deploys from `main` only, the `rustls-platform-verifier` Android Maven repo is pinned to a commit SHA, and `website/tools/build_bots_catalog.py` refuses symlinks.
+- **Saved accounts and sandboxing:** Saved-account master keys move into macOS Keychain / Linux Secret Service with automatic migration from `.accounts.key` (and owner-only fallback where no keyring exists). Android disables Auto Backup (`android:allowBackup="false"`), restricts `open_file` to the canonical host SWF only, and enables `.with_public_addresses_only()` on movie sockets. Desktop `DataFolder::refuses` now protects `options::app_data_dir()` and `~/.config/beastquest` in addition to `dirs::data_dir()/BeastQuest`.
+- **Import and runtime guards:** Imported or picked Maid JSON files no longer auto-name `Target` as the trusted party leader. The privacy gate enforces listener ownership for non-loopback local interface IPs and hostnames resolving locally even when proxy credentials are set. Windows launches `%SystemRoot%\explorer.exe` by absolute path instead of a bare name. The shop guard folds Unicode decimal digits before comparing shop IDs. Chain, `joinMap`, and `moveToCell` reject `%` and control characters. `LoadMap` / `LoadMapSwf` accept only strict relative `.swf` map paths.
+- **Community bot:** The vote-bot holds all `.cs` and non-JSON pasted text submissions for Warden review (`unfamiliar`) instead of auto-posting after a keyword scan, and bounds its `holdsPassword` regex fallback to linear time per line.
 
 ## Licences
 

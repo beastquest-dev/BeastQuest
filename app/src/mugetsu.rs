@@ -525,9 +525,13 @@ pub enum Notice {
 /// Opens Windows' per-program graphics settings (the built-in graphics notice's button).
 pub fn open_graphics_settings() {
     #[cfg(windows)]
-    let _ = std::process::Command::new("explorer.exe")
-        .arg("ms-settings:display-advancedgraphics")
-        .spawn();
+    {
+        let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+        let explorer = std::path::PathBuf::from(root).join("explorer.exe");
+        let _ = std::process::Command::new(explorer)
+            .arg("ms-settings:display-advancedgraphics")
+            .spawn();
+    }
 }
 
 /// Set when Mugetsu should start again once it has closed (see `Setting::RestartWithGraphics`).

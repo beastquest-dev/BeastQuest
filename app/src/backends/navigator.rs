@@ -32,17 +32,26 @@ use crate::util::open_url;
 #[derive(Clone)]
 pub struct DataFolder {
     dir: PathBuf,
+    extra_dirs: Vec<PathBuf>,
     host_movie: PathBuf,
 }
 
 impl DataFolder {
     pub fn of_this_app() -> Self {
-        Self::new(crate::grimlite::data_dir())
+        let mut extra_dirs = vec![grimlite_bot::options::app_data_dir()];
+        if let Some(config_dir) = dirs::home_dir().map(|h| h.join(".config").join("beastquest")) {
+            extra_dirs.push(config_dir);
+        }
+        Self::new_with_extras(crate::grimlite::data_dir(), extra_dirs)
     }
 
     pub(super) fn new(dir: PathBuf) -> Self {
+        Self::new_with_extras(dir, Vec::new())
+    }
+
+    pub(super) fn new_with_extras(dir: PathBuf, extra_dirs: Vec<PathBuf>) -> Self {
         let host_movie = dir.join("grimlite.swf");
-        Self { dir, host_movie }
+        Self { dir, extra_dirs, host_movie }
     }
 
     /// Whether `path` is the host movie's own file.
@@ -61,17 +70,23 @@ impl DataFolder {
             .is_ok_and(|path| self.is_host_file(&path))
     }
 
-    /// Whether `path` is the data folder or lies in it. For a path with nothing there yet, that is
-    /// whether the closest folder that exists does.
+    /// Whether `path` is any BeastQuest data folder or lies in one. For a path with nothing there
+    /// yet, that is whether the closest folder that exists does.
     pub(super) fn holds(&self, path: &Path) -> bool {
-        let Ok(dir) = std::fs::metadata(&self.dir) else {
+        let Some(existing) = path.ancestors().find_map(|path| path.canonicalize().ok()) else {
             return false;
         };
-        let existing = path.ancestors().find_map(|path| path.canonicalize().ok());
-        existing.is_some_and(|path| {
-            path.ancestors().any(|ancestor| {
-                std::fs::metadata(ancestor)
-                    .is_ok_and(|found| same_on_disk((&self.dir, &dir), (ancestor, &found)))
+        let dirs: Vec<(PathBuf, Metadata)> = std::iter::once(&self.dir)
+            .chain(self.extra_dirs.iter())
+            .filter_map(|d| std::fs::metadata(d).ok().map(|m| (d.clone(), m)))
+            .collect();
+        if dirs.is_empty() {
+            return false;
+        }
+        existing.ancestors().any(|ancestor| {
+            std::fs::metadata(ancestor).is_ok_and(|found| {
+                dirs.iter()
+                    .any(|(d, dm)| same_on_disk((d, dm), (ancestor, &found)))
             })
         })
     }
@@ -588,5 +603,22 @@ mod tests {
         let zipped = folders.root.join("movie.ruf");
         fs::write(&zipped, "").unwrap();
         assert!(folders.folder.allows_bundle(&zipped));
+    }
+
+    #[test]
+    fn refuses_extra_secret_dirs_too() {
+        let folders = folders();
+        let cache = folders.root.join("cache_dir");
+        let config = folders.root.join("config_dir");
+        fs::create_dir_all(&cache).unwrap();
+        fs::create_dir_all(&config).unwrap();
+        let saved = cache.join("saved_accounts.json");
+        let home_ip = config.join("home-ip.txt");
+        fs::write(&saved, "{}").unwrap();
+        fs::write(&home_ip, "127.0.0.1").unwrap();
+        let guard = DataFolder::new_with_extras(folders.data.clone(), vec![cache, config]);
+        assert!(guard.refuses(&saved));
+        assert!(guard.refuses(&home_ip));
+        assert!(!guard.refuses(&folders.movies.join("level.xml")));
     }
 }

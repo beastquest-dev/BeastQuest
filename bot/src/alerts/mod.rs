@@ -28,6 +28,7 @@ pub use address::{NOT_A_WEBHOOK, Webhook};
 pub use community::{ScriptRequest, invite, requests_invite};
 pub use home::{Home, Kept};
 pub use saved::names_from;
+pub use vault::accounts_key_vault;
 pub use text::cut_webhooks;
 
 use self::core::{Clock, Core, Input, Pace, Step};

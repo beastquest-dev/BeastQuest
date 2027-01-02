@@ -1011,7 +1011,7 @@ mod tests {
         .unwrap();
         assert!(game.saw("equipItem", "Item <Rare>"));
         assert!(game.saw("hasItem", "100% Mana Potion"));
-        assert!(game.saw("joinMap", "battleon\\n"));
+        assert!(!game.saw("joinMap", "battleon"), "joinMap with control char must be refused");
         for path in ["world.myAvatar%xt", "world.<x>", "world.my\u{0}Avatar"] {
             let value: String = lua
                 .load(format!("return flash.get_object({path:?})"))

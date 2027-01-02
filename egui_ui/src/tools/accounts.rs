@@ -1146,7 +1146,7 @@ fn place_new(from: &Path, to: &Path) -> io::Result<()> {
 
 /// The key on disk if there is one. A key that is not a plain 32-byte file is an error, never
 /// `None`, so nothing ever replaces it.
-fn read_master_key(path: &Path) -> io::Result<Option<[u8; 32]>> {
+fn read_master_key_file(path: &Path) -> io::Result<Option<[u8; 32]>> {
     match std::fs::symlink_metadata(path) {
         Ok(m) if !m.is_file() => Err(io::Error::other("the account key is not a plain file")),
         Ok(_) => {
@@ -1163,18 +1163,56 @@ fn read_master_key(path: &Path) -> io::Result<Option<[u8; 32]>> {
     }
 }
 
-/// The key on disk, or a new one when there is none. An existing key is never replaced, even
-/// a damaged one: that is an error the user resolves.
+fn parse_hex_key(raw: &str) -> Option<[u8; 32]> {
+    let bytes = hex_decode(raw.trim())?;
+    <[u8; 32]>::try_from(bytes).ok()
+}
+
+/// Reads the master key from the OS vault (macOS Keychain / Linux Secret Service) when available,
+/// migrating a legacy `.accounts.key` file off disk once stored in the vault. Unit tests stay
+/// strictly on disk and never touch the owner's Keychain or keyring.
+fn read_master_key(path: &Path) -> io::Result<Option<[u8; 32]>> {
+    #[cfg(not(test))]
+    {
+        let vault = grimlite_bot::alerts::accounts_key_vault();
+        if vault.lasts() {
+            if let Ok(Some(hex)) = vault.read() {
+                if let Some(key) = parse_hex_key(&hex) {
+                    let _ = std::fs::remove_file(path);
+                    return Ok(Some(key));
+                }
+            }
+            if let Some(key) = read_master_key_file(path)? {
+                if vault.write(&hex_encode(&key)).is_ok() {
+                    let _ = std::fs::remove_file(path);
+                }
+                return Ok(Some(key));
+            }
+            return Ok(None);
+        }
+    }
+    read_master_key_file(path)
+}
+
+/// The key from the OS vault or disk, or a new one when there is none. An existing key is never
+/// replaced, even a damaged one: that is an error the user resolves.
 fn load_or_create_master_key(path: &Path) -> io::Result<[u8; 32]> {
     if let Some(key) = read_master_key(path)? {
         return Ok(key);
     }
     let mut key = [0u8; 32];
     fill_random_bytes(&mut key);
+    #[cfg(not(test))]
+    {
+        let vault = grimlite_bot::alerts::accounts_key_vault();
+        if vault.lasts() && vault.write(&hex_encode(&key)).is_ok() {
+            return Ok(key);
+        }
+    }
     match write_private_new(path, &key) {
         Ok(()) => Ok(key),
         // Another tab made one at the same moment: use that one.
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => read_master_key(path)?
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => read_master_key_file(path)?
             .ok_or_else(|| io::Error::other("the account key vanished while it was made")),
         Err(e) => Err(e),
     }
@@ -1391,6 +1429,13 @@ fn start_new_list_in(path: &Path, key_path: &Path) -> io::Result<Vec<PathBuf>> {
     for p in [path, key_path] {
         if std::fs::symlink_metadata(p).is_ok() {
             moved.push(move_aside(p, &stamp)?);
+        }
+    }
+    #[cfg(not(test))]
+    {
+        let vault = grimlite_bot::alerts::accounts_key_vault();
+        if vault.lasts() {
+            let _ = vault.delete();
         }
     }
     Ok(moved)
@@ -2021,6 +2066,16 @@ mod tests {
             }
             std::fs::remove_dir_all(&dir).unwrap();
         }
+    }
+
+    #[test]
+    fn hex_key_round_trips_and_rejects_bad_lengths() {
+        let key = [0xabu8; 32];
+        assert_eq!(parse_hex_key(&hex_encode(&key)), Some(key));
+        assert_eq!(parse_hex_key("deadbeef"), None);
+        assert_eq!(parse_hex_key(&"z".repeat(64)), None);
+        let ct = encrypt_payload(&key, b"secret-json");
+        assert_eq!(decrypt_payload(&key, &ct).as_deref(), Some(b"secret-json".as_slice()));
     }
 
 }
